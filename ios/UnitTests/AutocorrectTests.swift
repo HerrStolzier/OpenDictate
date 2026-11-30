@@ -295,7 +295,7 @@ final class AutocorrectTests: XCTestCase {
         let cases: [(previous: String, word: String, fix: String, words: String, pairs: String)] = [
             ("das", "beißt", "heißt", "heißt\t2623\n", "das heißt\t1023\n"),
             ("und", "Wal", "Was", "was\t22487\n", "und was\t1506\n"),
-            ("jeden", "Gag", "Tag", "Tag\t5264\n", "jeden Tag\t570\n"),
+            ("jeden", "Gag", "Tag", "Tag\t5264\n", "jeden Tag\t570\n")
         ]
         for c in cases {
             var autocorrect = engine(FakeChecker(words: [c.word]))
@@ -437,7 +437,7 @@ final class AutocorrectTests: XCTestCase {
         }
         let cases: [(previous: String?, word: String)] = [
             ("ich", "berichte"), ("ich", "spende"), ("ich", "gründe"), (nil, "ruf"),
-            (nil, "versuch"), ("zu", "siegen"), ("gern", "spanisch"),
+            (nil, "versuch"), ("zu", "siegen"), ("gern", "spanisch")
         ]
         var autocorrect = engine(FakeChecker(words: Set(cases.map { $0.word })))
         autocorrect.frequency = WordFrequency(
@@ -460,7 +460,7 @@ final class AutocorrectTests: XCTestCase {
         }
         let cases: [(previous: String, word: String)] = [
             ("das", "regel"), ("das", "versuch"), ("das", "kauf"), ("das", "berichte"), ("das", "spende"),
-            ("die", "ruf"),
+            ("die", "ruf")
         ]
         var autocorrect = engine(FakeChecker(words: Set(cases.map { $0.word })))
         autocorrect.frequency = WordFrequency(
@@ -608,7 +608,11 @@ final class AutocorrectTests: XCTestCase {
         }
         var autocorrect = Autocorrect()
         autocorrect.language = german
-        _ = autocorrect.checker.completions(for: "ab", language: german)
+        let warmed = autocorrect.checker.completions(for: "ab", language: german)
+        let ready = warmed.isEmpty ? autocorrect.checker.completions(for: "ab", language: german) : warmed
+        guard !ready.isEmpty else {
+            throw XCTSkip("No German completion lexicon in this simulator")
+        }
         let suggestions = autocorrect.suggestions(for: "Ab")
         XCTAssertTrue(
             [suggestions.best, suggestions.second].contains("Aber"),
