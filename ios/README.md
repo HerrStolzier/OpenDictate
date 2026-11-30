@@ -137,7 +137,7 @@ xcodebuild \
   -destination 'generic/platform=iOS Simulator' \
   CODE_SIGNING_ALLOWED=NO \
   build
-swift format lint --strict --configuration .swift-format --recursive ios/App ios/Shared ios/Widgets ios/UITests ios/UnitTests
+swift format lint --strict --configuration .swift-format --recursive ios/App ios/Shared ios/Widgets ios/Keyboard ios/KeyboardShared ios/UITests ios/UnitTests
 ```
 
 `UITests/` (Ziel `OpenDictateiOSUITests`) tippt die App durch und hängt

@@ -291,22 +291,27 @@ run the interactive Credential Manager checks.
 
 ## iOS app
 
-CI builds the beta app in `ios/OpenDictate.xcodeproj` on every change under
-`ios/` (workflow `iOS prototype`, macOS 26 runner, because the app uses iOS 26
-APIs). Locally on the Mac, the same formatter check and unsigned simulator
-build run with:
+CI lints every beta iOS Swift directory (`ios/App`, `ios/Shared`, `ios/Widgets`,
+`ios/Keyboard`, `ios/KeyboardShared`, `ios/UnitTests`, `ios/UITests`), builds
+`ios/OpenDictate.xcodeproj`, and runs `OpenDictateiOSTests` in an available
+iPhone Simulator on every change under `ios/` (workflow `iOS prototype`,
+macOS 26 runner, because the app uses iOS 26 APIs). Locally on the Mac, the
+same check runs with:
 
 ```bash
 bash scripts/ci/check-ios-prototype.sh
-swift format lint --strict --configuration .swift-format --recursive ios/UITests ios/UnitTests
 ```
 
+The script picks `OPENDICTATE_IOS_SIMULATOR` if set, otherwise `"OpenDictate iOS
+Beta"` if present, otherwise the newest available iPhone Simulator.
+
 The unit tests in `ios/UnitTests` check kept recordings (tag, expiry, five
-newest), the silence check, the settings a dictation reads, and the requests it builds. They run
-inside the app and change its settings for a moment, so run them only in the
-simulator, and signed as Xcode does by default: with
-`CODE_SIGNING_ALLOWED=NO` the app has no Keychain, and the tests for kept
-recordings skip themselves. The simulator is created once with
+newest), the silence check, the settings a dictation reads, the requests it
+builds, the keyboard bridge, autocorrection, and the learned typing model. They
+run inside the app and change its settings for a moment, so run them only in the
+simulator, and signed as Xcode does by default: with `CODE_SIGNING_ALLOWED=NO`
+the app has no Keychain, and the tests for kept recordings skip themselves. To
+create and target a dedicated local simulator:
 `xcrun simctl create "OpenDictate iOS Beta" "iPhone 17"`:
 
 ```bash
