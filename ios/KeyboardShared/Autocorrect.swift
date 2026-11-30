@@ -73,7 +73,7 @@ struct Autocorrect {
     static let articles: Set<String> = [
         "ein", "eine", "einen", "einem", "einer", "eines", "ne", "nen", "nem", "ner", "kein", "keine",
         "keinen", "keinem", "keiner", "im", "am", "zum", "zur", "vom", "beim", "ins", "ans", "jede",
-        "jeden", "jedem", "jeder",
+        "jeden", "jedem", "jeder"
     ]
     /// How often the list must have the word before a noun for space to give
     /// the noun its capital after a word that is no article.
@@ -140,7 +140,8 @@ struct Autocorrect {
                 // Stable: equal lengths keep the dictionary's order.
                 return fitting.indices.sorted { (fitting[$0].count, $0) < (fitting[$1].count, $1) }.map { fitting[$0] }
             }
-            let found = shortest(checker.completions(for: lowered, language: language))
+            let found =
+                shortest(checker.completions(for: lowered, language: language))
                 + shortest(checker.completions(for: word, language: language))
             let distinct = Self.oneCase(
                 Self.unshouted(found, typed: word).map { Self.matchingCase($0, typed: word) }, typed: word)
@@ -156,10 +157,11 @@ struct Autocorrect {
             // list often has before it, as the same letters may be a verb
             // ("ich berichte") or an adjective ("spanisch").
             if own == nil, let noun = frequency.capitalised(word) {
-                let afterArticle = previous.map {
-                    Self.articles.contains($0.lowercased())
-                        || frequency.count(noun, after: $0) >= Self.backingNoun
-                } ?? false
+                let afterArticle =
+                    previous.map {
+                        Self.articles.contains($0.lowercased())
+                            || frequency.count(noun, after: $0) >= Self.backingNoun
+                    } ?? false
                 return Suggestions(
                     typed: word, best: noun, second: completions.first, replacesOnSpace: afterArticle)
             }
@@ -186,7 +188,8 @@ struct Autocorrect {
         // Matching the typed capital can make two guesses one ("leben", "Leben");
         // "nicht" and "Nicht" for "nciht" are one guess too, so neither blocks space.
         // Abbreviations in capitals ("IV" for "lvu") only for a word typed in capitals.
-        let found = nearOwn + Self.unshouted(checker.guesses(for: word, language: language), typed: word)
+        let found =
+            nearOwn + Self.unshouted(checker.guesses(for: word, language: language), typed: word)
             + frequency.nearby(word)
         let guessed = Self.oneCase(
             found.map { Self.matchingCase($0, typed: word) }, typed: word, keeping: Set(nearOwn)
