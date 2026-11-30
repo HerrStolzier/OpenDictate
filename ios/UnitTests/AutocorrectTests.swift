@@ -608,7 +608,11 @@ final class AutocorrectTests: XCTestCase {
         }
         var autocorrect = Autocorrect()
         autocorrect.language = german
-        _ = autocorrect.checker.completions(for: "ab", language: german)
+        let warmed = autocorrect.checker.completions(for: "ab", language: german)
+        let ready = warmed.isEmpty ? autocorrect.checker.completions(for: "ab", language: german) : warmed
+        guard !ready.isEmpty else {
+            throw XCTSkip("No German completion lexicon in this simulator")
+        }
         let suggestions = autocorrect.suggestions(for: "Ab")
         XCTAssertTrue(
             [suggestions.best, suggestions.second].contains("Aber"),
