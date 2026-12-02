@@ -13,6 +13,11 @@ mit Nachweisen; [CHECKS.md](CHECKS.md) die Prüfwege.
 
 ## Grundsätze
 
+- **DACH-Fokus & Lokal-first (2. Dezember 2026):** Primärer Zielmarkt ist der
+  DACH-Raum. Künftige Entwicklung, Onboarding und neue Plattformen laufen rein
+  lokal (Spracherkennung **und** Übersetzung offline, ohne API-Schlüssel);
+  bestehende OpenAI-/Eigener-Server-Pfade in macOS und Linux bleiben vorerst
+  unauffällig unter *Erweitert* erhalten, werden aber nicht weiter ausgebaut.
 - **Fünf Tracks parallel (2. Dezember 2026):** Alle fünf Plattformen laufen weiter
   parallel. Weil Basti persönlich auf Linux und Android wechselt, werden diese beiden
   Tracks aktiv vorangetrieben; das Apple-Ökosystem (macOS, iOS) bleibt wegen der
@@ -81,12 +86,13 @@ App-Umweg.
 
 **Nächste Schritte:**
 
-1. Kurzes Ein-Seiten-Konzept: eigene Tastatur (IME) mit Mikrofon-Taste (plus optional
-   Schnelleinstellungs-Kachel), lokales Modell auf dem Gerät (z. B. Parakeet via ONNX)
-   neben OpenAI/eigenem Server, Übersetzung, Schlüssel im Android-Keystore, gleiche
-   Recovery- und Datenschutzregeln ([PRIVACY](PRIVACY.md)).
-2. Prototyp: Aufnahme, lokale Erkennung / Upload und direktes Einfügen über die
-   Tastatur auf Bastis Android-Handy.
+1. Kurzes Ein-Seiten-Konzept (rein lokal, DACH-Fokus): eigene Tastatur (IME) mit
+   Mikrofon-Taste (plus optional Schnelleinstellungs-Kachel), lokales Sprachmodell
+   auf dem Gerät (z. B. Parakeet via ONNX), lokale Offline-Übersetzung (z. B.
+   Firefox Translations / Bergamot), gleiche Recovery- und Datenschutzregeln
+   ([PRIVACY](PRIVACY.md)). Kein Cloud-/API-Schlüssel-Onboarding.
+2. Prototyp: Aufnahme, lokale Erkennung + lokale Übersetzung und direktes Einfügen
+   über die Tastatur auf Bastis Android-Handy.
 3. Android-Beta per APK oder Google-Play-Testgruppe (nur mit Bastis Go).
 
 ## Track Windows
@@ -99,10 +105,11 @@ bereits im Kern (`OpenDictate.Core`), aber noch ohne UI-Anbindung.
 
 **Nächste Schritte:**
 
-1. Vokabular, Verbrauchsanzeige und „Fehler melden …“ in der Windows-App-Oberfläche
-   anbinden.
-2. Reproduzierbares `win-x64`-Paket (MSIX für den Microsoft Store, Microsoft signiert
-   und verteilt Updates; Konto/Wahl mit Bastis Go).
+1. Ein-Klick-Lokalmodell (Spracherkennung + lokale Übersetzung) einbauen und als
+   Standardweg ohne API-Schlüssel setzen.
+2. Vokabular und „Fehler melden …“ in der Windows-App-Oberfläche anbinden;
+   reproduzierbares `win-x64`-Paket (MSIX für den Microsoft Store; Konto/Wahl mit
+   Bastis Go).
 3. Windows-Beta nach iOS; Spielchat im Vollbild bleibt optionaler Live-Test, blockiert
    Paket und Signatur nicht.
 
@@ -119,9 +126,11 @@ Dienst-Auswahl, Halten/Antippen, Vokabular, Verbrauchsanzeige (CLI + Waybar),
 
 **Nächste Schritte:**
 
-1. Einmal live auf omarchy prüfen: `opendictate setup` und die neuen Funktionen seit
-   Beta 1 (Vokabular, Dienst-Auswahl, Blink-Leiste, Verbrauch).
-2. Linux-Beta 2 als Pre-Release veröffentlichen, sobald Basti Go gibt.
+1. Ein-Klick-Lokalmodell direkt im Tool (Stufe 2: lokale Spracherkennung + lokale
+   Offline-Übersetzung ohne API-Schlüssel und ohne manuellen Terminal-Server);
+   bestehende OpenAI-/Eigener-Server-Optionen bleiben unauffällig unter *Erweitert*.
+2. Einmal live auf omarchy prüfen und Linux-Beta 2 als Pre-Release veröffentlichen,
+   sobald Basti Go gibt.
 
 **Bekannte Grenzen (Beta):** Nur Hyprland auf Arch/omarchy; Chromium-/Electron-/Discord-Fenster
 und gemischtes Deutsch/Englisch den Beta-Nutzern überlassen.
@@ -131,7 +140,7 @@ und gemischtes Deutsch/Englisch den Beta-Nutzern überlassen.
 | Thema | Stand | Nächster Schritt |
 | --- | --- | --- |
 | Beta-Feedback vor Verkauf | Am 2. Dezember 2026 entschieden ([PROJECT](PROJECT.md#preismodell)): erst Beta-Rückmeldungen, dann neuer Name, Markenanwalt, Firma, Bezahlweg. | Wenn Basti bereit ist: erste öffentliche Beta-Runde (Go je Ort). |
-| Lokales Modell in der App (Stufe 2) | iOS nutzt Parakeet (~500 MB) mit einem Tipp ohne API-Schlüssel; Mac/Linux/Windows haben bisher nur „Eigener Server“ (Stufe 1). | Nachziehen auf macOS, Android und später Windows, damit Nutzer ohne Terminal und API-Schlüssel lokal diktieren können. |
+| Lokale Modelle in der App (Stufe 2, Standardweg) | Am 2. Dezember 2026 als neuer Standardweg ohne Cloud beschlossen (DACH-Fokus). iOS nutzt Parakeet (~500 MB) + Apple-Übersetzung; Mac/Linux/Windows haben bisher nur „Eigener Server“ (Stufe 1). | Ein-Klick-Lokalmodell für Spracherkennung (Parakeet) und Offline-Übersetzung (z. B. Firefox Translations / Bergamot; macOS 26+/iOS 26+ Apple Translation) auf Linux, Android, macOS und Windows; vor fester Modellwahl DACH-Testset messen. |
 | Vokabular & Lernen | Mac hat explizites Vokabular; Linux/Windows-Kern haben die Liste (#164/#166). Mac-Machbarkeit für Textfeld-Mitlesen belegt ([Bericht](docs/machbarkeit-textfeld-lesen-mac-2026-11-26.md)). | Windows-UI und iOS nachziehen; vor Bau von „Lernen aus Korrekturen“ Schalter und `PRIVACY.md` festlegen. |
 | Zahlen als Ziffern | Auf iOS und Mac (`main`) umgesetzt (Deutsch, Uhrzeiten und Zahlen ab 13). | Mac live prüfen; Zeilenumbruch-Randfall im Kern beheben; Linux/Windows nachziehen. |
 | Glätten auf Wunsch | Beschlossen (16. Oktober), Standard bleibt treue Abschrift ([PROJECT](PROJECT.md#grenzen-und-offene-entscheidungen)); nicht gebaut. | Zuerst auf macOS, vorher klären ob lokal oder über den gewählten Dienst. |
