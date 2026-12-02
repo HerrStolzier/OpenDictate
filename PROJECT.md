@@ -70,13 +70,14 @@ Notiz vom 12. September 2026, die bisher außerhalb des Repositorys lag.
   Updates und Support, nicht eine künstlich gesperrte Funktion. Größere spätere
   Upgrades dürfen etwas kosten.
 - Die API-Kosten zahlt jeder Nutzer selbst beim Anbieter.
-- Verkauft wird erst nach einer Firmengründung. Bis dahin bleibt alles
-  kostenlos, auch die Betas.
-- Reihenfolge beim Verkauf: macOS, iOS, Windows, Linux, Android. Mit dem
-  Verkaufsstart der Mac-App wird OpenDictate angekündigt.
+- Reihenfolge vor dem Verkauf (Entscheidung vom 2. Dezember 2026): Erst echtes
+  Beta-Feedback fremder Nutzer einholen und prüfen, ob Nachfrage da ist. Erst
+  danach werden neuer Name, Markenanwalt, Firmengründung und Bezahlweg geklärt.
+  Bis dahin bleibt alles kostenlos, auch die Betas.
+- Reihenfolge beim Verkauf: macOS, iOS, Windows, Linux, Android.
 
-Nicht entschieden: Bezahlweg, Firma. Ein neuer Name wird gesucht
-(Entscheidung vom 16. Oktober 2026). Ein Abo ist nicht vorgesehen.
+Nicht entschieden: neuer Name, Bezahlweg, Firma (bewusst erst nach
+Beta-Feedback). Ein Abo ist nicht vorgesehen.
 
 ## Plattformen und belegter Umfang
 
@@ -95,27 +96,28 @@ Schritte in der [ROADMAP](ROADMAP.md).
   eigenem Server (auch lokales Modell ohne Schlüssel) und neuer Diktatanzeige ist
   seit dem 12. Oktober die öffentliche Beta `v0.1.0-beta.12`; er hat ein Diktat
   über einen lokalen whisper.cpp-Server bestanden
-  ([Nachweis](docs/release-plans/evidence/2026-10-12-build12.md)).
-  Einrichtung: [README](README.md).
+  ([Nachweis](docs/release-plans/evidence/2026-10-12-build12.md)). Auf `main`
+  liegen zusätzlich Dienst-Auswahl, lokale Übersetzung (ab macOS 26) und Zahlen
+  als Ziffern für den nächsten Build. Einrichtung: [README](README.md).
 - **Linux:** Rust-CLI für Hyprland (Arch/omarchy) mit Aufnahme, Keyring,
   Transkription, Übersetzung, Zwischenablage, Auto-Einfügen in das beim Start
   erfasste Fenster, Leistenanzeige und Hotkey; seit 11. Oktober auch eigener
   Server und geführte Einrichtung (`opendictate setup`, offline geprüft). Seit
   dem 7. Oktober 2026 im Alltag genutzt, seit 11. Oktober als Pre-Release
-  [`linux-v0.1.0-beta.1`](https://github.com/HerrStolzier/OpenDictate/releases/tag/linux-v0.1.0-beta.1) veröffentlicht. Einrichtung: [linux/README.de.md](linux/README.de.md).
+  [`linux-v0.1.0-beta.1`](https://github.com/HerrStolzier/OpenDictate/releases/tag/linux-v0.1.0-beta.1) veröffentlicht; auf `main` zusätzlich Vokabular, Verbrauchsanzeige und Diagnosebericht. Einrichtung: [linux/README.de.md](linux/README.de.md).
 - **Windows:** Beta-App unter [windows/](windows/README.md) seit dem
   11. Oktober 2026; seit dem 16. Oktober auf Bastis Windows-PC installiert:
-  Schutzprüfungen bestanden, Diktat mit beiden Kürzeln in Notepad eingefügt.
-  Paketierung und Signatur stehen aus; der Spielchat im Vollbild ist noch
-  offen, hält den Rest aber nicht auf.
-- **iOS:** Produktkonzept seit dem 11. Oktober 2026: Aufnahme im
-  Hintergrund, Ergebnis in die Zwischenablage, keine eigene Tastatur
-  ([Konzept](docs/ios-konzept.md)). Die Beta-App dazu liegt unter
-  [ios/](ios/README.md); sie läuft seit dem 12. Oktober auf Bastis iPhone
-  (Diktat im Hintergrund, Text über den Kurzbefehl in die Zwischenablage).
-  TestFlight ist offen.
-  Nächste Beta nach Mac und Linux, vor Windows.
-- **Android:** Kein Code.
+  Schutzprüfungen bestanden, Diktat mit beiden Kürzeln sowie Dienst-Wahl und
+  „Antippen“ in Notepad abgenommen. Paketierung und Signatur (Microsoft Store /
+  MSIX) stehen aus; der Spielchat im Vollbild ist noch offen, hält den Rest aber
+  nicht auf.
+- **iOS:** Beta-App unter [ios/](ios/README.md) mit Kurzbefehl/Aktionstaste/Rückseite
+  sowie seit dem 22. November eigener Tastatur (warmes Mikro, lokales Parakeet
+  direkt ins Textfeld in ~0,3 s, deutsche Autokorrektur mit 50k-Häufigkeitsliste
+  und lokalem „Tippen lernen“; [Tastatur](ios/README.md#tastatur)). Läuft auf
+  Bastis iPhone 15; TestFlight ist offen.
+- **Android:** Noch kein Code. Bleibt aktiver Parallel-Track und rückt seit dem
+  2. Dezember 2026 näher, weil Basti vom iPhone auf ein Android-Handy wechselt.
 - MIT-lizenzierter Quellcode. Nach erfolgreichen CI-Prüfungen sind zeitlich
   begrenzte, ad-hoc signierte [Entwicklungsarchive](docs/development.md#ci-development-archives)
   verfügbar; sie ersetzen keine Produktabnahme.
@@ -183,6 +185,9 @@ Preismodells und der Gaming-Ursprung verloren.
 
 | Datum | Entscheidung | Quelle |
 | --- | --- | --- |
+| 2. Dezember 2026 | Reihenfolge vor dem Verkauf umgedreht: Erst echtes Beta-Feedback fremder Nutzer einholen und prüfen, ob Nachfrage da ist; erst danach neuen Namen, Markenanwalt, Firmengründung und Bezahlweg klären. Der Start der öffentlichen Beta-Ankündigung selbst bleibt wegen Entscheidungsmüdigkeit vorerst zurückgestellt. | [ROADMAP](ROADMAP.md#plattformübergreifend); Bastis Nachricht vom 2. Dezember 2026 |
+| 2. Dezember 2026 | Alle fünf Plattformen laufen weiter parallel; Android rückt konkret näher, weil Basti vom iPhone auf ein Android-Handy wechselt. | [ROADMAP](ROADMAP.md#track-android); Bastis Nachricht vom 2. Dezember 2026 |
+| 2. Dezember 2026 | Doku-Diät: `PROJECT.md` auf den echten Stand gezogen (iOS-Tastatur, Android, Preismodell-Reihenfolge) und `ROADMAP.md` spürbar entschlackt (nur aktueller Stand und nächste konkrete Schritte je Track); keine neuen langen Planungsdokumente mehr anlegen. | [ROADMAP](ROADMAP.md); Bastis Nachricht vom 2. Dezember 2026 |
 | 26. November 2026 | Jedes Dokument, das Nutzer lesen (README, Datenschutz, Sicherheit, Marke, Installations- und Hilfeanleitungen), beginnt unter dem Titel mit einem **TL;DR** aus drei bis vier kurzen Punkten in der Sprache des Dokuments. Entwickler-Dokumente brauchen keins. Die Regel steht in [AGENTS.md](AGENTS.md#code-and-ui-conventions). | Bastis Nachricht vom 26. November 2026 |
 | 25. November 2026 | Die iPhone-Tastatur bekommt eine Häufigkeitsliste mit Nachbarwörtern aus Wortschatz Leipzig (Universität Leipzig, CC BY, Quelle wird genannt), gekürzt auf rund 50.000 Wörter, damit Vorschläge häufige Wörter vorziehen und seltene bekannte Wörter („wes“ statt „was“) korrigiert werden können. Die Untertitel-Liste FrequencyWords (CC BY-SA) wurde wegen der Lizenz nicht gewählt. | Bastis Wahl auf der Karte im Thread „iOS-Beta“, 25. November 2026, 10:24 |
 | 24. November 2026 | „Tippen lernen“ ist standardmäßig an (abschaltbar): Das Lernen unterscheidet die Tastatur von Apples, sonst könnte man gleich diese nutzen. | Bastis Nachricht vom 24. November 2026, 11:21 |

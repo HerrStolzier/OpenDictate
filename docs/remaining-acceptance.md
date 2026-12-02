@@ -1,6 +1,6 @@
 # Belegter Stand je Plattform
 
-Stand: 13. Oktober 2026. Diese Datei hält je Plattform fest, was belegt ist,
+Stand: 2. Dezember 2026. Diese Datei hält je Plattform fest, was belegt ist,
 was offen ist und wo der letzte Nachweis liegt. Die nächsten Schritte stehen
 in der [ROADMAP](../ROADMAP.md), Produkt und Entscheidungen in
 [PROJECT.md](../PROJECT.md), Prüfwege in [CHECKS.md](../CHECKS.md). Die
@@ -555,7 +555,7 @@ Barrierefreiheit, wann die Kurzbefehle-App vor der Ausgabe fragt (auch beim
 Tippen auf die Rückseite?), dreimal Tippen und der AssistiveTouch-Knopf am Gerät (Anleitung seit 30. Oktober). Das Tippen auf die Rückseite prüft Basti selbst; alles
 andere am Gerät laufen die UI-Tests.
 
-**Letzter Nachweis:** 14. Oktober 2026.
+**Letzter Nachweis:** 24. November 2026 (iPhone 15, 11 `KeyboardUITests` + Handtests; 22./23. November Live-Diktate in Notizen mit Parakeet in ~0,3 s; seit 30. November laufen die 103 Unit-Tests `OpenDictateiOSTests` und `swift format lint` über alle iOS-Ordner automatisch in CI, PR #230).
 
 ## Android
 
