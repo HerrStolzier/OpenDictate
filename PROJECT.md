@@ -32,9 +32,9 @@ Verkaufsargumente (Hauptargument seit 12. Oktober 2026 ist das erste):
   Abstürze der häufigste Grund, eine Diktier-App zu verlassen.
 - Treue Abschrift: OpenDictate formt Sätze nicht ungefragt um. Jede
   Veränderung des Textes (heute: die Übersetzung) ist bewusst eingeschaltet und
-  sichtbar. Einzige Ausnahme seit dem 30. Oktober (iPhone) und 22. November
-  2026 (Mac): Deutsche Uhrzeiten und Zahlen ab 13 werden als Ziffern
-  geschrieben, so wie man sie tippen würde.
+  sichtbar. Einzige Ausnahme seit dem 30. Oktober (iPhone), 22. November (Mac)
+  und 2. Dezember 2026 (Linux): Deutsche Uhrzeiten und Zahlen ab 13 werden als
+  Ziffern geschrieben, so wie man sie tippen würde.
 - Angestrebt bessere Transkriptionsqualität als das eingebaute Diktieren
   (noch ohne Vergleichsmessung).
 
@@ -162,7 +162,7 @@ auch in der Windows- und der iPhone-App (dort noch nicht veröffentlicht)
   manuelle Rückweg.
 - Keine ungefragte Nachbearbeitung: OpenDictate glättet, formatiert oder
   kürzt nicht von selbst; Ausnahme sind deutsche Uhrzeiten und Zahlen als
-  Ziffern auf dem iPhone und dem Mac. Ein sichtbarer Schalter zum Glätten (Zeichensetzung,
+  Ziffern auf dem iPhone, dem Mac und unter Linux. Ein sichtbarer Schalter zum Glätten (Zeichensetzung,
   Füllwörter) ist seit dem 16. Oktober 2026 beschlossen, aber nicht gebaut;
   die treue Abschrift bleibt Standard.
 - Streaming und Echtzeit-Übersetzung sind gewünscht, nicht implementiert und

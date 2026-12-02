@@ -76,25 +76,165 @@ fn service_step() -> Result<(), String> {
     println!(
         "  1) {}",
         t(
-            "OpenAI mit deinem API-Schlüssel (empfohlen)",
-            "OpenAI with your API key (recommended)"
+            "Auf diesem Rechner — kostenlos, offline, ohne Konto (empfohlen)",
+            "On this computer — free, offline, no account (recommended)"
         )
     );
     println!(
         "  2) {}",
         t(
-            "Eigener Server, z. B. ein Modell auf diesem Rechner",
-            "Custom server, e.g. a model on this computer"
+            "Erweitert: Eigener Server (z. B. lokaler Server mit /v1)",
+            "Advanced: Custom server (e.g. local server with /v1)"
         )
     );
-    let default = if server.is_custom() { 2 } else { 1 };
-    if ask_number(2, default)? == 1 {
-        crate::settings_server_off()?;
-        let (server, _) = Server::resolve(None)?;
-        ensure_key(&server)
+    println!(
+        "  3) {}",
+        t(
+            "Erweitert: OpenAI mit eigenem API-Schlüssel",
+            "Advanced: OpenAI with your own API key"
+        )
+    );
+    let default = if settings.is_local() {
+        1
+    } else if server.is_custom() {
+        2
     } else {
-        custom_server(&path)
+        3
+    };
+    match ask_number(3, default)? {
+        1 => local_service(&path),
+        2 => custom_server(&path),
+        _ => {
+            crate::settings_server_off()?;
+            let (server, _) = Server::resolve(None)?;
+            ensure_key(&server)
+        }
     }
+}
+
+fn local_service(path: &std::path::Path) -> Result<(), String> {
+    let mut settings = Settings::load(path)?;
+    settings.choose_service(settings::Service::Local)?;
+    settings.save(path)?;
+
+    let models_root = paths::models_dir().map_err(path_error)?;
+    let mut needed = Vec::new();
+    if crate::model_store::resolve_runtime_lib(&models_root).is_none() {
+        needed.push(crate::model_store::Package::Runtime);
+    }
+    if !crate::model_store::is_speech_verified(&models_root) {
+        needed.push(crate::model_store::Package::Speech);
+    }
+    if needed.is_empty() {
+        println!(
+            "{}",
+            t(
+                "Lokales Sprachmodell (Parakeet v3) ist bereits geladen.",
+                "Local speech model (Parakeet v3) is already installed."
+            )
+        );
+    } else {
+        let total: u64 = needed.iter().filter_map(|p| p.bytes().ok()).sum();
+        let size = crate::model_store::format_mib(total);
+        let download_now = ask_yes(
+            &tr!(
+                "Sprachmodell ({}, {size}, SHA-256-geprüft) jetzt herunterladen?",
+                "Download speech model ({}, {size}, SHA-256-verified) now?",
+                crate::model_store::manifest().speech.license
+            ),
+            true,
+        )?;
+        if download_now {
+            crate::model_store::install_packages(&models_root, &needed, None)?;
+        } else {
+            println!(
+                "{}",
+                t(
+                    "Später laden mit: `opendictate model download speech`.",
+                    "Download later with: `opendictate model download speech`."
+                )
+            );
+        }
+    }
+
+    if let Some(target) = settings.target_language.clone() {
+        offer_local_translation(&models_root, settings.language.as_deref(), &target)?;
+    } else if ask_yes(
+        t(
+            "Offline-Übersetzung gleich mit einrichten (z. B. nach Englisch, ~56 MB)?",
+            "Set up offline translation right away (e.g. to English, ~56 MB)?",
+        ),
+        false,
+    )? {
+        let answer = ask(t(
+            "Zielsprache (z. B. en, fr, es, it) [en]: ",
+            "Target language (e.g. en, fr, es, it) [en]: ",
+        ))?;
+        let target = if answer.is_empty() {
+            "en".to_string()
+        } else {
+            answer
+        };
+        settings::validate_language(&target)?;
+        settings.set_target(Some(target.clone()));
+        settings.save(path)?;
+        offer_local_translation(&models_root, settings.language.as_deref(), &target)?;
+    }
+    Ok(())
+}
+
+fn offer_local_translation(
+    models_root: &std::path::Path,
+    spoken: Option<&str>,
+    target: &str,
+) -> Result<(), String> {
+    let src = spoken.unwrap_or("de");
+    let pairs = crate::model_store::plan_translation_pairs(src, target)?;
+    let mut missing = Vec::new();
+    if crate::model_store::resolve_runtime_lib(models_root).is_none() {
+        missing.push(crate::model_store::Package::Runtime);
+    }
+    for pair in &pairs {
+        if !crate::model_store::is_pair_verified(models_root, pair) {
+            missing.push(crate::model_store::Package::Translation(pair.clone()));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if pairs.len() == 2 {
+        println!(
+            "{}",
+            tr!(
+                "Hinweis: {src} → {target} nutzt zwei Pakete über Englisch ({} + {}).",
+                "Note: {src} → {target} chains two packages via English ({} + {}).",
+                pairs[0],
+                pairs[1]
+            )
+        );
+    }
+    let total: u64 = missing.iter().filter_map(|p| p.bytes().ok()).sum();
+    if ask_yes(
+        &tr!(
+            "Übersetzungspaket ({}, {}) jetzt herunterladen?",
+            "Download translation package ({}, {}) now?",
+            crate::model_store::manifest().translation.license,
+            crate::model_store::format_mib(total)
+        ),
+        true,
+    )? {
+        crate::model_store::install_packages(models_root, &missing, None)?;
+    } else {
+        println!(
+            "{}",
+            tr!(
+                "Später laden mit: `opendictate model download {}`.",
+                "Download later with: `opendictate model download {}`.",
+                pairs.join(" ")
+            )
+        );
+    }
+    Ok(())
 }
 
 fn custom_server(path: &std::path::Path) -> Result<(), String> {
@@ -123,8 +263,8 @@ fn custom_server(path: &std::path::Path) -> Result<(), String> {
                 println!(
                     "{}",
                     t(
-                        "Das ist OpenAI; dafür oben 1 wählen.",
-                        "That is OpenAI; pick 1 above for it."
+                        "Das ist OpenAI; dafür oben 3 wählen.",
+                        "That is OpenAI; pick 3 above for it."
                     )
                 );
                 return service_step();

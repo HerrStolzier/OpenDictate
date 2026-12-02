@@ -7,15 +7,16 @@ pkgname=opendictate
 # Keep pkgver equal to the version in linux/Cargo.toml; prepare() enforces it.
 pkgver=0.1.0
 pkgrel=1
-pkgdesc='Dictation for Hyprland with your own OpenAI key: record, transcribe, translate, paste'
+pkgdesc='Local dictation and offline translation for Hyprland: record, transcribe, translate, paste'
 arch=('x86_64')
 url='https://github.com/HerrStolzier/OpenDictate'
 license=('MIT')
 depends=('alsa-lib' 'gcc-libs' 'glibc' 'hyprland' 'libsecret' 'wl-clipboard')
 makedepends=('cargo')
 optdepends=(
-  'gnome-keyring: Secret Service provider for the API key (any provider works)'
+  'gnome-keyring: Secret Service provider for kept-recording authentication (any provider works)'
   'libnotify: desktop notifications for errors and results'
+  'onnxruntime-cpu: system ONNX Runtime library for local models (downloaded on confirmation otherwise)'
   'pipewire-alsa: record through PipeWire via the default ALSA device'
 )
 # Arch's default LTO turns ring's C objects into GCC bytecode that rust-lld cannot link.

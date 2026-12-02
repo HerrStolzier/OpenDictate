@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "MIT"
-description = "OpenDictate for Linux (Hyprland): dictation with your own OpenAI key."
+description = "OpenDictate for Linux (Hyprland): local dictation and offline translation."
 
 [[bin]]
 name = "opendictate"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 cpal = "0.18"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 hmac = "0.13"
 hound = "3.5"

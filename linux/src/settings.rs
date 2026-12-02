@@ -29,6 +29,7 @@ impl ShortcutMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Service {
+    Local,
     Openai,
     Custom,
 }
@@ -102,7 +103,14 @@ impl Default for Settings {
 impl Settings {
     pub fn load(path: &Path) -> Result<Self, String> {
         if !path.exists() {
-            return Ok(Self::default());
+            let mut fresh = Self::default();
+            if std::env::var(crate::server::BASE_URL_ENV)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                fresh.service = Some(Service::Local);
+            }
+            return Ok(fresh);
         }
         let data = fs::read(path).map_err(|_| {
             crate::tr!(
@@ -148,6 +156,10 @@ impl Settings {
         Ok(settings)
     }
 
+    pub fn is_local(&self) -> bool {
+        self.service == Some(Service::Local)
+    }
+
     fn validate(&self) -> Result<(), String> {
         validate_vocabulary(&self.vocabulary)?;
         // Which models a server offers is checked when it is used: a custom
@@ -183,9 +195,16 @@ impl Settings {
         Ok(())
     }
 
-    /// Stored custom address wins over the environment. Choosing OpenAI
-    /// ignores the stored address but retains the legacy environment override.
+    /// Stored custom address wins over the environment. Choosing OpenAI ignores
+    /// the stored address while keeping it saved for later; choosing Local
+    /// ignores both the stored address and `OPENAI_BASE_URL`.
     pub fn resolve_server(&self) -> Result<(crate::server::Server, crate::server::Source), String> {
+        if self.is_local() {
+            return Ok((
+                crate::server::Server::openai(),
+                crate::server::Source::Default,
+            ));
+        }
         let stored = if self.service == Some(Service::Openai) {
             None
         } else {
@@ -381,7 +400,11 @@ pub fn validate_vocabulary(words: &[String]) -> Result<(), String> {
     if words.len() > 64
         || words.join(", ").len() > 800
         || words.iter().any(|word| {
-            word.trim().is_empty() || word != word.trim() || word.chars().any(char::is_control)
+            word.trim().is_empty()
+                || word != word.trim()
+                || word
+                    .chars()
+                    .any(|c| c.is_control() || crate::policy::is_bidi_control(c))
         })
     {
         return Err(crate::tr!(
@@ -584,5 +607,33 @@ mod tests {
         settings.set_target(None);
         settings.toggle_target();
         assert_eq!(settings.target_language.as_deref(), Some("fr"));
+    }
+
+    #[test]
+    fn vocabulary_rejects_invisible_bidi_override_characters() {
+        assert!(validate_vocabulary(&["alt -> \u{202E}Neu".to_string()]).is_err());
+    }
+
+    #[test]
+    fn fresh_install_defaults_to_local_unless_openai_base_url_is_set() {
+        let dir = crate::test_support::unique_temp_dir("settings-fresh");
+        let missing = dir.join("settings.json");
+        {
+            let _env =
+                crate::test_support::Environment::new(&[(crate::server::BASE_URL_ENV, None)]);
+            let loaded = Settings::load(&missing).unwrap();
+            assert_eq!(loaded.service, Some(Service::Local));
+            assert!(loaded.is_local());
+        }
+        {
+            let _env = crate::test_support::Environment::new(&[(
+                crate::server::BASE_URL_ENV,
+                Some(std::ffi::OsStr::new("http://127.0.0.1:8080/v1")),
+            )]);
+            let loaded = Settings::load(&missing).unwrap();
+            assert_eq!(loaded.service, None);
+            assert!(!loaded.is_local());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

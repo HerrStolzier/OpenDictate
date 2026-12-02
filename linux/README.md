@@ -7,50 +7,53 @@ English · [Deutsch](README.de.md)
 - Press a key, talk, and the text lands in the window that was in front,
   translated if you like. A small command-line program for Hyprland on
   Arch-based systems.
+- Free and right on your own computer: speech recognition and translation run
+  locally by default with no account and no API key; a custom server or OpenAI
+  remain available under *Advanced*.
 - Public beta, tested on one machine so far; see the [known limits](#known-limits).
-- Free with a model on your own computer, about 0.1 cent per dictation with
-  your own OpenAI key. The key stays in your keyring.
-- A failed dictation is kept for up to 24 hours; `opendictate retry` sends it
-  again.
+- A failed dictation is kept for up to 24 hours; `opendictate retry` processes
+  it again.
 
-OpenDictate records your voice at the press of a key, has OpenAI (or your own
-server, see [Custom server](#custom-server)) transcribe it,
-translates it if you want (for example into English) and pastes the text into
-the window that was in front when you started. It is a small command-line
-program without a window of its own, made for Hyprland.
+OpenDictate records your voice at the press of a key, transcribes it locally on
+your own computer by default (or via a [custom server](#custom-server) or OpenAI
+under *Advanced*), translates it offline if you want (for example into English)
+and pastes the text into the window that was in front when you started. It is a
+small command-line program without a window of its own, made for Hyprland.
 
 **Status:** Public beta since 11 October 2026:
 [pre-release `linux-v0.1.0-beta.1`](https://github.com/HerrStolzier/OpenDictate/releases/tag/linux-v0.1.0-beta.1).
 Tested on a single machine (Omarchy 4 with
 Hyprland 0.56, Arch Linux), in daily use there since 7 October 2026. The
+built-in local model on `main` arrives with the next Linux release; the
 [known limits](#known-limits) below apply.
 
 ## What it costs
 
-Nothing, if you run a model on your own computer, for example whisper.cpp
-(see [Custom server](#custom-server)); your audio then never leaves the
-machine. With OpenAI you bring your own API key and pay OpenAI directly for
-what you use, no subscription: $0.0045 per minute of speech, so a typical
-15-second dictation costs about a tenth of a cent. Translation adds a small
-amount for the text model (`gpt-5.4-mini`). That is what OpenAI charged from
-July to October 2026; OpenAI sets the prices, and its price list is what
-counts. OpenDictate itself is free and
-open source (MIT).
+Nothing in default mode: speech recognition (NVIDIA Parakeet TDT 0.6B v3, CC BY
+4.0) and translation (Mozilla Firefox Translations / Bergamot, MPL 2.0) run on
+your own computer, with no account and no API key; your audio and text never
+leave the machine. The same holds with a [custom server](#custom-server) on this
+computer. If you select OpenAI under *Advanced*, you bring your own API key and
+pay OpenAI directly for what you use, no subscription: $0.0045 per minute of
+speech, so a typical 15-second dictation costs about a tenth of a cent, plus a
+small amount for the text model (`gpt-5.4-mini`) when translation is on. That is
+what OpenAI charged from July to October 2026; OpenAI's price list is what
+counts. OpenDictate itself is free and open source (MIT).
 
 ## No dictation gets lost
 
-If transcription, translation or pasting fails (network gone, timeout,
-cancel), the recording stays on your machine. A recording is only deleted once
-its text has reached the clipboard. Normally OpenDictate keeps a secured copy
-for this: `opendictate retry` sends it again, and at most five such copies are
-kept for 24 hours. If that copy cannot be made (for example because the
-keyring is locked), the original file stays in
-`~/.local/state/opendictate/pending/`; `retry` does not pick it up then. The
-24-hour limit applies to this file too: the next recording after that removes
-it. If the microphone fails or is
+If transcription, translation or pasting fails (missing model, network gone,
+timeout, cancel), the recording stays on your machine. There is no silent
+fallback to the cloud. A recording is only deleted once its text has reached the
+clipboard. Normally OpenDictate keeps a secured copy for this:
+`opendictate retry` processes it again, and at most five such copies are kept
+for 24 hours. If that copy cannot be made (for example because the keyring is
+locked), the original file stays in `~/.local/state/opendictate/pending/`;
+`retry` does not pick it up then. The 24-hour limit applies to this file too:
+the next recording after that removes it. If the microphone fails or is
 unplugged during a recording, you get a notification and the audio up to that
-point is kept for `retry` the same way. A recording that is too short or
-silent is not sent; it is kept too, but plain `retry` passes it over
+point is kept for `retry` the same way. A recording that is too short or silent
+is not processed; it is kept too, but plain `retry` passes it over
 (see [Flow and safety rules](#flow-and-safety-rules)).
 
 ## What you need
@@ -61,13 +64,14 @@ silent is not sent; it is kept too, but plain `retry` passes it over
   default device; with PipeWire that needs `pipewire-alsa` (included in
   Omarchy).
 - A keyring with Secret Service, for example `gnome-keyring` (included in
-  Omarchy). The API key is stored only there, never in a file.
+  Omarchy), for local authentication of kept recordings (and under *Advanced*
+  for an OpenAI API key).
 - A normal desktop session that sets `XDG_RUNTIME_DIR` (systemd does). The
   CLI keeps its state there and refuses to fall back to `/tmp`.
-- An OpenAI API key with credit
-  ([platform.openai.com](https://platform.openai.com/api-keys)), or a
-  [custom server](#custom-server) that speaks the OpenAI API, for example a
-  model on your own computer.
+- About 660 MiB of free disk space in your home folder for the local speech
+  model (plus roughly 35–55 MiB per local translation pair), or under
+  *Advanced* a [custom server](#custom-server) or an OpenAI API key
+  ([platform.openai.com](https://platform.openai.com/api-keys)).
 
 ## Install
 
@@ -82,6 +86,11 @@ git clone --branch linux-v0.1.0-beta.1 https://github.com/HerrStolzier/OpenDicta
 cd OpenDictate/linux/packaging/arch
 makepkg -si
 ```
+
+Optionally OpenDictate uses a system-wide `onnxruntime-cpu` package
+(`/usr/lib/libonnxruntime.so`); if none is installed,
+`opendictate model download` fetches the verified ONNX Runtime archive (~27 MiB
+download, ~16 MiB library) into its own model directory after asking.
 
 If you manage Rust with `rustup`, install the `rustup` package with a stable
 toolchain instead of `rust`. A `rustup` installed only in your home directory
@@ -102,48 +111,70 @@ the tag of the newest Linux release from the
 has not changed; without it `makepkg` installs an older package already lying
 there.
 
-**Remove:** `sudo pacman -R opendictate`. Settings, log and secured recordings
-stay behind; they are in `~/.config/opendictate/` and
-`~/.local/state/opendictate/`. The two keyring entries are removed with
+**Remove:** `opendictate model remove all` deletes downloaded local models under
+`~/.local/share/opendictate/models/` and stops the warm background worker. Then
+run `sudo pacman -R opendictate`. Settings, log and secured recordings are in
+`~/.config/opendictate/` and `~/.local/state/opendictate/`. The two keyring
+entries are removed with
 `secret-tool clear service opendictate key api-key` and
 `secret-tool clear service opendictate key recording-auth`.
 
 ## Set up
 
-**Quickest way:** run `opendictate setup` in a terminal. It asks two things:
+**Quickest way:** run `opendictate setup` in a terminal. It walks through setup
+with no account and no API key:
 
-1. Who transcribes: OpenAI with your API key (it asks for the key without
-   showing it and checks it before saving; only a key that passes the check
-   replaces a stored one), or a [custom server](#custom-server).
-2. Which shortcut starts and stops a dictation: Super+D, F9, or, on a US
-   keyboard layout, the right Alt key alone. It shows which keys Hyprland
-   already uses and writes the line into your Hyprland config, after asking
-   and with a backup next to the file (`….opendictate-backup-…`; the three
-   newest stay, older ones are removed). For Omarchy
-   that is `~/.config/hypr/bindings.lua`; a plain Lua config only gets the line
-   to copy. If Hyprland does not take the new line, setup puts the file back
-   as it was, so the previous shortcut keeps working.
+1. **Choose a service:** the default is **On this computer** (local speech model
+   Parakeet TDT 0.6B v3, ~640 MiB, CC BY 4.0, plus an optional local translation
+   pair from Mozilla Firefox Translations, ~34–56 MiB, MPL 2.0). Before any
+   download it states the exact size and license, downloads over HTTPS only
+   after your confirmation, and verifies every file with SHA-256. Under
+   *Advanced* you can pick a [custom server](#custom-server) or OpenAI instead.
+2. **Choose a shortcut and recording mode:** tap (`toggle`) or hold
+   (`start`/`stop`), using Super+D, F9, or (on a US keyboard layout) the right
+   Alt key alone. It shows which keys Hyprland already uses and writes the line
+   into your Hyprland config after asking, keeping a backup next to the file
+   (`….opendictate-backup-…`; the three newest stay). If Hyprland rejects the
+   new line, `setup` restores the previous file.
 
-After that, steps 3 to 5 below are optional. `opendictate shortcut status`
-shows the current shortcut later, `opendictate shortcut set f9` changes it
-without questions.
+`opendictate shortcut status` shows the current shortcut later,
+`opendictate shortcut set f9` changes it without questions.
+
+## Manage local models
+
+Models live under `~/.local/share/opendictate/models/`
+(`$XDG_DATA_HOME/opendictate/models/`, mode `0700`). Dictation itself never
+triggers a silent download:
+
+```bash
+opendictate model status            # installed models, language pairs and sizes
+opendictate model download speech   # download the local speech model (~640 MiB, CC BY 4.0)
+opendictate model download de-en    # download a local translation pair (e.g. de-en, en-fr)
+opendictate model remove de-en      # delete a single language pair
+opendictate model remove all        # delete all local models and stop the worker
+```
+
+- **Supported local languages:** Parakeet recognises 25 European languages
+  (including German, English, French, Spanish, Italian, Portuguese, Dutch,
+  Polish and Ukrainian) with punctuation and capitalisation.
+- **Local translation:** Firefox Translations translates offline into all 13
+  OpenDictate target languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`,
+  `tr`, `uk`, `ja`, `zh`, `ko`) — directly to or from English in one step, or
+  locally in two steps via English between two other languages (both pairs must
+  be installed, e.g. `de-en` and `en-fr`).
+- **Warm background worker:** as soon as recording starts,
+  `opendictate model-daemon` pre-warms the local model in memory so there is no
+  cold load delay when you stop speaking. It exits automatically after 30
+  minutes of inactivity or on `opendictate model stop`.
+- **German numbers as digits:** spoken German times and numbers from 13 upwards
+  are formatted as digits automatically before optional translation (e.g.
+  `14:30 Uhr`, `24`, `100 Prozent`, `50 Euro`).
 
 **By hand instead:**
 
-**1. Store the API key.** The key is only accepted through a pipe, never as an
-argument or environment variable. This command asks for it without showing it
-(paste the key, press Enter):
-
-```bash
-read -rsp "OpenAI API key: " key && printf '%s' "$key" | opendictate secrets set-api-key; unset key
-opendictate secrets status
-```
-
-`secrets status` reports `api-key=present` when it worked.
-
-**2. Pick a shortcut.** OpenDictate does not bring its own shortcut; you bind
-`opendictate toggle` to a key in Hyprland, for example Super+D. Check first
-that the key is free.
+**1. Download the local model and pick a shortcut.** Run
+`opendictate model download speech`, then bind `opendictate toggle` to a free
+key in Hyprland, for example Super+D.
 
 Omarchy 4 with Lua config (Hyprland 0.56): add a line to
 `~/.config/hypr/bindings.lua`:
@@ -161,21 +192,21 @@ bind = SUPER, D, exec, opendictate toggle
 
 Hyprland reloads the change when you save.
 
-**3. Bar indicator (optional).** Blink, the OpenDictate cursor, shows in the bar
+**2. Bar indicator (optional).** Blink, the OpenDictate cursor, shows in the bar
 whether OpenDictate is listening or writing, and the selected target language; a
 click toggles translation. Setup under
 [Bar indicator](#bar-indicator).
 
-**4. Language.** Messages and help follow your system language: German when
+**3. Language.** Messages and help follow your system language: German when
 `LC_ALL`, `LC_MESSAGES` or `LANG` (the first one set) starts with `de`, English
 otherwise. On a German system the spoken language also starts as German;
 otherwise it is detected. To set it, use for example
 `opendictate settings language en`, or `opendictate settings language auto` to
 detect it.
 
-**5. Translation (optional).** `opendictate settings target de` translates every
-dictation into German (any language code works, for example `en`, `fr`, `es`),
-and `opendictate settings target off` turns it off again.
+**4. Translation (optional).** `opendictate settings target en` translates every
+dictation into English (locally run `opendictate model download de-en` once
+first), and `opendictate settings target off` turns it off again.
 
 ## Use
 
@@ -196,15 +227,26 @@ off. `opendictate cancel` stops a running recording; the recording is kept for
 
 ## Custom server
 
-Instead of OpenAI, OpenDictate can send recordings to your own server that
-speaks the OpenAI API, for example a speech model on this computer. That
-costs nothing per minute and the recording does not leave the machine.
+Under *Advanced*, OpenDictate can also send recordings to your own server that
+speaks the OpenAI API, or to OpenAI itself.
+
+For OpenAI, store your API key once (accepted only through a pipe, never as an
+argument or environment variable) and select the service:
+
+```bash
+read -rsp "OpenAI API key: " key && printf '%s' "$key" | opendictate secrets set-api-key; unset key
+opendictate settings service openai
+opendictate secrets status          # reports api-key=present
+```
+
+For a custom server speaking the OpenAI API:
 
 ```bash
 opendictate settings server http://127.0.0.1:8080/v1
 opendictate settings model NAME              # the model name your server expects
 opendictate settings translation-model NAME  # only if you translate
-opendictate settings server off              # back to OpenAI
+opendictate settings service local           # back to the built-in local model
+opendictate settings server off              # selects OpenAI
 ```
 
 - The **server address** is the base address including `/v1`. OpenDictate
@@ -223,13 +265,13 @@ opendictate settings server off              # back to OpenAI
 - Model names are free-form with a custom server; with OpenAI only the known
   transcription models are accepted. `settings server off` resets a model
   OpenAI does not offer.
-- Alternatively the environment variable `OPENAI_BASE_URL` sets the address;
-  a stored address wins. Hyprland must see the variable, not just your shell.
-  Whoever can set this variable for your session redirects your recordings,
-  texts and, for an `https://` address not on this computer, your API key to
-  that server.
-- Local models on the CPU are slow, so OpenDictate waits up to 2 minutes for a
-  custom server (plus upload time) instead of 15 seconds.
+- Alternatively the environment variable `OPENAI_BASE_URL` sets the address when
+  neither local mode (`service local`) nor a stored address is active. Hyprland
+  must see the variable, not just your shell. Whoever can set this variable for
+  your session redirects your recordings, texts and, for an `https://` address
+  not on this computer, your API key to that server.
+- Local models on the CPU can take longer, so OpenDictate waits up to 2 minutes
+  for a custom server (plus upload time) instead of 15 seconds.
 - The log names only the server's host, never its path or a key.
 
 Example with [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
@@ -241,8 +283,8 @@ whisper-server -m models/ggml-base.bin --host 127.0.0.1 --port 8080 \
 opendictate settings server http://127.0.0.1:8080/v1
 ```
 
-**Only OpenAI is verified.** Custom servers are new in this beta; whether a
-given server works is exactly the feedback we are looking for.
+Custom servers are optional under *Advanced*; whether a given server works
+smoothly in daily use is exactly the feedback we are looking for.
 
 ## When something goes wrong
 
@@ -267,44 +309,53 @@ most:
 
 - Pasting into Chromium, Electron and Discord windows (only a text editor
   and a terminal are tested).
-- Mixed languages within one dictation with translation.
+- Mixed languages within one dictation with translation, and two-step local
+  translation via English (`du`/`Sie` collapse onto `you` in the English step).
 - Cancel or network loss exactly during translation.
 - The timeouts (network error after about 20 seconds) are only tested
   offline.
-- Hyprland only, Arch-based systems only. No settings window, no
-  push-to-talk. Explicit vocabulary is implemented in the CLI; live recognition
-  with those hints is not yet accepted. Only OpenAI is verified; custom
-  servers are untested.
+- Hyprland only, Arch-based systems only. No settings window. The built-in local
+  model, hold-to-talk and explicit vocabulary are verified offline (including
+  real ONNX models on the DACH reference corpus); live microphone acceptance on
+  omarchy is pending before the next pre-release.
 - At most 90 seconds per dictation.
 
 ## Privacy in short
 
-The recording goes to OpenAI over HTTPS for transcription; with translation on,
-the text then goes to OpenAI for translation. To no one else. With a
-[custom server](#custom-server), both go only to that server instead. Details:
-[PRIVACY.md](../PRIVACY.md#linux-cli).
+By default (`service local`), speech recognition and translation run directly on
+your own computer; neither audio nor text is sent anywhere. OpenDictate
+downloads models only on explicit command over HTTPS with SHA-256 verification.
+If you choose OpenAI or a [custom server](#custom-server) under *Advanced*, the
+recording goes over HTTPS to that service (followed by the text when translation
+is on). Details: [PRIVACY.md](../PRIVACY.md#linux-cli).
 
 ## All commands
 
 ```bash
-opendictate setup                   # guided setup: key or custom server, shortcut
+opendictate setup                   # guided setup: local model and shortcut
 opendictate toggle                  # start or stop a dictation
+opendictate model status            # show installed local models and sizes
+opendictate model download speech   # download local speech model (`de-en` etc. for translation)
+opendictate model remove all        # delete local models (`speech`, pair or `all`)
 opendictate status                  # idle / starting / recording / processing / delivering
 opendictate bar                     # status as a JSON line for the bar (`waybar` works too)
 opendictate cancel                  # safely cancel recording/processing
-opendictate retry                   # send the last kept recording again
-opendictate retry --skipped         # send the last too short or silent one anyway
+opendictate retry                   # process the last kept recording again
+opendictate retry --skipped         # process the last too short or silent one anyway
 opendictate version                 # show the version
 opendictate settings show
-opendictate settings model gpt-transcribe
 opendictate settings language en    # `auto` to detect the language
 opendictate settings target de      # translate dictations into German; `off` to stop
 opendictate settings target toggle  # off, or on with the last target language (else en)
 opendictate settings insert off     # clipboard only, no auto-paste
-opendictate settings translation-model gpt-5.4-mini
-opendictate settings server http://127.0.0.1:8080/v1  # custom server; `off` for OpenAI
 opendictate shortcut status         # current shortcut, which keys are free
 opendictate shortcut set f9         # super-d, f9 or right-alt into the Hyprland config
+opendictate vocabulary add "wrong -> Right"  # save a word or replacement
+# Advanced (custom server or OpenAI):
+opendictate settings service local  # local | custom | openai
+opendictate settings server http://127.0.0.1:8080/v1  # custom server; `off` for OpenAI
+opendictate settings model gpt-transcribe
+opendictate settings translation-model gpt-5.4-mini
 opendictate secrets status
 ```
 
@@ -457,33 +508,43 @@ have not yet been established for this script.
 
 ## Vocabulary
 
-Add your own words and names with `opendictate vocabulary add "Pull Request"`.
-Use `vocabulary list`, `vocabulary remove "Pull Request"` and `vocabulary clear`
-to manage them. The list stays in your private settings file and is sent as
-`prompt` to your chosen transcription service, including a custom server.
+Add your own words, names and replacements with
+`opendictate vocabulary add "Pull Request"` or
+`opendictate vocabulary add "wrong -> Right"`. Use `vocabulary list`,
+`vocabulary remove "Pull Request"` and `vocabulary clear` to manage them. The
+list stays in your private settings file. In local mode OpenDictate normalises
+casing and explicit replacements on word boundaries directly on your computer
+(before optional translation); with OpenAI or a custom server, the canonical
+target terms are sent as `prompt` to your chosen transcription service.
 Limits: 64 entries and 800 UTF-8 bytes including separators; no empty entries,
 controls or surrounding whitespace. Nothing learns automatically. Settings and
 reports show only the number of entries; operational logs never include them.
 
 ## Switch services without losing the server
 
-`opendictate settings service openai` keeps the custom address and its models;
-`settings service custom` restores them and requires a stored address.
-`settings server off` is an alias for the OpenAI choice. Setting the first
-custom address selects it; later address edits keep the existing choice.
-Each service retains its own transcription and translation models; `settings
-model` and `settings translation-model` edit the active service. Existing
-settings with a server migrate their model names to the custom side. Legacy
-custom model names also migrate when no address or environment override is
-present, keeping the settings readable and restoring OpenAI's default model.
-After an address edit, the output shows the actual active service. If the
-stored address is inactive, it explains how to select it; no key is sent there.
+On new installations `opendictate settings service local` ("On this computer")
+is selected by default; existing settings files without a `service` field keep
+their previous service unchanged. Under *Advanced*,
+`opendictate settings service openai` selects OpenAI (while keeping a stored
+custom address and its models), whereas `settings service custom` restores the
+custom server and requires a stored address. `settings server off` is an alias
+for the OpenAI choice. Setting the first custom address selects it; later
+address edits keep the existing choice. Both server services retain their own
+transcription and translation models; `settings model` and
+`settings translation-model` edit the active server service. Existing settings
+with a server migrate their model names to the custom side. Legacy custom model
+names also migrate when no address or environment override is present, keeping
+the settings readable and restoring OpenAI's default model. After an address
+edit, the output shows the actual active service. If the stored address is
+inactive, it explains how to select it; no key is sent there.
 
-The existing environment precedence remains: a selected stored custom address
-wins over `OPENAI_BASE_URL`. Without an active stored address, that variable
-still redirects requests, including after `service openai` or `server off`.
-Unset it to use OpenAI itself. `settings show` and the bar tooltip show the
-actual service; the tooltip includes only a custom host, never its full URL.
+In local mode (`service local`), `OPENAI_BASE_URL` is ignored. Under `openai` or
+`custom`, the existing environment precedence remains: a selected stored custom
+address wins over `OPENAI_BASE_URL`; without an active stored address, that
+variable still redirects requests, including after `service openai` or
+`server off`. Unset it to use OpenAI itself. `settings show` and the bar tooltip
+show the actual service; the tooltip includes only a custom host, never its full
+URL.
 
 ## Tap or hold the shortcut
 

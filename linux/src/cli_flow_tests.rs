@@ -41,6 +41,10 @@ impl Fixture {
                 Some(fixture.root.join("data").into_os_string()),
             ),
             (
+                "XDG_DATA_HOME",
+                Some(fixture.root.join("models").into_os_string()),
+            ),
+            (
                 "XDG_RUNTIME_DIR",
                 Some(fixture.root.join("runtime").into_os_string()),
             ),
@@ -367,4 +371,51 @@ fn cancel_dispatch_covers_idle_starting_recording_processing_and_delivering() {
         drop(guard);
         fs::remove_file(socket).unwrap();
     }
+}
+
+#[test]
+fn local_mode_missing_model_keeps_authenticated_recording_without_cloud_fallback() {
+    let fixture = Fixture::new();
+    let path = fixture.recording("local-missing.wav", 8_000);
+    let original = fs::read(&path).unwrap();
+    let guard = fixture.guard(state::State::Processing);
+    let error = process_new_recording(&path, None, &guard).unwrap_err();
+    assert!(error.contains("opendictate model download speech"));
+    assert!(error.contains("opendictate retry"));
+    let recovery_dir = paths::recovery_dir().unwrap();
+    let (entry, authenticated) =
+        recovery::newest_authenticated(&recovery_dir, &fixture.auth, false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(authenticated, original);
+    let log = fs::read_to_string(paths::worker_log_path().unwrap()).unwrap();
+    assert!(log
+        .lines()
+        .any(|l| l == "transcription-started service=local"));
+    assert!(log.lines().any(|l| l == "recording-kept"));
+    recovery::delete(&entry).unwrap();
+}
+
+#[test]
+fn german_spoken_numbers_become_digits_before_translation() {
+    let fixture = Fixture::new();
+    let (endpoint, stub) = test_http::serve(
+        "200 OK",
+        r#"{"text":"Treffen um zehn Uhr dreißig für fünfundzwanzig Euro."}"#,
+    );
+    fixture.server(&endpoint);
+    let path = fixture.recording("numbers.wav", 8_000);
+    let copied_file = fixture.root.join("copied.txt");
+    fixture.command(
+        "wl-copy",
+        &format!("/bin/cat > '{}'", copied_file.display()),
+    );
+    fixture.run(&["settings", "insert", "off"]).unwrap();
+    let guard = fixture.guard(state::State::Processing);
+    process_new_recording(&path, None, &guard).unwrap();
+    stub.join().unwrap();
+    assert_eq!(
+        fs::read_to_string(copied_file).unwrap(),
+        "Treffen um 10:30 Uhr für 25 Euro."
+    );
 }
