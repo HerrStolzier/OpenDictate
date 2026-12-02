@@ -13,9 +13,10 @@ mit Nachweisen; [CHECKS.md](CHECKS.md) die Prüfwege.
 
 ## Grundsätze
 
-- **Fünf Tracks parallel:** macOS, iOS, Windows, Linux und Android laufen weiter
-  parallel (bestätigt am 2. Dezember 2026; Android rückt durch Bastis Wechsel auf ein
-  Android-Handy näher).
+- **Fünf Tracks parallel (2. Dezember 2026):** Alle fünf Plattformen laufen weiter
+  parallel. Weil Basti persönlich auf Linux und Android wechselt, werden diese beiden
+  Tracks aktiv vorangetrieben; das Apple-Ökosystem (macOS, iOS) bleibt wegen der
+  großen Nutzerbasis gleichwertig relevant.
 - **Erst echtes Beta-Feedback, dann Name und Firma (2. Dezember 2026):** Erst echte
   Rückmeldungen fremder Beta-Nutzer prüfen, bevor neuer Name, Markenanwalt,
   Firmengründung und Bezahlweg geklärt werden.
