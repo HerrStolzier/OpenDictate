@@ -5,15 +5,20 @@
 Gesprochenen Text per Tastenkombination aufnehmen, transkribieren, wahlweise
 in eine gewählte Zielsprache übersetzen und in der zuvor aktiven Anwendung
 verfügbar machen: immer über die Zwischenablage, wo belegt auch durch
-automatisches Einfügen. Zielgruppe (Entscheidung vom 2. Oktober 2026):
-technisch versierte Nutzer, die einen eigenen API-Schlüssel einrichten können.
+automatisches Einfügen. Primärer Zielmarkt (Entscheidung vom 2. Dezember 2026):
+deutschsprachige Nutzer im **DACH-Raum**; neuer Standardweg ist **rein lokal
+auf dem Gerät** (Spracherkennung und Übersetzung offline, ohne Konto und ohne
+API-Schlüssel). Bestehende OpenAI-/Eigener-Server-Wege in macOS und Linux
+bleiben vorerst unauffällig unter *Erweitert*, werden aber nicht mehr beworben
+oder ausgebaut.
 
 Verkaufsargumente (Hauptargument seit 12. Oktober 2026 ist das erste):
 
-- Kostenlos oder fast kostenlos, ohne Abo: Mit einem Modell auf dem eigenen
-  Rechner (eigener Server, Stufe 1) kostet ein Diktat nichts; am Mac seit der
-  Beta 12, unter Linux seit der ersten Beta. Ohne Terminal-Einrichtung erst mit
-  Stufe 2 (Modell in der App).
+- 100 % lokal und ohne Abo: Spracherkennung und Übersetzung laufen direkt auf
+  dem eigenen Gerät — ohne Cloud-Konto, ohne API-Schlüssel und ohne laufende
+  Kosten. Bisher am iPhone direkt in der App (Parakeet + Apple-Übersetzung) und
+  auf Mac/Linux über einen lokalen Server (Stufe 1); ohne Terminal-Einrichtung
+  auf allen Plattformen mit Stufe 2 (lokale Modelle direkt in der App).
 - Abrechnung pro gesprochener Minute statt Pauschale (belegt: 0,0045 $/min,
   rund 0,1 Cent bei einem typischen Diktat von rund 15 Sekunden, rund 18,5
   Stunden Sprache für den Preis einer 5-$-Monatspauschale). Die Zahlen stammen
@@ -185,6 +190,7 @@ Preismodells und der Gaming-Ursprung verloren.
 
 | Datum | Entscheidung | Quelle |
 | --- | --- | --- |
+| 2. Dezember 2026 | **DACH-Fokus & Lokal-first ohne Cloud als Hauptweg (Option 1):** OpenDictate richtet sich primär an deutschsprachige Nutzer im DACH-Raum und startet künftig rein lokal (Spracherkennung **und** Übersetzung offline auf dem Gerät, ohne API-Schlüssel oder Cloud-Konto). Neue Plattformen (Android, Windows, Linux-Ausbau) und das Onboarding werden rein lokal gebaut; bestehende OpenAI-/Eigener-Server-Pfade in macOS und Linux bleiben vorerst unauffällig unter *Erweitert* erhalten, werden aber weder beworben noch weiter ausgebaut. Modellwahl (z. B. Parakeet für STT, Firefox Translations/Bergamot als leichter Offline-Übersetzer, optional später größeres Modell nach DACH-Qualitäts- und Lizenzprüfung) richtet sich zuerst nach Deutsch/DACH. | [ROADMAP](ROADMAP.md#grundsätze); Bastis Nachrichten vom 2. Dezember 2026 |
 | 2. Dezember 2026 | Reihenfolge vor dem Verkauf umgedreht: Erst echtes Beta-Feedback fremder Nutzer einholen und prüfen, ob Nachfrage da ist; erst danach neuen Namen, Markenanwalt, Firmengründung und Bezahlweg klären. Der Start der öffentlichen Beta-Ankündigung selbst bleibt wegen Entscheidungsmüdigkeit vorerst zurückgestellt. | [ROADMAP](ROADMAP.md#plattformübergreifend); Bastis Nachricht vom 2. Dezember 2026 |
 | 2. Dezember 2026 | Alle fünf Plattformen laufen weiter parallel. Der persönliche Fokus verschiebt sich stärker auf Linux und Android (weil Basti im Alltag darauf wechselt), sodass diese Tracks aktiv vorangetrieben werden; das Apple-Ökosystem (macOS und iOS) bleibt wegen der großen Nutzerbasis gleichwertig relevant. | [ROADMAP](ROADMAP.md#grundsätze); Bastis Nachrichten vom 2. Dezember 2026 |
 | 2. Dezember 2026 | Doku-Diät: `PROJECT.md` auf den echten Stand gezogen (iOS-Tastatur, Android, Preismodell-Reihenfolge) und `ROADMAP.md` spürbar entschlackt (nur aktueller Stand und nächste konkrete Schritte je Track); keine neuen langen Planungsdokumente mehr anlegen. | [ROADMAP](ROADMAP.md); Bastis Nachricht vom 2. Dezember 2026 |
