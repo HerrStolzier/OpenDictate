@@ -6,7 +6,11 @@ mod i18n;
 mod insert;
 mod ipc;
 mod keyring;
+mod local_daemon;
+mod local_engine;
+mod model_store;
 mod notify;
+mod ort_ffi;
 mod paths;
 mod policy;
 mod record;
@@ -16,6 +20,7 @@ mod server;
 mod settings;
 mod setup;
 mod shortcut;
+mod spoken_numbers;
 mod state;
 mod transcribe;
 mod translate;
@@ -44,13 +49,16 @@ const CLIPBOARD_SPIKE_EN: &str = "OpenDictate: clipboard ok.";
 const USAGE_DE: &str = "\
 opendictate — Diktieren für Hyprland (Beta)
 
-Zum Start: `opendictate setup` richtet Schlüssel oder eigenen Server und das
-Kürzel ein.
+Zum Start: `opendictate setup` lädt das lokale Sprachmodell und richtet dein
+Tastenkürzel ein — ohne Konto und ohne API-Schlüssel.
 
 Befehle:
-  setup                  geführte Einrichtung: Dienst und Kürzel
+  setup                  geführte Einrichtung: lokales Modell und Kürzel
   toggle                 Diktat starten oder beenden
-  vocabulary add WORT    eigenes Wort oder Namen als Erkennungshilfe speichern
+  model status           geladene lokale Modelle und Größen anzeigen
+  model download ZIEL    Modell laden (`speech` oder Sprachpaar wie `de-en`)
+  model remove ZIEL      lokales Modell löschen (`speech`, Paar oder `all`)
+  vocabulary add WORT    eigenes Wort oder Ersetzung (`alt -> Neu`) speichern
   vocabulary remove WORT Eintrag entfernen; `list` zeigt, `clear` leert die Liste
 
   start                  Aufnahme starten; laufende Aufnahme bleibt unverändert
@@ -59,38 +67,40 @@ Befehle:
   bar                    Status als JSON-Zeile für Omarchy-Leiste oder Waybar
   cancel                 Aufnahme oder Verarbeitung sicher abbrechen
   report                 Fehlerbericht prüfen und im Browser öffnen; --print nur Adresse
-  retry                  letzte gesicherte Aufnahme nochmal senden
-  retry --openai         letzte gesicherte Aufnahme ausdrücklich einmal an OpenAI senden
-  retry --skipped        letzte zu kurze oder stille Aufnahme trotzdem senden
+  retry                  letzte gesicherte Aufnahme nochmal verarbeiten
+  retry --skipped        letzte zu kurze oder stille Aufnahme trotzdem verarbeiten
   copy-status            festen Statustext in die Zwischenablage
-  secrets probe          Schlüsselbund prüfen: schreiben, lesen, löschen
-  secrets status         zeigt, ob API-Schlüssel und Sicherungsschlüssel da sind
-  secrets set-api-key    API-Schlüssel über stdin speichern (kein Argument)
-  secrets init-auth      Sicherungsschlüssel (für gesicherte Aufnahmen) anlegen
-  settings show          Modell, Sprache und Übersetzung anzeigen
-  settings model NAME    Modell für die Abschrift setzen
+  settings show          Dienst, Sprache und Übersetzung anzeigen
   settings language CODE Sprache setzen; `auto` für Erkennung
   settings target CODE   Übersetzen in Zielsprache, z. B. `en`; `off` aus
   settings target toggle Übersetzung aus- oder mit letzter Zielsprache einschalten
   settings insert on|off automatisch ins Fenster einfügen, in dem du gestartet hast
-  settings translation-model NAME  Modell für die Übersetzung setzen
-  settings service openai|custom  Dienst wählen, Adresse und Modelle behalten
-  settings server URL    Eigener Server: Server-Adresse inkl. /v1; `off` = OpenAI
   shortcut status        Kürzel und freie Tasten anzeigen
   shortcut set KÜRZEL    super-d, f9 oder right-alt in die Hyprland-Konfiguration
-  usage                  lokale Verbrauchsschätzung; `usage reset` setzt sie zurück
+  usage                  lokale Verbrauchsanzeige; `usage reset` setzt sie zurück
   version                Version anzeigen
+
+Erweitert (eigener Server oder OpenAI):
+  settings service local|custom|openai  Dienst wählen, Adresse und Modelle behalten
+  settings server URL    Eigener Server: Server-Adresse inkl. /v1; `off` = OpenAI
+  settings model NAME    Modell für die Abschrift (Server / OpenAI) setzen
+  settings translation-model NAME  Modell für die Übersetzung (Server / OpenAI)
+  secrets probe|status|set-api-key|init-auth  Schlüsselbund verwalten
+  retry --openai         gesicherte Aufnahme ausdrücklich einmal an OpenAI senden
 ";
 const USAGE_EN: &str = "\
 opendictate — dictation for Hyprland (beta)
 
-To begin: `opendictate setup` sets up your key or custom server and the
-shortcut.
+To begin: `opendictate setup` downloads the local speech model and sets up your
+shortcut — no account and no API key required.
 
 Commands:
-  setup                  guided setup: service and shortcut
+  setup                  guided setup: local model and shortcut
   toggle                 start or stop a dictation
-  vocabulary add WORD    save a word or name as a recognition hint
+  model status           show installed local models and sizes
+  model download TARGET  download a model (`speech` or pair such as `de-en`)
+  model remove TARGET    delete a local model (`speech`, pair or `all`)
+  vocabulary add WORD    save a word or replacement (`wrong -> Right`)
   vocabulary remove WORD remove an entry; `list` shows, `clear` empties the list
 
   start                  start recording; an existing recording stays unchanged
@@ -99,27 +109,26 @@ Commands:
   bar                    status as a JSON line for the Omarchy bar or Waybar
   cancel                 safely cancel a recording or processing
   report                 review a problem report and open the browser; --print prints URL
-  retry                  send the last kept recording again
-  retry --openai         explicitly send the last kept recording to OpenAI once
-  retry --skipped        send the last too short or silent recording anyway
+  retry                  process the last kept recording again
+  retry --skipped        process the last too short or silent recording anyway
   copy-status            put a fixed status text in the clipboard
-  secrets probe          check the keyring: write, read, delete
-  secrets status         whether the API key and the key for kept recordings exist
-  secrets set-api-key    store the API key from stdin (no argument)
-  secrets init-auth      create the key for kept recordings if it is missing
-  settings show          show model, language and translation
-  settings model NAME    set the transcription model
+  settings show          show service, language and translation
   settings language CODE set the spoken language; `auto` to detect it
   settings target CODE   translate into a language, e.g. `en`; `off` to stop
   settings target toggle turn translation off, or on with the last language
   settings insert on|off paste the text into the window you started in
-  settings translation-model NAME  set the model for translation
-  settings service openai|custom  choose service, keep address and models
-  settings server URL    custom server: server address incl. /v1; `off` = OpenAI
   shortcut status        show the shortcut and which keys are free
   shortcut set KEY       write super-d, f9 or right-alt into the Hyprland config
-  usage                  local usage estimate; `usage reset` clears it
+  usage                  local usage summary; `usage reset` clears it
   version                show the version
+
+Advanced (custom server or OpenAI):
+  settings service local|custom|openai  choose service, keep address and models
+  settings server URL    custom server: server address incl. /v1; `off` = OpenAI
+  settings model NAME    set the transcription model (server / OpenAI)
+  settings translation-model NAME  set the translation model (server / OpenAI)
+  secrets probe|status|set-api-key|init-auth  manage keyring entries
+  retry --openai         explicitly send the last kept recording to OpenAI once
 ";
 
 fn main() {
@@ -148,6 +157,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         ["setup"] => setup::run(),
+        ["model", rest @ ..] => model_store::run_cli(rest),
+        ["model-daemon"] => local_daemon::run_daemon(),
         ["vocabulary", "add", word] => vocabulary(Some((true, word))),
         ["vocabulary", "remove", word] => vocabulary(Some((false, word))),
         ["vocabulary", "list"] => vocabulary(None),
@@ -186,6 +197,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         ["settings", "insert", "on"] => settings_insert(true),
         ["settings", "insert", "off"] => settings_insert(false),
         ["settings", "translation-model", model] => settings_translation_model(model),
+        ["settings", "service", "local"] => settings_service(settings::Service::Local),
         ["settings", "service", "openai"] => settings_service(settings::Service::Openai),
         ["settings", "service", "custom"] => settings_service(settings::Service::Custom),
         ["settings", "server", "off"] => settings_server_off(),
@@ -554,6 +566,25 @@ fn settings_show() -> Result<(), String> {
             settings.vocabulary.len()
         )
     );
+    if settings.is_local() {
+        println!(
+            "{}",
+            i18n::t("Dienst: Auf diesem Rechner", "Service: On this computer")
+        );
+        let tr_model = if settings.target_language.is_some() {
+            "firefox-translations-int8"
+        } else {
+            "local"
+        };
+        println!(
+            "model={} language={} target={} translation-model={tr_model} insert={} server=local",
+            model_store::manifest().speech.id,
+            settings.language.as_deref().unwrap_or("auto"),
+            settings.target_language.as_deref().unwrap_or("off"),
+            if settings.auto_insert { "on" } else { "off" },
+        );
+        return Ok(());
+    }
     let (server, source) = settings.resolve_server()?;
     println!(
         "{}",
@@ -799,7 +830,7 @@ fn settings_server(address: &str) -> Result<(), String> {
     }
     let (active, _) = settings.resolve_server()?;
     settings_show()?;
-    if active.base() != server.base() {
+    if settings.is_local() || active.base() != server.base() {
         println!(
             "{}",
             i18n::t(
@@ -1034,6 +1065,13 @@ fn worker() -> Result<(), String> {
         return Err(error);
     }
     log_ops("recording-started");
+    if let Ok(saved) =
+        paths::settings_path().and_then(|p| settings::Settings::load(&p).map_err(io::Error::other))
+    {
+        if saved.is_local() {
+            local_daemon::warm_in_background(saved.language, saved.target_language);
+        }
+    }
     prune_stale_pending();
     let event = ipc::wait_for_stop(&listener, Instant::now() + record::MAX_RECORDING, &log_ops);
     state_guard
@@ -1053,29 +1091,36 @@ fn worker() -> Result<(), String> {
     process_new_recording(&recording.path, target.as_ref(), &state_guard)
 }
 
-fn process_new_recording(
-    path: &Path,
-    target: Option<&window::TargetWindow>,
+fn normalize_german_numbers(transcript: String, settings: &settings::Settings) -> String {
+    if settings
+        .language
+        .as_deref()
+        .is_none_or(|l| model_store::primary_lang(l) == "de")
+    {
+        spoken_numbers::written(&transcript)
+    } else {
+        transcript
+    }
+}
+
+fn recognize_and_translate(
+    audio_bytes: &[u8],
+    saved: &settings::Settings,
+    openai_override: bool,
     state_guard: &state::StateGuard,
-) -> Result<(), String> {
-    clear_network_hint();
-    let result = (|| {
-        ensure_not_cancelled(state_guard)?;
-        let prepared = match record::prepare_for_upload(path)? {
-            record::Upload::Ready(prepared) => prepared,
-            record::Upload::Skipped(message) => return Ok(Some(message)),
-        };
-        ensure_not_cancelled(state_guard)?;
-        let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
-        let (settings, server) = saved.for_request()?;
-        let api_key = api_key_for(&server)?;
-        log_ops(&format!("transcription-started{}", server_log(&server)));
-        let transcript = transcribe::Transcriber::new(&server)
-            .transcribe(prepared.path(), api_key.as_deref(), &settings)
-            .inspect_err(|error| {
-                mark_network_failure(error);
-                log_ops("transcription-failed");
-            })?;
+    is_retry: bool,
+) -> Result<(settings::Settings, String, Option<usage::Receipt>), String> {
+    let start_event = if is_retry {
+        "retry-started"
+    } else {
+        "transcription-started"
+    };
+
+    if !openai_override && saved.is_local() {
+        log_ops(&format!("{start_event} service=local"));
+        let transcript = local_daemon::transcribe_bytes(audio_bytes, saved).inspect_err(|_| {
+            log_ops("transcription-failed");
+        })?;
         ensure_not_cancelled(state_guard)?;
         if transcript.is_empty() {
             log_ops("transcription-failed");
@@ -1084,24 +1129,94 @@ fn process_new_recording(
                 "No text came back. Your recording is kept."
             ));
         }
-        let (text, translation_usage) = deliverable_text(
-            transcript,
-            &settings,
-            &server,
-            api_key.as_deref(),
-            state_guard,
-        )?;
-        ensure_not_cancelled(state_guard)?;
-        let usage_receipt = fs::read(prepared.path()).map_err(|_| ()).and_then(|audio| {
-            usage::record(&audio, &server, &settings, translation_usage).map_err(|_| ())
-        });
-        let usage_receipt = match usage_receipt {
+        let text = match saved.target_language.as_deref() {
+            None => transcript,
+            Some(target) => {
+                log_ops(&format!(
+                    "translation-started target={target} service=local"
+                ));
+                let translated =
+                    local_daemon::translate(&transcript, saved.language.as_deref(), target)
+                        .inspect_err(|_| {
+                            log_ops("translation-failed");
+                        })?;
+                ensure_not_cancelled(state_guard)?;
+                if translated.is_empty() {
+                    log_ops("translation-failed");
+                    return Err(tr!("Leere Übersetzung.", "Empty translation."));
+                }
+                translated
+            }
+        };
+        let usage_receipt = match usage::record_local(audio_bytes, saved.target_language.is_some())
+        {
             Ok(receipt) => Some(receipt),
-            Err(()) => {
+            Err(_) => {
                 log_ops("usage-write-failed");
                 None
             }
         };
+        return Ok((saved.clone(), text, usage_receipt));
+    }
+
+    let (settings, server) = if openai_override {
+        (openai_retry_settings(saved), server::Server::openai())
+    } else {
+        saved.for_request()?
+    };
+    let api_key = api_key_for(&server)?;
+    log_ops(&format!("{start_event}{}", server_log(&server)));
+    let transcript = transcribe::Transcriber::new(&server)
+        .transcribe_bytes(audio_bytes, api_key.as_deref(), &settings)
+        .inspect_err(|error| {
+            mark_network_failure(error);
+            log_ops("transcription-failed");
+        })?;
+    ensure_not_cancelled(state_guard)?;
+    if transcript.is_empty() {
+        log_ops("transcription-failed");
+        return Err(tr!(
+            "Kein Text erkannt. Die Aufnahme bleibt gesichert.",
+            "No text came back. Your recording is kept."
+        ));
+    }
+    let transcript = normalize_german_numbers(transcript, &settings);
+    let (text, translation_usage) = deliverable_text(
+        transcript,
+        &settings,
+        &server,
+        api_key.as_deref(),
+        state_guard,
+    )?;
+    ensure_not_cancelled(state_guard)?;
+    let usage_receipt = match usage::record(audio_bytes, &server, &settings, translation_usage) {
+        Ok(receipt) => Some(receipt),
+        Err(_) => {
+            log_ops("usage-write-failed");
+            None
+        }
+    };
+    Ok((settings, text, usage_receipt))
+}
+
+fn process_new_recording(
+    path: &Path,
+    target: Option<&window::TargetWindow>,
+    state_guard: &state::StateGuard,
+) -> Result<(), String> {
+    clear_network_hint();
+    let result: Result<Option<String>, String> = (|| {
+        ensure_not_cancelled(state_guard)?;
+        let prepared = match record::prepare_for_upload(path)? {
+            record::Upload::Ready(prepared) => prepared,
+            record::Upload::Skipped(message) => return Ok(Some(message)),
+        };
+        ensure_not_cancelled(state_guard)?;
+        let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
+        let audio = fs::read(prepared.path())
+            .map_err(|_| tr!("Aufnahme nicht lesbar.", "Recording unreadable."))?;
+        let (settings, text, usage_receipt) =
+            recognize_and_translate(&audio, &saved, false, state_guard, false)?;
         finish_usage(state_guard, usage_receipt)?;
         state_guard
             .set(state::State::Delivering)
@@ -1259,44 +1374,9 @@ fn retry(skipped: bool, openai: bool) -> Result<(), String> {
     };
     ensure_not_cancelled(&state_guard)?;
     let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
-    let (settings, server) = if openai {
-        (openai_retry_settings(&saved), server::Server::openai())
-    } else {
-        saved.for_request()?
-    };
     clear_network_hint();
-    let api_key = api_key_for(&server)?;
-    log_ops(&format!("retry-started{}", server_log(&server)));
-    let transcript = transcribe::Transcriber::new(&server)
-        .transcribe_bytes(&authenticated_bytes, api_key.as_deref(), &settings)
-        .inspect_err(|error| {
-            mark_network_failure(error);
-            log_ops("transcription-failed");
-        })?;
-    ensure_not_cancelled(&state_guard)?;
-    if transcript.is_empty() {
-        log_ops("transcription-failed");
-        return Err(tr!(
-            "Kein Text erkannt. Die Aufnahme bleibt gesichert.",
-            "No text came back. Your recording is kept."
-        ));
-    }
-    let (text, translation_usage) = deliverable_text(
-        transcript,
-        &settings,
-        &server,
-        api_key.as_deref(),
-        &state_guard,
-    )?;
-    ensure_not_cancelled(&state_guard)?;
-    let usage_receipt =
-        match usage::record(&authenticated_bytes, &server, &settings, translation_usage) {
-            Ok(receipt) => Some(receipt),
-            Err(_) => {
-                log_ops("usage-write-failed");
-                None
-            }
-        };
+    let (settings, text, usage_receipt) =
+        recognize_and_translate(&authenticated_bytes, &saved, openai, &state_guard, true)?;
     finish_usage(&state_guard, usage_receipt)?;
     state_guard
         .set(state::State::Delivering)

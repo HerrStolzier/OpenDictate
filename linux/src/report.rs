@@ -80,12 +80,14 @@ fn summary(settings: &Settings, custom: bool, loopback: bool, key: Option<bool>)
     let target = match settings.target_language.as_deref() {
         None => "off",
         Some(
-            language @ ("de" | "en" | "fr" | "es" | "it" | "pt" | "nl" | "pl" | "ja" | "ko" | "zh"
-            | "ar" | "ru"),
+            language @ ("de" | "en" | "fr" | "es" | "it" | "pt" | "nl" | "pl" | "tr" | "uk" | "ja"
+            | "ko" | "zh" | "ar" | "ru"),
         ) => language,
         Some(_) => "other",
     };
-    let model = if crate::settings::validate_model(&settings.model).is_ok() {
+    let model = if settings.is_local() {
+        "local"
+    } else if crate::settings::validate_model(&settings.model).is_ok() {
         settings.model.as_str()
     } else {
         "custom"

@@ -47,8 +47,24 @@ pub fn recovery_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn data_dir() -> io::Result<PathBuf> {
+    let dir = data_home()?.join("opendictate");
+    ensure_owner_directory(&dir)?;
+    Ok(dir)
+}
+
+pub fn models_dir() -> io::Result<PathBuf> {
+    let dir = data_dir()?.join("models");
+    ensure_owner_directory(&dir)?;
+    Ok(dir)
+}
+
 pub fn socket_path() -> io::Result<PathBuf> {
     Ok(runtime_dir()?.join("opendictate.sock"))
+}
+
+pub fn model_socket_path() -> io::Result<PathBuf> {
+    Ok(runtime_dir()?.join("model.sock"))
 }
 
 pub fn state_path() -> io::Result<PathBuf> {
@@ -82,6 +98,15 @@ pub fn state_home() -> io::Result<PathBuf> {
         env::var_os("XDG_STATE_HOME"),
         env::var_os("HOME"),
         ".local/state",
+    )
+}
+
+/// `$XDG_DATA_HOME`, else `~/.local/share`.
+pub fn data_home() -> io::Result<PathBuf> {
+    xdg_base(
+        env::var_os("XDG_DATA_HOME"),
+        env::var_os("HOME"),
+        ".local/share",
     )
 }
 

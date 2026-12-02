@@ -120,17 +120,20 @@ Vollbild-Spielchat, Programme jenseits von Notepad/Chrome.
 
 **Stand:** Pre-Release [`linux-v0.1.0-beta.1`](https://github.com/HerrStolzier/OpenDictate/releases/tag/linux-v0.1.0-beta.1)
 (11. Oktober), täglich auf Bastis Omarchy/Hyprland-Rechner im Einsatz. Auf `main`
-liegen seit 17. Oktober zusätzlich (offline geprüft, 144 Unit- + 2 CLI-Tests):
-Dienst-Auswahl, Halten/Antippen, Vokabular, Verbrauchsanzeige (CLI + Waybar),
+liegen zusätzlich (offline geprüft, 161 Unit- + 5 CLI-Tests sowie echter
+ONNX-Durchlauf auf dem DACH-Referenzset): eingebautes Lokalmodell als neuer
+Standardweg ohne API-Schlüssel (Parakeet TDT 0.6B v3 INT8 + Mozilla Firefox
+Translations INT8 inkl. Zwei-Schritt-Pivot über Englisch, SHA-256-Download,
+warmer `model-daemon`, deutsche Zahlen ab 13 als Ziffern, lokale
+Vokabular-Ersetzungen), Dienst-Auswahl mit OpenAI/eigenem Server unter
+*Erweitert*, Halten/Antippen, Verbrauchsanzeige (CLI + Waybar),
 `opendictate report`, reproduzierbares Paket-Skript.
 
 **Nächste Schritte:**
 
-1. Ein-Klick-Lokalmodell direkt im Tool (Stufe 2: lokale Spracherkennung + lokale
-   Offline-Übersetzung ohne API-Schlüssel und ohne manuellen Terminal-Server);
-   bestehende OpenAI-/Eigener-Server-Optionen bleiben unauffällig unter *Erweitert*.
-2. Einmal live auf omarchy prüfen und Linux-Beta 2 als Pre-Release veröffentlichen,
-   sobald Basti Go gibt.
+1. Einmal live auf omarchy am echten Mikrofon prüfen (`opendictate setup`,
+   lokales Diktat + lokale Übersetzung) und Linux-Beta 2 als Pre-Release
+   veröffentlichen, sobald Basti Go gibt.
 
 **Bekannte Grenzen (Beta):** Nur Hyprland auf Arch/omarchy; Chromium-/Electron-/Discord-Fenster
 und gemischtes Deutsch/Englisch den Beta-Nutzern überlassen.
@@ -140,9 +143,9 @@ und gemischtes Deutsch/Englisch den Beta-Nutzern überlassen.
 | Thema | Stand | Nächster Schritt |
 | --- | --- | --- |
 | Beta-Feedback vor Verkauf | Am 2. Dezember 2026 entschieden ([PROJECT](PROJECT.md#preismodell)): erst Beta-Rückmeldungen, dann neuer Name, Markenanwalt, Firma, Bezahlweg. | Wenn Basti bereit ist: erste öffentliche Beta-Runde (Go je Ort). |
-| Lokale Modelle in der App (Stufe 2, Standardweg) | Am 2. Dezember 2026 als neuer Standardweg ohne Cloud beschlossen (DACH-Fokus). iOS nutzt Parakeet (~500 MB) + Apple-Übersetzung; Mac/Linux/Windows haben bisher nur „Eigener Server“ (Stufe 1). | Ein-Klick-Lokalmodell für Spracherkennung (Parakeet) und Offline-Übersetzung (z. B. Firefox Translations / Bergamot; macOS 26+/iOS 26+ Apple Translation) auf Linux, Android, macOS und Windows; vor fester Modellwahl DACH-Testset messen. |
-| Vokabular & Lernen | Mac hat explizites Vokabular; Linux/Windows-Kern haben die Liste (#164/#166). Mac-Machbarkeit für Textfeld-Mitlesen belegt ([Bericht](docs/machbarkeit-textfeld-lesen-mac-2026-11-26.md)). | Windows-UI und iOS nachziehen; vor Bau von „Lernen aus Korrekturen“ Schalter und `PRIVACY.md` festlegen. |
-| Zahlen als Ziffern | Auf iOS und Mac (`main`) umgesetzt (Deutsch, Uhrzeiten und Zahlen ab 13). | Mac live prüfen; Zeilenumbruch-Randfall im Kern beheben; Linux/Windows nachziehen. |
+| Lokale Modelle in der App (Stufe 2, Standardweg) | DACH-Referenzset und Modell-Lizenzen geprüft ([fixtures/dach/](fixtures/dach/README.md), [fixtures/local-models/](fixtures/local-models/README.md): Parakeet CC BY 4.0, Firefox Translations MPL 2.0; Swiss-German-Fine-Tune wegen CC-BY-NC-4.0 ausgeschlossen). Auf Linux (`main`) und iOS (Parakeet + Apple-Übersetzung) umgesetzt; macOS/Windows haben bisher „Eigener Server“ (Stufe 1). | Linux live auf omarchy abnehmen; als Nächstes Android-Prototyp (IME + dieselben ONNX-Modelle), danach macOS und Windows nachziehen. |
+| Vokabular & Lernen | Mac hat explizites Vokabular; Linux wendet Einträge und `alt -> Neu`-Ersetzungen lokal an (#164); Windows-Kern hat die Liste (#166). Mac-Machbarkeit für Textfeld-Mitlesen belegt ([Bericht](docs/machbarkeit-textfeld-lesen-mac-2026-11-26.md)). | Windows-UI und iOS nachziehen; vor Bau von „Lernen aus Korrekturen“ Schalter und `PRIVACY.md` festlegen. |
+| Zahlen als Ziffern | Auf iOS, Mac und Linux (`main`, inkl. Zeilenumbruch-Fix) umgesetzt (Deutsch, Uhrzeiten und Zahlen ab 13). | Mac und Linux live prüfen; Zeilenumbruch-Randfall im Swift-Kern und Windows nachziehen. |
 | Glätten auf Wunsch | Beschlossen (16. Oktober), Standard bleibt treue Abschrift ([PROJECT](PROJECT.md#grenzen-und-offene-entscheidungen)); nicht gebaut. | Zuerst auf macOS, vorher klären ob lokal oder über den gewählten Dienst. |
 | Verbrauchsanzeige | Linux-CLI und Windows-Kern zählen lokal (#165/#167); macOS, iOS und Windows-UI offen. | In macOS, iOS und Windows-UI einbauen und `PRIVACY.md` nachziehen. |
 | Fehler melden & Support | Support-Backend (`support.opendictate.app`) live (KI-Agent aus bis AVV mit OpenAI); Berichtsbau in Linux und Windows-Kern. | Menüpunkt/Knopf in macOS, Windows-UI und iOS anbinden; 2FA fürs Cloudflare-Konto (Basti). |
