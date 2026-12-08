@@ -68,7 +68,9 @@ alle 103 Unit-Tests automatisch in der CI.
 
 1. Offene Tastatur-Details am Gerät abrunden (Großschreibung nach Zeilenumbruch,
    Komma-Blase beim Halten der Punkt-Taste, Routenwechsel-Verhalten bei warmem Mikro,
-   Messung im Release-Build).
+   Messung im Release-Build) sowie Hex-1.0.6-Schutzregeln, rückwirkende Satzkorrektur
+   und optionalen Download unseres eigenen DACH-Tippmodells (Core ML fp16,
+   [training/dach-typing-lm/](training/dach-typing-lm/README.md)) einbauen.
 2. Vergleich OpenAI / Apple / Parakeet am iPhone mit festen deutschen Sätzen; vor einer
    öffentlichen Verteilung festlegen, woher das Parakeet-Modell geladen wird.
 3. TestFlight-Beta (braucht Zertifikat „Apple Distribution“, App-Store-Connect-Eintrag
@@ -79,20 +81,20 @@ Datenschutz-Dialoge ungeprüfter iOS-Versionen.
 
 ## Track Android
 
-**Stand:** Noch kein Code. Seit dem 2. Dezember 2026 konkret wichtiger, weil Basti vom
-iPhone auf ein Android-Handy wechselt und dort direkt im Alltag testen kann. Anders als
-iOS erlaubt Android eine eigene Tastatur (IME) mit direktem Mikrofon-Zugriff ohne
-App-Umweg.
+**Stand:** Noch kein App-Code; Bastis Testgerät (**Pixel 11 Pro XL**) ist seit dem
+8. Dezember 2026 da, der Bau startet jetzt. Anders als iOS erlaubt Android eine eigene
+Tastatur (IME) mit direktem Mikrofon-Zugriff ohne App-Umweg. Das Trainings- und
+Eval-Paket für das gemeinsame DACH-Tippmodell liegt unter
+[training/dach-typing-lm/](training/dach-typing-lm/README.md).
 
 **Nächste Schritte:**
 
-1. Kurzes Ein-Seiten-Konzept (rein lokal, DACH-Fokus): eigene Tastatur (IME) mit
-   Mikrofon-Taste (plus optional Schnelleinstellungs-Kachel), lokales Sprachmodell
-   auf dem Gerät (z. B. Parakeet via ONNX), lokale Offline-Übersetzung (z. B.
-   Firefox Translations / Bergamot), gleiche Recovery- und Datenschutzregeln
-   ([PRIVACY](PRIVACY.md)). Kein Cloud-/API-Schlüssel-Onboarding.
-2. Prototyp: Aufnahme, lokale Erkennung + lokale Übersetzung und direktes Einfügen
-   über die Tastatur auf Bastis Android-Handy.
+1. Eigenes DACH-Tippmodell (~38M Parameter, rein permissive Daten ohne `CC-BY-SA`)
+   auf den 4× DGX Spark (`levo-1..4`) trainieren, gegen `HexTypingLM-38M` messen und
+   als ONNX int8 (Android) sowie Core ML fp16 (iOS) exportieren.
+2. Android-Tastatur-Prototyp (IME) für Bastis Pixel 11 Pro XL: QWERTZ + Mikrofon-Taste,
+   lokales Parakeet via ONNX, lokale Offline-Übersetzung, Schutzregeln + DACH-Tippmodell
+   und gleiche Recovery-/Datenschutzregeln ([PRIVACY](PRIVACY.md)). Kein Cloud-/API-Schlüssel-Onboarding.
 3. Android-Beta per APK oder Google-Play-Testgruppe (nur mit Bastis Go).
 
 ## Track Windows
