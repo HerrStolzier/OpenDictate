@@ -56,13 +56,28 @@ class DachTypingLMTests(unittest.TestCase):
         self.assertAlmostEqual(wsd.lr_at(100), wsd.min_lr)
 
     def test_license_firewall_allows_permissive_and_blocks_sa_nc_copyleft(self) -> None:
-        for ok in ("ODC-By-1.0", "CC0-1.0", "CC-BY-4.0", "cc_by_2.5", "Apache-2.0", "MIT"):
+        for ok in (
+            "ODC-By-1.0",
+            "CC0-1.0",
+            "CC-PDM-1.0",
+            "CC-BY-4.0",
+            "cc_by_2.5",
+            "Apache-2.0",
+            "MIT",
+            "https://spdx.org/licenses/CC-PDM-1.0",
+            "http://spdx.org/licenses/CC-BY-4.0.html",
+            ["https://spdx.org/licenses/CC-PDM-1.0"],
+            ["https://spdx.org/licenses/CC0-1.0", "https://spdx.org/licenses/CC-BY-4.0"],
+        ):
             allowed, _ = CONFIG.is_license_allowed(ok)
             self.assertTrue(allowed, f"expected {ok!r} to be allowed")
         for blocked in (
             None,
             "",
+            [],
             "CC-BY-SA-4.0",
+            "https://spdx.org/licenses/CC-BY-SA-4.0",
+            ["https://spdx.org/licenses/CC-BY-4.0", "https://spdx.org/licenses/CC-BY-SA-4.0"],
             "cc-by-sa-3.0",
             "CC-BY-NC-4.0",
             "CC-BY-NC-SA-4.0",

@@ -26,8 +26,13 @@ ALLOWED_LICENSES = frozenset(
         "odc-by",
         "cc0-1.0",
         "cc0",
+        "cc-pdm-1.0",
+        "cc-pdm",
+        "pdm-1.0",
         "cc-by-4.0",
+        "cc-by-4.0-de",
         "cc-by-3.0",
+        "cc-by-3.0-de",
         "cc-by-2.5",
         "cc-by-2.0",
         "apache-2.0",
@@ -151,14 +156,31 @@ class WSDConfig:
 def normalize_license(raw: str | None) -> str:
     if not raw or not isinstance(raw, str):
         return ""
-    cleaned = raw.strip().lower().replace("_", "-").replace(" ", "-")
+    cleaned = raw.strip().lower()
+    for prefix in ("https://spdx.org/licenses/", "http://spdx.org/licenses/"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    if cleaned.endswith(".html"):
+        cleaned = cleaned[:-5]
+    cleaned = cleaned.strip("/").replace("_", "-").replace(" ", "-")
     while "--" in cleaned:
         cleaned = cleaned.replace("--", "-")
     return cleaned
 
 
-def is_license_allowed(raw: str | None) -> tuple[bool, str]:
-    """Check whether a dataset or document license passes the permissive firewall."""
+def is_license_allowed(raw: str | list[str] | tuple[str, ...] | None) -> tuple[bool, str]:
+    """Check whether a dataset or document license (string or SPDX list) passes the firewall."""
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return False, "missing license"
+        normalized: list[str] = []
+        for entry in raw:
+            ok, detail = is_license_allowed(entry)
+            if not ok:
+                return False, detail
+            normalized.append(detail)
+        return True, ",".join(normalized)
     norm = normalize_license(raw)
     if not norm:
         return False, "missing license"

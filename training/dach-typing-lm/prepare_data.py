@@ -133,6 +133,12 @@ def stream_source(spec: SourceSpec, max_docs: int | None = None) -> Iterator[str
         allowed, _ = is_license_allowed(raw_license)
         if not allowed:
             dropped_license += 1
+            if dropped_license % 100_000 == 0:
+                print(
+                    f"[{spec.name}] progress kept={kept} dropped_by_license_firewall={dropped_license}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             continue
 
         raw_text = row.get(spec.text_field)
@@ -142,10 +148,16 @@ def stream_source(spec: SourceSpec, max_docs: int | None = None) -> Iterator[str
         if len(text) < 24:
             continue
         kept += 1
+        if kept % 25_000 == 0:
+            print(
+                f"[{spec.name}] progress kept={kept} dropped_by_license_firewall={dropped_license}",
+                file=sys.stderr,
+                flush=True,
+            )
         yield text
         if max_docs is not None and kept >= max_docs:
             break
-    print(f"[{spec.name}] kept={kept} dropped_by_license_firewall={dropped_license}", file=sys.stderr)
+    print(f"[{spec.name}] kept={kept} dropped_by_license_firewall={dropped_license}", file=sys.stderr, flush=True)
 
 
 def train_tokenizer(out_path: Path, sample_docs: int, vocab_size: int) -> None:
