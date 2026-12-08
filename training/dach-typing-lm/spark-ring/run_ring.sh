@@ -51,11 +51,15 @@ if [[ -z "$MODE" ]]; then
   exit 2
 fi
 
+TOTAL_STEPS="${SPARK_TOTAL_STEPS:-40000}"
+WARMUP_STEPS="${SPARK_WARMUP_STEPS:-1000}"
+COOLDOWN_STEPS="${SPARK_COOLDOWN_STEPS:-6000}"
+
 if [[ "$MODE" == "smoke" ]]; then
   TRAIN_ARGS="--smoke-test --out-dir /work/out/smoke"
   LOG_NAME="train-smoke.log"
 else
-  TRAIN_ARGS="--data-dir /work/data --out-dir /work/out/full --total-steps 40000 --warmup-steps 1000 --cooldown-steps 6000 --pause-temp-c 80"
+  TRAIN_ARGS="--data-dir /work/data --out-dir /work/out/full --total-steps ${TOTAL_STEPS} --warmup-steps ${WARMUP_STEPS} --cooldown-steps ${COOLDOWN_STEPS} --pause-temp-c 80"
   LOG_NAME="train-full.log"
 fi
 

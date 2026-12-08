@@ -39,11 +39,11 @@ class SourceSpec:
 
 
 # Commercial-safe DACH mix:
-# - Stable (~85%): FineWeb-2 deu_Latn (ODC-By 1.0), German Commons v1.1 (ONLY CC0/CC-BY-4.0;
-#   CC-BY-SA rows are dropped mechanically by the license firewall), and 8% FineWeb-Edu EN
+# - Stable (~85%): FineWeb-2 deu_Latn (ODC-By 1.0), HPLT 2.0 Cleaned deu_Latn (CC0-1.0,
+#   modern German web text with bounded Parquet row groups), and 8% FineWeb-Edu EN
 #   for authentic Denglisch / code-switching.
 # - Cooldown (~15%): German conversational & Q&A corpora (OpenAssistant / Aya DE, Apache-2.0)
-#   plus clean German web discussion slices so the model adapts to everyday mobile chat.
+#   so the model adapts to everyday mobile chat.
 DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
     SourceSpec(
         name="fineweb2_deu",
@@ -58,16 +58,16 @@ DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
         attribution="HuggingFaceFW/fineweb-2 (deu_Latn), ODC-By-1.0 (Common Crawl terms apply)",
     ),
     SourceSpec(
-        name="german_commons_permissive",
-        hf_dataset="coral-nlp/german-commons",
-        hf_config=None,
+        name="hplt2_deu_cleaned",
+        hf_dataset="HPLT/HPLT2.0_cleaned",
+        hf_config="deu_Latn",
         split="train",
         text_field="text",
-        license_field="license",
-        default_license=None,
+        license_field=None,
+        default_license="CC0-1.0",
         phase="stable",
         target_share=0.25,
-        attribution="coral-nlp/german-commons v1.1 (strictly CC0-1.0 and CC-BY-4.0 subsets only; CC-BY-SA excluded)",
+        attribution="HPLT/HPLT2.0_cleaned (deu_Latn), CC0-1.0",
     ),
     SourceSpec(
         name="fineweb_edu_en_denglisch",
@@ -330,7 +330,7 @@ def main() -> int:
         out_dir=args.out,
         phase="cooldown",
         target_tokens=args.cooldown_tokens,
-        tokens_per_shard=args.tokens_per_shard,
+        tokens_per_shard=min(args.tokens_per_shard, 2_000_000),
         world_size=args.world_size,
         vocab_size=cfg.vocab_size,
     )

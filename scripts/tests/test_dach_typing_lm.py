@@ -198,6 +198,20 @@ class DachTypingLMTests(unittest.TestCase):
         self.assertIn("logits.reshape(-1, cfg.vocab_size), y.reshape(-1)", ddp_src)
         self.assertNotIn("model.module.loss", ddp_src)
 
+        prep_src = (TRAIN_DIR / "prepare_data.py").read_text(encoding="utf-8")
+        self.assertIn('hf_dataset="HPLT/HPLT2.0_cleaned"', prep_src)
+        self.assertIn("min(args.tokens_per_shard, 2_000_000)", prep_src)
+
+        full_env = dict(**subprocess.os.environ, SPARK_TOTAL_STEPS="10500", SPARK_WARMUP_STEPS="500", SPARK_COOLDOWN_STEPS="1500")
+        proc_full = subprocess.run(
+            ["bash", str(TRAIN_DIR / "spark-ring/run_ring.sh"), "--full", "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=full_env,
+        )
+        self.assertEqual(proc_full.returncode, 0, proc_full.stderr)
+        self.assertIn("--total-steps 10500 --warmup-steps 500 --cooldown-steps 1500", proc_full.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
