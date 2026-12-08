@@ -278,7 +278,8 @@ def main() -> int:
             sync_ctx = model.no_sync() if (world_size > 1 and micro < args.grad_accum - 1) else torch.enable_grad()
             with sync_ctx:
                 with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                    loss = model.module.loss(x, y) if isinstance(model, DDP) else model.loss(x, y)
+                    logits = model(x)
+                    loss = torch.nn.functional.cross_entropy(logits.reshape(-1, cfg.vocab_size), y.reshape(-1))
                     scaled = loss / args.grad_accum
                 scaled.backward()
                 loss_accum += float(loss.detach().item()) / args.grad_accum

@@ -191,6 +191,13 @@ class DachTypingLMTests(unittest.TestCase):
         self.assertIn("NCCL_IB_SUBNET_AWARE_ROUTING=1", proc.stdout)
         self.assertIn("--node_rank=3", proc.stdout)
 
+        model_src = (TRAIN_DIR / "model.py").read_text(encoding="utf-8")
+        self.assertIn("logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1)", model_src)
+        ddp_src = (TRAIN_DIR / "train_ddp.py").read_text(encoding="utf-8")
+        self.assertIn("logits = model(x)", ddp_src)
+        self.assertIn("logits.reshape(-1, cfg.vocab_size), y.reshape(-1)", ddp_src)
+        self.assertNotIn("model.module.loss", ddp_src)
+
 
 if __name__ == "__main__":
     unittest.main()
