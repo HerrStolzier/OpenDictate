@@ -6,7 +6,7 @@ Trainings-, Evaluations- und Export-Paket für unser eigenes reines Deutsch-Tipp
 
 - `config.py`: Modell-Konfiguration (~37,9M Parameter), WSD-Lernratenplan (`1-sqrt` Cooldown), **Lizenz-Firewall** (blockt `CC-BY-SA`, `CC-BY-NC`, `GPL` und unbekannte Lizenzen hart), `uint16`-Shard-IO und 80-°C-Temperatur-Guard.
 - `model.py`: Reines Llama-GQA-PyTorch-Modell (RoPE, RMSNorm, SwiGLU, tied embeddings), ohne Custom-Ops für sauberen Core-ML- und ONNX-Export.
-- `prepare_data.py`: Streamt `FineWeb-2 (deu_Latn)` (ODC-By 1.0), `coral-nlp/german-commons` v1.1 (nur `CC0-1.0`/`CC-BY-4.0`, `CC-BY-SA` wird verworfen), `OpenAssistant/oasst2` + `Aya DE` (Apache-2.0) und 8 % Englisch (Denglisch), trainiert den 32k-Tokenizer und erzeugt 4 Rank-Shards (`~25–30 GB` pro Spark).
+- `prepare_data.py`: Streamt `FineWeb-2 (deu_Latn)` (ODC-By 1.0), `HPLT/HPLT2.0_cleaned (deu_Latn)` (`CC0-1.0`, modernes Web-Deutsch mit kompakten Parquet-Shards), `OpenAssistant/oasst2` + `Aya DE` (Apache-2.0) und 8 % Englisch (Denglisch), trainiert den 32k-Tokenizer und erzeugt 4 Rank-Shards.
 - `train_ddp.py`: PyTorch-DDP-Training (BF16, WSD-Wechsel auf Chat-Cooldown-Shards, eingebauter 80-°C-Cluster-Guard, `--smoke-test`).
 - `eval_suite_dach.json` + `eval_dach.py`: DACH-Autokorrektur-Benchmark (`das/dass`, `seid/seit`, Homophone, Groß/Klein, Rückwärts-Korrektur `t-1`, QWERTZ-Vertipper/Umlaute, DACH/Denglisch + 16 Struktur-Fallen für URLs/E-Mails/Code).
 - `export_models.py`: Exportiert denselben Checkpoint als **iOS Core ML fp16 ZIP** (~68 MB, ~21 MB RAM-Anstieg) und **Android ONNX int8** (~38 MB) mit SHA-256-Prüfsummen.

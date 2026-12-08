@@ -166,4 +166,4 @@ class OpenDictateTypingLM(nn.Module):
 
     def loss(self, input_ids: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         logits = self.forward(input_ids)
-        return F.cross_entropy(logits.view(-1, self.cfg.vocab_size), targets.view(-1))
+        return F.cross_entropy(logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1))
