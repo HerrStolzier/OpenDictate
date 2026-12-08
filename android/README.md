@@ -1,0 +1,44 @@
+# OpenDictate für Android
+
+**TL;DR**
+- Deutsche QWERTZ-Systemtastatur mit 100 % lokalem Diktat (Parakeet TDT 0.6B v3 INT8 über ONNX Runtime) — ohne Cloud, ohne Account und ohne API-Key.
+- Autokorrektur mit QWERTZ-Nachbartasten, Umlaut-Faltung, strukturellem Token-Schutz (`TokenPolicy`) und rückwirkender `t-1`-Reparatur mit 1-Tap-Undo.
+- Einmal bauen mit `gradle -p android testDebugUnitTest assembleDebug` und per `adb install -r` direkt aufs Android-Gerät spielen.
+
+## Voraussetzungen
+
+- Android 10 (API 29) oder neuer, empfohlen `arm64-v8a` (z. B. Pixel 11 Pro XL)
+- JDK 17+, Android SDK 35 und Gradle 8.8+
+
+## Bauen & testen
+
+```bash
+ANDROID_HOME=/opt/android-sdk gradle -p android testDebugUnitTest assembleDebug
+```
+
+Die fertige APK liegt danach unter `android/app/build/outputs/apk/debug/app-debug.apk`. Die deutschen Wort- und Bigrammlisten (`ios/Keyboard/wortschatz-de*.txt`) sowie das Modell-Manifest (`fixtures/local-models/manifest.json`) werden beim Build automatisch eingebunden — ohne Duplikate im Repository.
+
+## Auf deinem Android-Gerät installieren
+
+1. USB-Debugging auf dem Handy einschalten und per USB verbinden.
+2. APK installieren:
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+3. **OpenDictate** öffnen und den drei Schritten folgen:
+   - Mikrofon erlauben
+   - Deutsches Sprachmodell laden (~665 MB, wird mit SHA-256 gegen das Manifest geprüft)
+   - Tastatur in den Android-Systemeinstellungen aktivieren und auswählen
+
+## Datenschutz & Offline-Regeln
+
+- Die Tastatur (`OpenDictateImeService`) macht niemals Netzwerkanfragen.
+- Nur dein ausdrücklicher Tipp auf „Sprachmodell laden“ in der Begleit-App lädt die ONNX-Modelldateien einmalig herunter.
+- Missglückte Aufnahmen liegen begrenzt lokal zur Rettung (maximal 5 neueste, automatisch nach 24 Stunden gelöscht). Logs enthalten weder Transkripte noch Audio.
+- In Passwort-, OTP- und Kreditkartenfeldern bleiben Autokorrektur und Sprachmodell automatisch aus.
+
+## Eigenes DACH-Tipp-Sprachmodell (`OpenDictate-DE-38M`) einhängen
+
+Sobald das auf den Sparks trainierte `opendictate_typing_lm_int8.onnx` fertig exportiert ist, lädt `OnnxTypingLanguageModel` es automatisch aus dem App-Ordner (`files/models/dach-typing-lm-v1/opendictate_typing_lm_int8.onnx` + `vocab.tsv`) — ohne Änderung an Tastatur oder UI.

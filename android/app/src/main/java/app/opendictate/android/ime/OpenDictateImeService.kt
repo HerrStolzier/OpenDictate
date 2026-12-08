@@ -1,0 +1,651 @@
+package app.opendictate.android.ime
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.inputmethodservice.InputMethodService
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.content.ContextCompat
+import app.opendictate.android.R
+import app.opendictate.android.core.AutocorrectEngine
+import app.opendictate.android.core.NoOpTypingLanguageModel
+import app.opendictate.android.core.OnnxTypingLanguageModel
+import app.opendictate.android.core.RecoveryStore
+import app.opendictate.android.core.RetroactiveRepair
+import app.opendictate.android.core.Suggestions
+import app.opendictate.android.core.WordFrequency
+import app.opendictate.android.speech.AudioRecorder
+import app.opendictate.android.speech.ModelManager
+import app.opendictate.android.speech.ParakeetOnnxEngine
+import app.opendictate.android.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.abs
+
+/**
+ * OpenDictate Android Input Method (QWERTZ + local Parakeet dictation + DACH autocorrect).
+ * Never performs network access and never reads password, OTP, or no-suggestion fields.
+ */
+class OpenDictateImeService : InputMethodService() {
+
+    private enum class ShiftState { OFF, ONCE, CAPS }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var modelManager: ModelManager
+    private lateinit var recoveryStore: RecoveryStore
+    private val recorder = AudioRecorder()
+
+    private var autocorrect = AutocorrectEngine()
+    private var retroactive = RetroactiveRepair()
+    private var parakeet: ParakeetOnnxEngine? = null
+    private var typingLm: OnnxTypingLanguageModel? = null
+    private var dictatingBusy = false
+
+    private var shiftState = ShiftState.ONCE
+    private var lastShiftTapMs = 0L
+    private var symbolsMode = false
+    private var allowAutocorrectForField = true
+    private var currentSuggestions = Suggestions.NONE
+
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var statusView: TextView
+    private lateinit var slotTyped: TextView
+    private lateinit var slotBest: TextView
+    private lateinit var slotSecond: TextView
+    private lateinit var micButton: TextView
+    private lateinit var keysContainer: LinearLayout
+
+    override fun onCreate() {
+        super.onCreate()
+        modelManager = ModelManager(applicationContext)
+        recoveryStore = RecoveryStore(File(filesDir, "recovery"))
+
+        // Load German 50k word + bigram list off the main thread.
+        scope.launch(Dispatchers.IO) {
+            val freq = runCatching {
+                assets.open("wortschatz-de.txt").use { w ->
+                    assets.open("wortschatz-de-pairs.txt").use { p ->
+                        WordFrequency.load(w, p)
+                    }
+                }
+            }.getOrDefault(WordFrequency())
+
+            val loadedLm = OnnxTypingLanguageModel.tryLoad(
+                File(modelManager.typingLmDir, "opendictate_typing_lm_int8.onnx"),
+                File(modelManager.typingLmDir, "vocab.tsv")
+            )
+            withContext(Dispatchers.Main) {
+                typingLm = loadedLm
+                val lm = loadedLm ?: NoOpTypingLanguageModel
+                autocorrect = AutocorrectEngine(frequency = freq, typingLM = lm)
+                retroactive = RetroactiveRepair(frequency = freq, typingLM = lm)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
+        parakeet?.close()
+        typingLm?.close()
+    }
+
+    override fun onCreateInputView(): View {
+        val bg = ContextCompat.getColor(this, R.color.od_surface_sunken)
+        val surface = ContextCompat.getColor(this, R.color.od_surface)
+        val ink = ContextCompat.getColor(this, R.color.od_ink)
+        val muted = ContextCompat.getColor(this, R.color.od_ink_muted)
+        val signal = ContextCompat.getColor(this, R.color.od_signal)
+        val onSignal = ContextCompat.getColor(this, R.color.od_on_signal)
+
+        rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(4), dp(4), dp(4), dp(8))
+        }
+
+        // Top suggestion & dictation strip.
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(44)
+            )
+        }
+
+        slotTyped = stripChip(muted) { applySuggestion(currentSuggestions.typed, rememberOwn = true) }
+        slotBest = stripChip(ink, bold = true) { currentSuggestions.best?.let { applySuggestion(it) } }
+        slotSecond = stripChip(muted) { currentSuggestions.second?.let { applySuggestion(it) } }
+
+        statusView = TextView(this).apply {
+            setTextColor(muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 3f)
+        }
+
+        micButton = TextView(this).apply {
+            text = "Mikro"
+            setTextColor(onSignal)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = pillDrawable(signal, dp(10).toFloat())
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(34)
+            ).apply { marginStart = dp(6) }
+            setOnClickListener { toggleDictation() }
+        }
+
+        strip.addView(slotTyped)
+        strip.addView(slotBest)
+        strip.addView(slotSecond)
+        strip.addView(statusView)
+        strip.addView(micButton)
+        rootLayout.addView(strip)
+
+        keysContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        rootLayout.addView(keysContainer)
+        rebuildKeys()
+        return rootLayout
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        allowAutocorrectForField = isAutocorrectAllowed(info)
+        retroactive.clear()
+        updateAutoShift()
+        refreshSuggestions()
+        rebuildKeys()
+    }
+
+    private fun isAutocorrectAllowed(info: EditorInfo?): Boolean {
+        if (info == null) return true
+        val inputType = info.inputType
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val flags = inputType and InputType.TYPE_MASK_FLAGS
+        if (cls != InputType.TYPE_CLASS_TEXT) return false
+        if ((flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0) return false
+        return when (variation) {
+            InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS -> false
+            else -> true
+        }
+    }
+
+    private fun rebuildKeys() {
+        keysContainer.removeAllViews()
+        val rows = if (symbolsMode) SYMBOL_ROWS else QWERTZ_ROWS
+        for ((rowIdx, row) in rows.withIndex()) {
+            val rowLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(48)
+                ).apply { topMargin = dp(4) }
+            }
+            if (rowIdx == 2) {
+                rowLayout.addView(
+                    actionKey(
+                        label = if (symbolsMode) "ABC" else when (shiftState) {
+                            ShiftState.OFF -> "⇧"
+                            ShiftState.ONCE -> "⇧"
+                            ShiftState.CAPS -> "⇪"
+                        },
+                        active = !symbolsMode && shiftState != ShiftState.OFF,
+                        weight = 1.4f
+                    ) { onShiftPressed() }
+                )
+            }
+            for (ch in row) {
+                val label = if (!symbolsMode && shiftState != ShiftState.OFF) ch.uppercase() else ch
+                rowLayout.addView(letterKey(label) { commitCharacter(label) })
+            }
+            if (rowIdx == 2) {
+                rowLayout.addView(actionKey(label = "⌫", active = false, weight = 1.4f) { onBackspace() })
+            }
+            keysContainer.addView(rowLayout)
+        }
+
+        // Bottom row: 123, Globe, ".", Space (with cursor drag), ",", Enter.
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply { topMargin = dp(4) }
+        }
+        bottom.addView(actionKey(if (symbolsMode) "ABC" else "123", false, 1.3f) {
+            symbolsMode = !symbolsMode
+            rebuildKeys()
+        })
+        bottom.addView(actionKey("🌐", false, 1.0f) {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showInputMethodPicker()
+        })
+        bottom.addView(letterKey(".", 0.9f) { commitPunctuation(".") })
+        bottom.addView(spaceKey(4.4f))
+        bottom.addView(letterKey(",", 0.9f) { commitPunctuation(",") })
+        bottom.addView(actionKey("↵", active = true, weight = 1.5f) { onEnterPressed() })
+        keysContainer.addView(bottom)
+    }
+
+    private fun onShiftPressed() {
+        if (symbolsMode) {
+            symbolsMode = false
+            rebuildKeys()
+            return
+        }
+        val now = System.currentTimeMillis()
+        shiftState = when (shiftState) {
+            ShiftState.OFF -> ShiftState.ONCE
+            ShiftState.ONCE -> if (now - lastShiftTapMs < 350L) ShiftState.CAPS else ShiftState.OFF
+            ShiftState.CAPS -> ShiftState.OFF
+        }
+        lastShiftTapMs = now
+        rebuildKeys()
+    }
+
+    private fun commitCharacter(ch: String) {
+        val ic = currentInputConnection ?: return
+        retroactive.clearUndo()
+        ic.commitText(ch, 1)
+        if (shiftState == ShiftState.ONCE) {
+            shiftState = ShiftState.OFF
+            rebuildKeys()
+        }
+        refreshSuggestions()
+    }
+
+    private fun commitSpace() {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
+        val word = AutocorrectEngine.currentWordBefore(before)
+        val prev = AutocorrectEngine.previousWordBefore(before)
+
+        var committedWord = word
+        var retroCandidates = currentSuggestions.candidatesForRetroactive
+
+        if (allowAutocorrectForField && word.isNotEmpty() && currentSuggestions.replacesOnSpace) {
+            val replacement = currentSuggestions.best
+            if (replacement != null && replacement != word) {
+                ic.deleteSurroundingText(word.length, 0)
+                ic.commitText("$replacement ", 1)
+                committedWord = replacement
+            } else {
+                ic.commitText(" ", 1)
+            }
+        } else {
+            ic.commitText(" ", 1)
+        }
+
+        // Retroactive t-1 repair once word t is committed.
+        if (allowAutocorrectForField && committedWord.isNotEmpty()) {
+            val afterCommit = ic.getTextBeforeCursor(180, 0)?.toString().orEmpty()
+            val repair = retroactive.evaluate(afterCommit, committedWord, trailingSeparator = " ")
+            if (repair != null) {
+                ic.deleteSurroundingText(repair.deleteChars, 0)
+                ic.commitText(repair.replacement, 1)
+            } else {
+                val prefixBefore = before.dropLast(word.length)
+                retroactive.recordCommittedWord(prefixBefore, committedWord, retroCandidates)
+            }
+        } else {
+            retroactive.clear()
+        }
+
+        updateAutoShift()
+        refreshSuggestions()
+        rebuildKeys()
+    }
+
+    private fun commitPunctuation(mark: String) {
+        val ic = currentInputConnection ?: return
+        retroactive.clearUndo()
+        ic.commitText(mark, 1)
+        if (mark == ".") {
+            updateAutoShift()
+            rebuildKeys()
+        }
+        refreshSuggestions()
+    }
+
+    private fun onBackspace() {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(180, 0)?.toString().orEmpty()
+        val undo = retroactive.consumeUndoIfApplicable(before)
+        if (undo != null) {
+            ic.deleteSurroundingText(undo.deleteCountOnUndo, 0)
+            ic.commitText(undo.restoreText, 1)
+            refreshSuggestions()
+            return
+        }
+        ic.deleteSurroundingText(1, 0)
+        updateAutoShift()
+        refreshSuggestions()
+    }
+
+    private fun onEnterPressed() {
+        val ic = currentInputConnection ?: return
+        retroactive.clear()
+        val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+        val multiLine = (currentInputEditorInfo?.inputType?.and(InputType.TYPE_TEXT_FLAG_MULTI_LINE) ?: 0) != 0
+        if (!multiLine && action in listOf(
+                EditorInfo.IME_ACTION_SEND,
+                EditorInfo.IME_ACTION_SEARCH,
+                EditorInfo.IME_ACTION_GO,
+                EditorInfo.IME_ACTION_DONE,
+                EditorInfo.IME_ACTION_NEXT
+            )
+        ) {
+            ic.performEditorAction(action)
+        } else {
+            ic.commitText("\n", 1)
+        }
+        updateAutoShift()
+        refreshSuggestions()
+        rebuildKeys()
+    }
+
+    private fun applySuggestion(chosen: String, rememberOwn: Boolean = false) {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
+        val word = AutocorrectEngine.currentWordBefore(before)
+        if (word.isEmpty()) return
+        if (rememberOwn) autocorrect.rememberOwnWord(chosen)
+        ic.deleteSurroundingText(word.length, 0)
+        ic.commitText("$chosen ", 1)
+        retroactive.clear()
+        updateAutoShift()
+        refreshSuggestions()
+        rebuildKeys()
+    }
+
+    private fun refreshSuggestions() {
+        val before = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
+        val word = AutocorrectEngine.currentWordBefore(before)
+        val prev = AutocorrectEngine.previousWordBefore(before)
+        val leftContext = before.dropLast(word.length)
+        currentSuggestions = autocorrect.suggestions(
+            word = word,
+            previousWord = prev,
+            leftContext = leftContext,
+            allowAutocorrect = allowAutocorrectForField
+        )
+        slotTyped.text = if (currentSuggestions.typed.isNotEmpty()) "„${currentSuggestions.typed}“" else ""
+        slotBest.text = currentSuggestions.best.orEmpty()
+        slotSecond.text = currentSuggestions.second.orEmpty()
+    }
+
+    private fun updateAutoShift() {
+        if (shiftState == ShiftState.CAPS) return
+        val before = currentInputConnection?.getTextBeforeCursor(4, 0)?.toString().orEmpty()
+        val atStart = before.isEmpty() || before.endsWith("\n") ||
+            before.endsWith(". ") || before.endsWith("! ") || before.endsWith("? ")
+        shiftState = if (atStart) ShiftState.ONCE else ShiftState.OFF
+    }
+
+    // MARK: Local Parakeet Dictation
+
+    private fun toggleDictation() {
+        if (dictatingBusy) return
+        if (recorder.isRecording) {
+            stopAndTranscribe()
+            return
+        }
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            showStatus("Mikrofon-Recht fehlt – öffne Einrichtung …")
+            openSetupApp()
+            return
+        }
+        if (!modelManager.isSpeechModelReady()) {
+            showStatus("Sprachmodell fehlt – öffne Einrichtung …")
+            openSetupApp()
+            return
+        }
+        try {
+            recorder.start(onAutoStop = { scope.launch { stopAndTranscribe() } })
+            micButton.text = "Stopp"
+            micButton.setTextColor(Color.WHITE)
+            micButton.background = pillDrawable(ContextCompat.getColor(this, R.color.od_rec), dp(10).toFloat())
+            showStatus("Ich höre zu … tippe Stopp zum Einfügen")
+        } catch (_: Exception) {
+            showStatus("Mikrofon konnte nicht gestartet werden.")
+        }
+    }
+
+    private fun stopAndTranscribe() {
+        if (dictatingBusy) return
+        dictatingBusy = true
+        micButton.text = "…"
+        micButton.setTextColor(ContextCompat.getColor(this, R.color.od_ink))
+        micButton.background = pillDrawable(ContextCompat.getColor(this, R.color.od_line), dp(10).toFloat())
+        showStatus("Schreibe lokal …")
+
+        val tempWav = File(cacheDir, "dictation_${System.currentTimeMillis()}.wav")
+        scope.launch(Dispatchers.IO) {
+            var keepForRecovery = false
+            try {
+                val samples = recorder.stopToWav(tempWav)
+                if (samples < 4_000) {
+                    keepForRecovery = samples > 0
+                    withContext(Dispatchers.Main) { showStatus("Aufnahme zu kurz.") }
+                } else {
+                    val engine = parakeet ?: ParakeetOnnxEngine.load(modelManager.speechDir).also { parakeet = it }
+                    val transcript = engine.transcribeWav(tempWav)
+                    if (transcript.isBlank()) {
+                        keepForRecovery = true
+                        withContext(Dispatchers.Main) { showStatus("Kein Text erkannt – Aufnahme gesichert.") }
+                    } else {
+                        val delivered = withContext(Dispatchers.Main) {
+                            val ic = currentInputConnection
+                            if (ic != null) {
+                                ic.commitText("$transcript ", 1)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (!delivered) {
+                            keepForRecovery = true
+                            withContext(Dispatchers.Main) { showStatus("Kein Textfeld aktiv – Aufnahme gesichert.") }
+                        } else {
+                            withContext(Dispatchers.Main) { clearStatus() }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                keepForRecovery = tempWav.isFile && tempWav.length() > 44
+                withContext(Dispatchers.Main) { showStatus("Erkennung fehlgeschlagen – Aufnahme gesichert.") }
+            } finally {
+                if (keepForRecovery && tempWav.isFile) {
+                    val saved = runCatching { recoveryStore.saveCopy(tempWav) }.isSuccess
+                    if (saved) tempWav.delete()
+                } else {
+                    tempWav.delete()
+                }
+                withContext(Dispatchers.Main) {
+                    dictatingBusy = false
+                    micButton.text = "Mikro"
+                    micButton.setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_on_signal))
+                    micButton.background = pillDrawable(
+                        ContextCompat.getColor(this@OpenDictateImeService, R.color.od_signal),
+                        dp(10).toFloat()
+                    )
+                    refreshSuggestions()
+                }
+            }
+        }
+    }
+
+    private fun openSetupApp() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    }
+
+    private fun showStatus(msg: String) {
+        slotTyped.visibility = View.GONE
+        slotBest.visibility = View.GONE
+        slotSecond.visibility = View.GONE
+        statusView.text = msg
+        statusView.visibility = View.VISIBLE
+    }
+
+    private fun clearStatus() {
+        statusView.visibility = View.GONE
+        slotTyped.visibility = View.VISIBLE
+        slotBest.visibility = View.VISIBLE
+        slotSecond.visibility = View.VISIBLE
+    }
+
+    // MARK: View helpers
+
+    private fun stripChip(color: Int, bold: Boolean = false, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            setTextColor(color)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { onClick() }
+        }
+
+    private fun letterKey(label: String, weight: Float = 1f, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.CENTER
+            background = pillDrawable(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_surface), dp(6).toFloat())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+            setOnClickListener { onClick() }
+        }
+
+    private fun actionKey(label: String, active: Boolean, weight: Float, onClick: () -> Unit): TextView {
+        val bgColor = ContextCompat.getColor(this, if (active) R.color.od_signal else R.color.od_line)
+        val fgColor = ContextCompat.getColor(this, if (active) R.color.od_on_signal else R.color.od_ink)
+        return TextView(this).apply {
+            text = label
+            setTextColor(fgColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = pillDrawable(bgColor, dp(6).toFloat())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun spaceKey(weight: Float): TextView {
+        var downX = 0f
+        var dragged = false
+        val stepPx = dp(16).toFloat()
+        return TextView(this).apply {
+            text = "Deutsch · OpenDictate"
+            setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink_muted))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            background = pillDrawable(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_surface), dp(6).toFloat())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.x
+                        dragged = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.x - downX
+                        if (abs(dx) >= stepPx) {
+                            dragged = true
+                            val ic = currentInputConnection
+                            if (ic != null) {
+                                val steps = (dx / stepPx).toInt()
+                                val keyCode = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                                repeat(abs(steps)) {
+                                    ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                                    ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+                                }
+                            }
+                            downX = event.x
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!dragged) commitSpace()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun pillDrawable(color: Int, radius: Float): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radius
+        }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    companion object {
+        private val QWERTZ_ROWS = listOf(
+            listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p", "ü"),
+            listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "ö", "ä"),
+            listOf("y", "x", "c", "v", "b", "n", "m", "ß")
+        )
+        private val SYMBOL_ROWS = listOf(
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+            listOf("-", "/", ":", ";", "(", ")", "€", "&", "@", "\""),
+            listOf("?", "!", "'", "+", "=", "_", "#", "%")
+        )
+    }
+}
