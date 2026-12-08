@@ -6,8 +6,10 @@ without PyTorch or GPU drivers.
 
 from __future__ import annotations
 
+from array import array
 import math
 import struct
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
@@ -176,17 +178,25 @@ def write_uint16_shard(path: Path, tokens: Iterable[int], vocab_size: int) -> in
     """Write a binary uint16 token shard with header; refuses to overwrite existing files."""
     if vocab_size <= 0 or vocab_size > 65_535:
         raise ValueError("vocab_size must fit in uint16")
-    token_list = list(tokens)
-    for tok in token_list:
-        if tok < 0 or tok >= vocab_size:
-            raise ValueError(f"token {tok} out of range 0..{vocab_size - 1}")
-    header = SHARD_HEADER_STRUCT.pack(SHARD_MAGIC, SHARD_VERSION, vocab_size, len(token_list))
-    payload = struct.pack(f"<{len(token_list)}H", *token_list) if token_list else b""
+    if isinstance(tokens, array) and tokens.typecode == "H":
+        buf = array("H", tokens) if sys.byteorder != "little" else tokens
+        if buf and max(buf) >= vocab_size:
+            raise ValueError(f"token out of range 0..{vocab_size - 1}")
+    else:
+        buf = array("H")
+        for tok in tokens:
+            if tok < 0 or tok >= vocab_size:
+                raise ValueError(f"token {tok} out of range 0..{vocab_size - 1}")
+            buf.append(tok)
+    if sys.byteorder != "little":
+        buf = array("H", buf)
+        buf.byteswap()
+    header = SHARD_HEADER_STRUCT.pack(SHARD_MAGIC, SHARD_VERSION, vocab_size, len(buf))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("xb") as handle:
         handle.write(header)
-        handle.write(payload)
-    return len(token_list)
+        buf.tofile(handle)
+    return len(buf)
 
 
 def read_uint16_shard(path: Path) -> tuple[int, list[int]]:

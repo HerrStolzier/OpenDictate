@@ -10,6 +10,7 @@ so each DGX Spark only stores its own 1/4 slice (~25-30 GB for 20-30B tokens).
 from __future__ import annotations
 
 import argparse
+from array import array
 import hashlib
 import json
 import sys
@@ -194,20 +195,26 @@ def write_sharded_phase(
     quotas = [int(target_tokens * s.target_share) for s in specs]
     collected = [0 for _ in specs]
 
-    val_buf: list[int] = []
-    shard_buf: list[int] = []
+    val_buf = array("H")
+    shard_buf = array("H")
     shard_idx = 0
     written_shards: list[dict] = []
     total_written = 0
 
-    def flush_shard(buf: list[int], idx: int) -> None:
+    def sha256_path(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def flush_shard(buf: array, idx: int) -> None:
         nonlocal total_written
         rank = shard_rank_owner(idx, world_size)
         name = f"{phase}_rank{rank}_{idx:05d}.bin"
         shard_path = out_dir / name
         n = write_uint16_shard(shard_path, buf, vocab_size)
-        digest = hashlib.sha256(shard_path.read_bytes()).hexdigest()
-        written_shards.append({"file": name, "rank": rank, "tokens": n, "sha256": digest})
+        written_shards.append({"file": name, "rank": rank, "tokens": n, "sha256": sha256_path(shard_path)})
         total_written += n
 
     active = list(range(len(specs)))
@@ -231,7 +238,7 @@ def write_sharded_phase(
             shard_buf.extend(ids)
             while len(shard_buf) >= tokens_per_shard and total_written < target_tokens:
                 chunk = shard_buf[:tokens_per_shard]
-                shard_buf = shard_buf[tokens_per_shard:]
+                del shard_buf[:tokens_per_shard]
                 flush_shard(chunk, shard_idx)
                 shard_idx += 1
 
@@ -245,7 +252,7 @@ def write_sharded_phase(
         val_info = {
             "file": "val.bin",
             "tokens": n_val,
-            "sha256": hashlib.sha256(val_path.read_bytes()).hexdigest(),
+            "sha256": sha256_path(val_path),
         }
 
     return {

@@ -24,11 +24,15 @@ Trainings-, Evaluations- und Export-Paket für unser eigenes reines Deutsch-Tipp
      ssh plusultra@"$h" "docker pull nvcr.io/nvidia/pytorch:26.07-py3"
    done
    ```
-3. **Daten auf `levo-1` vorbereiten (~25–30 GB pro Rank) und verteilen:**
+3. **Daten auf `levo-1` vorbereiten (mit 8-GiB-RAM-Deckel zum Schutz von `modell pico`) und direkt von `levo-1` verteilen:**
    ```bash
-   ssh plusultra@192.168.178.158 "docker run --rm -v ~/opendictate-typing-lm:/work -w /work/code nvcr.io/nvidia/pytorch:26.07-py3 \
-     bash -lc 'pip install -q datasets tokenizers && python3 prepare_data.py --out /work/prepared'"
-   bash training/dach-typing-lm/spark-ring/sync_to_sparks.sh --data-dir /path/to/prepared
+   ssh plusultra@192.168.178.158 "setsid nohup docker run --rm --name opendictate-prep \
+     --memory=8g --memory-swap=8g \
+     -v ~/opendictate-typing-lm:/work -w /work/code nvcr.io/nvidia/pytorch:26.07-py3 \
+     bash -lc 'pip install -q datasets tokenizers && python3 prepare_data.py --out /work/prepared' \
+     >~/opendictate-typing-lm/prepare.log 2>&1 </dev/null &"
+   # Nach Abschluss von prepare.log direkt auf levo-1 die Rank-Shards verteilen (~10 GB pro Spark):
+   ssh plusultra@192.168.178.158 "bash ~/opendictate-typing-lm/code/spark-ring/sync_to_sparks.sh --data-dir ~/opendictate-typing-lm/prepared"
    ```
 4. **Vor dem Lauf am Mac mini:** `modell aus` ausführen (stoppt `modell pico`, macht RAM/GPU auf `levo-1..4` frei).
 5. **2-Minuten-Smoke-Test im 4er-Ring:**

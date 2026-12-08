@@ -81,6 +81,8 @@ class DachTypingLMTests(unittest.TestCase):
             self.assertIn("blocked license marker", reason)
 
     def test_uint16_shard_round_trip_and_no_overwrite(self) -> None:
+        from array import array
+
         with tempfile.TemporaryDirectory() as tmp:
             shard = Path(tmp) / "stable_rank0_00000.bin"
             tokens = [0, 1, 42, 1024, 32_767]
@@ -89,10 +91,19 @@ class DachTypingLMTests(unittest.TestCase):
             vocab, loaded = CONFIG.read_uint16_shard(shard)
             self.assertEqual(vocab, 32_768)
             self.assertEqual(loaded, tokens)
+
+            arr_shard = Path(tmp) / "stable_rank1_00001.bin"
+            written_arr = CONFIG.write_uint16_shard(arr_shard, array("H", tokens), vocab_size=32_768)
+            self.assertEqual(written_arr, len(tokens))
+            _, loaded_arr = CONFIG.read_uint16_shard(arr_shard)
+            self.assertEqual(loaded_arr, tokens)
+
             with self.assertRaises(FileExistsError):
                 CONFIG.write_uint16_shard(shard, tokens, vocab_size=32_768)
             with self.assertRaises(ValueError):
                 CONFIG.write_uint16_shard(Path(tmp) / "bad.bin", [32_768], vocab_size=32_768)
+            with self.assertRaises(ValueError):
+                CONFIG.write_uint16_shard(Path(tmp) / "bad2.bin", array("H", [32_768]), vocab_size=32_768)
 
     def test_shard_rank_owner_distributes_evenly(self) -> None:
         owners = [CONFIG.shard_rank_owner(i, 4) for i in range(8)]
