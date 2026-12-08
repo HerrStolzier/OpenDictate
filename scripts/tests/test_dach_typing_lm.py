@@ -185,6 +185,8 @@ class DachTypingLMTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("GLOO_SOCKET_IFNAME='enP7s7'", proc.stdout)
+        self.assertIn("NCCL_SOCKET_IFNAME='enP7s7'", proc.stdout)
         self.assertIn("NCCL_ALGO=Ring", proc.stdout)
         self.assertIn("NCCL_IB_SUBNET_AWARE_ROUTING=1", proc.stdout)
         self.assertIn("--node_rank=3", proc.stdout)

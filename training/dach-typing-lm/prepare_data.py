@@ -115,7 +115,11 @@ def clean_text(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def stream_source(spec: SourceSpec, max_docs: int | None = None) -> Iterator[str]:
+def stream_source(
+    spec: SourceSpec,
+    max_docs: int | None = None,
+    max_doc_chars: int = 16_384,
+) -> Iterator[str]:
     from datasets import load_dataset
 
     kwargs = {"split": spec.split, "streaming": True}
@@ -144,7 +148,8 @@ def stream_source(spec: SourceSpec, max_docs: int | None = None) -> Iterator[str
         raw_text = row.get(spec.text_field)
         if not isinstance(raw_text, str):
             continue
-        text = clean_text(raw_text)
+        # Cap giant book/newspaper rows before Unicode normalization and BPE training.
+        text = clean_text(raw_text[:max_doc_chars])
         if len(text) < 24:
             continue
         kept += 1
@@ -177,7 +182,7 @@ def train_tokenizer(out_path: Path, sample_docs: int, vocab_size: int) -> None:
         per_source = max(1, sample_docs // 3)
         for spec in DEFAULT_SOURCES:
             if spec.phase == "stable":
-                yield from stream_source(spec, max_docs=per_source)
+                yield from stream_source(spec, max_docs=per_source, max_doc_chars=4_096)
 
     tokenizer.train_from_iterator(corpus(), trainer=trainer)
     out_path.parent.mkdir(parents=True, exist_ok=True)
