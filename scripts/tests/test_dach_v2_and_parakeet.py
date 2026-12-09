@@ -142,6 +142,89 @@ class ContrastiveRefinementTests(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertGreaterEqual(json.loads(dry.stdout)["pairs_kept"], 120)
 
+    def test_resolve_boundary_tokens_falls_back_to_endoftext(self) -> None:
+        class _FakeTok:
+            def __init__(self, mapping: dict[str, int]) -> None:
+                self._m = mapping
+
+            def token_to_id(self, tok: str) -> int | None:
+                return self._m.get(tok)
+
+        self.assertEqual(FINETUNE.resolve_boundary_tokens(_FakeTok({"<|endoftext|>": 0, "<|pad|>": 1})), (0, 0))
+        self.assertEqual(FINETUNE.resolve_boundary_tokens(_FakeTok({"<|bos|>": 2, "<|endoftext|>": 0})), (2, 0))
+        with self.assertRaises(ValueError):
+            FINETUNE.resolve_boundary_tokens(_FakeTok({"<|pad|>": 1}))
+
+    def test_rmsnorm_forward_skips_redundant_casts_and_computes_exact_norm(self) -> None:
+        import math
+        import types
+        from unittest import mock
+
+        class _FakeTensor:
+            def __init__(self, vals: list[float], dtype: str = "float32", calls: list[str] | None = None) -> None:
+                self.vals = [float(v) for v in vals]
+                self.dtype = dtype
+                self.calls = calls if calls is not None else []
+
+            def float(self) -> "_FakeTensor":
+                self.calls.append("float")
+                return _FakeTensor(self.vals, dtype="float32", calls=self.calls)
+
+            def pow(self, exp: int) -> "_FakeTensor":
+                return _FakeTensor([v**exp for v in self.vals], dtype=self.dtype, calls=self.calls)
+
+            def mean(self, dim: int, keepdim: bool) -> "_FakeTensor":
+                if dim != -1 or not keepdim:
+                    raise AssertionError(f"unexpected mean args: dim={dim}, keepdim={keepdim}")
+                m = sum(self.vals) / len(self.vals)
+                return _FakeTensor([m] * len(self.vals), dtype=self.dtype, calls=self.calls)
+
+            def __add__(self, eps: float) -> "_FakeTensor":
+                return _FakeTensor([v + eps for v in self.vals], dtype=self.dtype, calls=self.calls)
+
+            def __mul__(self, other: "_FakeTensor") -> "_FakeTensor":
+                return _FakeTensor([a * b for a, b in zip(self.vals, other.vals)], dtype=self.dtype, calls=self.calls)
+
+            def type_as(self, other: "_FakeTensor") -> "_FakeTensor":
+                self.calls.append("type_as")
+                return _FakeTensor(self.vals, dtype=other.dtype, calls=self.calls)
+
+        fake_nn = types.ModuleType("torch.nn")
+        fake_nn.Module = object
+        fake_nn.Parameter = lambda t: t
+        fake_torch = types.ModuleType("torch")
+        fake_torch.Tensor = _FakeTensor
+        fake_torch.float32 = "float32"
+        fake_torch.float16 = "float16"
+        fake_torch.nn = fake_nn
+        fake_torch.ones = lambda dim: _FakeTensor([1.0] * dim, dtype="float32")
+        fake_torch.rsqrt = lambda t: _FakeTensor([1.0 / math.sqrt(v) for v in t.vals], dtype=t.dtype, calls=t.calls)
+        fake_f = types.ModuleType("torch.nn.functional")
+        fake_nn.functional = fake_f
+        fake_cfg = types.ModuleType("config")
+        fake_cfg.ModelConfig = object
+
+        with mock.patch.dict(
+            sys.modules,
+            {"torch": fake_torch, "torch.nn": fake_nn, "torch.nn.functional": fake_f, "config": fake_cfg},
+        ):
+            mod = load_module("dach_typing_model_test", LM_DIR / "model.py")
+            norm = mod.RMSNorm(2, eps=1.0)
+            # float32 input: no redundant .float() or .type_as() casts
+            x32 = _FakeTensor([3.0, 4.0], dtype="float32")
+            out32 = norm.forward(x32)
+            self.assertIsNotNone(out32)
+            self.assertEqual(x32.calls, [])
+            expected_scale = 1.0 / math.sqrt((9.0 + 16.0) / 2.0 + 1.0)
+            self.assertAlmostEqual(out32.vals[0], 3.0 * expected_scale, places=6)
+            self.assertAlmostEqual(out32.vals[1], 4.0 * expected_scale, places=6)
+            # float16 input: casts up to float32 and back to float16
+            x16 = _FakeTensor([3.0, 4.0], dtype="float16")
+            out16 = norm.forward(x16)
+            self.assertEqual(x16.calls, ["float", "type_as"])
+            self.assertEqual(out16.dtype, "float16")
+            self.assertAlmostEqual(out16.vals[0], 3.0 * expected_scale, places=6)
+
     def test_pull_and_eval_dry_run_helper(self) -> None:
         proc = subprocess.run(
             ["bash", str(LM_DIR / "spark-ring/pull_and_eval.sh"), "--dry-run", "--out-dir", "/tmp/test-de38m"],
