@@ -140,6 +140,19 @@ class ContrastiveRefinementTests(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertGreaterEqual(json.loads(dry.stdout)["pairs_kept"], 120)
 
+    def test_resolve_boundary_tokens_falls_back_to_endoftext(self) -> None:
+        class _FakeTok:
+            def __init__(self, mapping: dict[str, int]) -> None:
+                self._m = mapping
+
+            def token_to_id(self, tok: str) -> int | None:
+                return self._m.get(tok)
+
+        self.assertEqual(FINETUNE.resolve_boundary_tokens(_FakeTok({"<|endoftext|>": 0, "<|pad|>": 1})), (0, 0))
+        self.assertEqual(FINETUNE.resolve_boundary_tokens(_FakeTok({"<|bos|>": 2, "<|endoftext|>": 0})), (2, 0))
+        with self.assertRaises(ValueError):
+            FINETUNE.resolve_boundary_tokens(_FakeTok({"<|pad|>": 1}))
+
     def test_pull_and_eval_dry_run_helper(self) -> None:
         proc = subprocess.run(
             ["bash", str(LM_DIR / "spark-ring/pull_and_eval.sh"), "--dry-run", "--out-dir", "/tmp/test-de38m"],
