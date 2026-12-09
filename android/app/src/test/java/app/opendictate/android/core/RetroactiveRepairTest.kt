@@ -3,6 +3,7 @@ package app.opendictate.android.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 
@@ -117,5 +118,33 @@ class RetroactiveRepairTest {
             nowMs = 1_200L
         )
         assertNull(action)
+    }
+
+    @Test
+    fun cachesWrongClauseScoreAndCapsLmCandidates() {
+        val calls = mutableListOf<String>()
+        val lm = object : TypingLanguageModel {
+            override val isReady: Boolean = true
+            override fun scoreClause(text: String): Double {
+                calls.add(text)
+                return if (text.contains("from")) -5.0 else -12.0
+            }
+        }
+        val repair = RetroactiveRepair(typingLM = lm, lmMarginNats = 3.0)
+        repair.recordCommittedWord(
+            prefixBeforeWord = "I came ",
+            committedWord = "form",
+            candidates = listOf("from", "fort", "fork", "ford", "farm", "firm"),
+            nowMs = 1_000L
+        )
+        val action = repair.evaluate(
+            currentTextBeforeCursor = "I came form the ",
+            nextWord = "the",
+            trailingSeparator = " ",
+            nowMs = 1_200L
+        )
+        assertNotNull(action)
+        assertEquals(1, calls.count { it == "I came form the" })
+        assertTrue(calls.size <= 1 + RetroactiveRepair.MAX_LM_CANDIDATES)
     }
 }

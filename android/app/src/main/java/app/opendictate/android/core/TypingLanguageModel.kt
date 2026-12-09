@@ -39,6 +39,7 @@ class OnnxTypingLanguageModel private constructor(
 
     override val isReady: Boolean = true
 
+    @Synchronized
     override fun scoreClause(text: String): Double? {
         val tokens = encodeSimple(text)
         if (tokens.size < 2) return null
@@ -47,18 +48,26 @@ class OnnxTypingLanguageModel private constructor(
         return runCatching {
             OnnxTensor.createTensor(env, LongBuffer.wrap(padded), shape).use { inputTensor ->
                 session.run(mapOf(inputName to inputTensor)).use { result ->
-                    @Suppress("UNCHECKED_CAST")
-                    val logits = (result[0].value as Array<Array<FloatArray>>)[0]
+                    val outTensor = result[0] as? OnnxTensor ?: return@use null
+                    val outShape = outTensor.info.shape
+                    if (outShape.size != 3) return@use null
+                    val vocabSize = outShape[2].toInt()
+                    val buf = outTensor.floatBuffer
                     var total = 0.0
                     for (pos in 0 until tokens.size - 1) {
-                        val row = logits[pos]
                         val target = tokens[pos + 1].toInt()
-                        if (target !in row.indices) return@use null
+                        if (target < 0 || target >= vocabSize) return@use null
+                        val rowOffset = pos * vocabSize
                         var maxVal = Float.NEGATIVE_INFINITY
-                        for (v in row) if (v > maxVal) maxVal = v
+                        for (j in 0 until vocabSize) {
+                            val v = buf.get(rowOffset + j)
+                            if (v > maxVal) maxVal = v
+                        }
                         var sumExp = 0.0
-                        for (v in row) sumExp += exp((v - maxVal).toDouble())
-                        total += (row[target] - maxVal).toDouble() - ln(sumExp)
+                        for (j in 0 until vocabSize) {
+                            sumExp += exp((buf.get(rowOffset + j) - maxVal).toDouble())
+                        }
+                        total += (buf.get(rowOffset + target) - maxVal).toDouble() - ln(sumExp)
                     }
                     total
                 }
@@ -68,7 +77,7 @@ class OnnxTypingLanguageModel private constructor(
 
     private fun encodeSimple(text: String): List<Long> {
         val ids = ArrayList<Long>()
-        val parts = text.trim().split(Regex("\\s+"))
+        val parts = text.trim().split(WHITESPACE_RE)
         for ((idx, part) in parts.withIndex()) {
             val withSpace = if (idx == 0) part else "\u0120$part"
             val id = tokenToId[withSpace] ?: tokenToId[part] ?: tokenToId[part.lowercase()] ?: continue
@@ -78,11 +87,14 @@ class OnnxTypingLanguageModel private constructor(
         return ids
     }
 
+    @Synchronized
     override fun close() {
         runCatching { session.close() }
     }
 
     companion object {
+        private val WHITESPACE_RE = Regex("\\s+")
+
         fun tryLoad(modelFile: File, vocabFile: File, maxSeqLen: Int = 32): OnnxTypingLanguageModel? {
             if (!modelFile.isFile || !vocabFile.isFile) return null
             return runCatching {

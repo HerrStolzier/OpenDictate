@@ -12,6 +12,7 @@ import android.inputmethodservice.InputMethodService
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -39,8 +40,10 @@ import app.opendictate.android.speech.ParakeetOnnxEngine
 import app.opendictate.android.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -65,6 +68,8 @@ class OpenDictateImeService : InputMethodService() {
     private var parakeet: ParakeetOnnxEngine? = null
     private var typingLm: OnnxTypingLanguageModel? = null
     private var dictatingBusy = false
+    private var suggestionJob: Job? = null
+    private var retroJob: Job? = null
 
     private var shiftState = ShiftState.ONCE
     private var lastShiftTapMs = 0L
@@ -74,6 +79,9 @@ class OpenDictateImeService : InputMethodService() {
     private var selectedEmojiTab = 1
     private var allowAutocorrectForField = true
     private var currentSuggestions = Suggestions.NONE
+
+    private val letterKeyViews = ArrayList<Pair<String, TextView>>(32)
+    private var shiftKeyView: TextView? = null
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var statusView: TextView
@@ -256,6 +264,8 @@ class OpenDictateImeService : InputMethodService() {
 
     private fun rebuildKeys() {
         keysContainer.removeAllViews()
+        letterKeyViews.clear()
+        shiftKeyView = null
         if (keyboardMode == KeyboardMode.EMOJI) {
             buildEmojiPanel()
             return
@@ -273,21 +283,24 @@ class OpenDictateImeService : InputMethodService() {
                 ).apply { topMargin = dp(4) }
             }
             if (rowIdx == 2) {
-                rowLayout.addView(
-                    actionKey(
-                        label = if (isSymbols) "ABC" else when (shiftState) {
-                            ShiftState.OFF -> "⇧"
-                            ShiftState.ONCE -> "⇧"
-                            ShiftState.CAPS -> "⇪"
-                        },
-                        active = !isSymbols && shiftState != ShiftState.OFF,
-                        weight = 1.4f
-                    ) { onShiftPressed() }
-                )
+                val shiftView = actionKey(
+                    label = if (isSymbols) "ABC" else when (shiftState) {
+                        ShiftState.OFF -> "⇧"
+                        ShiftState.ONCE -> "⇧"
+                        ShiftState.CAPS -> "⇪"
+                    },
+                    active = !isSymbols && shiftState != ShiftState.OFF,
+                    weight = 1.4f
+                ) { onShiftPressed() }
+                if (!isSymbols) shiftKeyView = shiftView
+                rowLayout.addView(shiftView)
             }
             for (ch in row) {
                 val label = if (!isSymbols && shiftState != ShiftState.OFF && ch != "ß") ch.uppercase() else ch
-                rowLayout.addView(letterKey(label) { commitCharacter(label) })
+                lateinit var keyView: TextView
+                keyView = letterKey(label) { commitCharacter(keyView.text.toString()) }
+                if (!isSymbols) letterKeyViews.add(ch to keyView)
+                rowLayout.addView(keyView)
             }
             if (rowIdx == 2) {
                 rowLayout.addView(actionKey(label = "⌫", active = false, weight = 1.4f) { onBackspace() })
@@ -327,6 +340,26 @@ class OpenDictateImeService : InputMethodService() {
         bottom.addView(letterKey(",", 0.9f) { commitPunctuation(",") })
         bottom.addView(actionKey("↵", active = true, weight = 1.5f) { onEnterPressed() })
         keysContainer.addView(bottom)
+    }
+
+    private fun updateLetterKeyCase() {
+        if (keyboardMode != KeyboardMode.LETTERS || letterKeyViews.isEmpty()) return
+        val upper = shiftState != ShiftState.OFF
+        for ((baseChar, tv) in letterKeyViews) {
+            val wanted = if (upper && baseChar != "ß") baseChar.uppercase() else baseChar
+            if (tv.text.toString() != wanted) {
+                tv.text = wanted
+            }
+        }
+        shiftKeyView?.let { sv ->
+            sv.text = if (shiftState == ShiftState.CAPS) "⇪" else "⇧"
+            val active = shiftState != ShiftState.OFF
+            sv.setTextColor(ContextCompat.getColor(this, if (active) R.color.od_on_signal else R.color.od_ink))
+            sv.background = pillDrawable(
+                ContextCompat.getColor(this, if (active) R.color.od_signal else R.color.od_line),
+                dp(6).toFloat()
+            )
+        }
     }
 
     private fun buildEmojiPanel() {
@@ -373,6 +406,7 @@ class OpenDictateImeService : InputMethodService() {
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
                             gravity = Gravity.CENTER
                             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                            attachTapHaptic(this)
                             setOnClickListener { commitEmoji(emoji) }
                         }
                     )
@@ -476,28 +510,30 @@ class OpenDictateImeService : InputMethodService() {
             ShiftState.CAPS -> ShiftState.OFF
         }
         lastShiftTapMs = now
-        rebuildKeys()
+        updateLetterKeyCase()
     }
 
     private fun commitCharacter(ch: String) {
         val ic = currentInputConnection ?: return
+        retroJob?.cancel()
         retroactive.clearUndo()
         ic.commitText(ch, 1)
         if (shiftState == ShiftState.ONCE) {
             shiftState = ShiftState.OFF
-            rebuildKeys()
+            updateLetterKeyCase()
         }
         refreshSuggestions()
     }
 
     private fun commitSpace() {
         val ic = currentInputConnection ?: return
+        suggestionJob?.cancel()
+        retroJob?.cancel()
         val before = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
         val word = AutocorrectEngine.currentWordBefore(before)
-        val prev = AutocorrectEngine.previousWordBefore(before)
 
         var committedWord = word
-        var retroCandidates = currentSuggestions.candidatesForRetroactive
+        val retroCandidates = currentSuggestions.candidatesForRetroactive
 
         if (allowAutocorrectForField && word.isNotEmpty() && currentSuggestions.replacesOnSpace) {
             val replacement = currentSuggestions.best
@@ -512,39 +548,49 @@ class OpenDictateImeService : InputMethodService() {
             ic.commitText(" ", 1)
         }
 
-        // Retroactive t-1 repair once word t is committed.
+        // Run retroactive t-1 repair off the UI main thread so Space never lags.
         if (allowAutocorrectForField && committedWord.isNotEmpty()) {
             val afterCommit = ic.getTextBeforeCursor(180, 0)?.toString().orEmpty()
-            val repair = retroactive.evaluate(afterCommit, committedWord, trailingSeparator = " ")
-            if (repair != null) {
-                ic.deleteSurroundingText(repair.deleteChars, 0)
-                ic.commitText(repair.replacement, 1)
-            } else {
-                val prefixBefore = before.dropLast(word.length)
-                retroactive.recordCommittedWord(prefixBefore, committedWord, retroCandidates)
+            val prefixBefore = before.dropLast(word.length)
+            retroJob = scope.launch(Dispatchers.Default) {
+                val repair = retroactive.evaluate(afterCommit, committedWord, trailingSeparator = " ")
+                if (repair != null) {
+                    withContext(Dispatchers.Main) {
+                        val liveIc = currentInputConnection ?: return@withContext
+                        val liveBefore = liveIc.getTextBeforeCursor(180, 0)?.toString().orEmpty()
+                        if (liveBefore.endsWith(repair.undo.restoreText)) {
+                            liveIc.deleteSurroundingText(repair.deleteChars, 0)
+                            liveIc.commitText(repair.replacement, 1)
+                        }
+                    }
+                } else {
+                    retroactive.recordCommittedWord(prefixBefore, committedWord, retroCandidates)
+                }
             }
         } else {
             retroactive.clear()
         }
 
         updateAutoShift()
+        updateLetterKeyCase()
         refreshSuggestions()
-        rebuildKeys()
     }
 
     private fun commitPunctuation(mark: String) {
         val ic = currentInputConnection ?: return
+        retroJob?.cancel()
         retroactive.clearUndo()
         ic.commitText(mark, 1)
         if (mark == ".") {
             updateAutoShift()
-            rebuildKeys()
+            updateLetterKeyCase()
         }
         refreshSuggestions()
     }
 
     private fun onBackspace() {
         val ic = currentInputConnection ?: return
+        retroJob?.cancel()
         val before = ic.getTextBeforeCursor(180, 0)?.toString().orEmpty()
         val undo = retroactive.consumeUndoIfApplicable(before)
         if (undo != null) {
@@ -556,11 +602,13 @@ class OpenDictateImeService : InputMethodService() {
         val deleteCount = EmojiCatalog.lastGraphemeLength(before)
         ic.deleteSurroundingText(deleteCount, 0)
         updateAutoShift()
+        updateLetterKeyCase()
         refreshSuggestions()
     }
 
     private fun onEnterPressed() {
         val ic = currentInputConnection ?: return
+        retroJob?.cancel()
         retroactive.clear()
         val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
         val multiLine = (currentInputEditorInfo?.inputType?.and(InputType.TYPE_TEXT_FLAG_MULTI_LINE) ?: 0) != 0
@@ -577,12 +625,13 @@ class OpenDictateImeService : InputMethodService() {
             ic.commitText("\n", 1)
         }
         updateAutoShift()
+        updateLetterKeyCase()
         refreshSuggestions()
-        rebuildKeys()
     }
 
     private fun applySuggestion(chosen: String, rememberOwn: Boolean = false) {
         val ic = currentInputConnection ?: return
+        retroJob?.cancel()
         val before = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
         val word = AutocorrectEngine.currentWordBefore(before)
         if (word.isEmpty()) return
@@ -591,24 +640,55 @@ class OpenDictateImeService : InputMethodService() {
         ic.commitText("$chosen ", 1)
         retroactive.clear()
         updateAutoShift()
+        updateLetterKeyCase()
         refreshSuggestions()
-        rebuildKeys()
     }
 
     private fun refreshSuggestions() {
+        suggestionJob?.cancel()
         val before = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
         val word = AutocorrectEngine.currentWordBefore(before)
         val prev = AutocorrectEngine.previousWordBefore(before)
         val leftContext = before.dropLast(word.length)
+
+        // Instant (< 1 ms) Wortschatz + QWERTZ ranking on the UI thread — never blocks touch/haptics.
         currentSuggestions = autocorrect.suggestions(
             word = word,
             previousWord = prev,
             leftContext = leftContext,
-            allowAutocorrect = allowAutocorrectForField
+            allowAutocorrect = allowAutocorrectForField,
+            useNeuralLm = false
         )
-        slotTyped.text = if (currentSuggestions.typed.isNotEmpty()) "„${currentSuggestions.typed}“" else ""
-        slotBest.text = currentSuggestions.best.orEmpty()
-        slotSecond.text = currentSuggestions.second.orEmpty()
+        renderSuggestionChips(currentSuggestions)
+
+        // Debounced top-3 neural LM refinement on a background worker once typing pauses briefly.
+        if (allowAutocorrectForField && typingLm?.isReady == true &&
+            word.length >= 2 && leftContext.isNotBlank() && currentSuggestions.best != null
+        ) {
+            suggestionJob = scope.launch(Dispatchers.Default) {
+                delay(LM_DEBOUNCE_MS)
+                val refined = autocorrect.suggestions(
+                    word = word,
+                    previousWord = prev,
+                    leftContext = leftContext,
+                    allowAutocorrect = true,
+                    useNeuralLm = true
+                )
+                withContext(Dispatchers.Main) {
+                    val liveBefore = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
+                    if (AutocorrectEngine.currentWordBefore(liveBefore) == word) {
+                        currentSuggestions = refined
+                        renderSuggestionChips(refined)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderSuggestionChips(suggestions: Suggestions) {
+        slotTyped.text = if (suggestions.typed.isNotEmpty()) "„${suggestions.typed}“" else ""
+        slotBest.text = suggestions.best.orEmpty()
+        slotSecond.text = suggestions.second.orEmpty()
     }
 
     private fun updateAutoShift() {
@@ -759,6 +839,7 @@ class OpenDictateImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
+            attachTapHaptic(this)
             setOnClickListener { onClick() }
         }
 
@@ -775,7 +856,17 @@ class OpenDictateImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
+            attachTapHaptic(this)
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun attachTapHaptic(view: View) {
+        view.setOnTouchListener { v, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            }
+            false
         }
     }
 
@@ -792,9 +883,10 @@ class OpenDictateImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
-            setOnTouchListener { _, event ->
+            setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         downX = event.x
                         dragged = false
                         true
@@ -839,6 +931,7 @@ class OpenDictateImeService : InputMethodService() {
         private const val EMOJI_PREFS = "opendictate_emoji"
         private const val KEY_EMOJI_RECENTS = "recents"
         private const val EMOJI_COLUMNS = 8
+        private const val LM_DEBOUNCE_MS = 90L
 
         private val QWERTZ_ROWS = listOf(
             listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p", "ü"),

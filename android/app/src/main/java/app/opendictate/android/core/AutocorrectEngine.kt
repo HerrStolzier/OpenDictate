@@ -38,13 +38,13 @@ class AutocorrectEngine(
         word: String,
         previousWord: String? = null,
         leftContext: String? = null,
-        allowAutocorrect: Boolean = true
+        allowAutocorrect: Boolean = true,
+        useNeuralLm: Boolean = true
     ): Suggestions {
         if (word.isEmpty() || word.none { it.isLetter() }) return Suggestions.NONE
         if (!allowAutocorrect || TokenPolicy.shouldSkipAutocorrect(word)) {
             return Suggestions(typed = word)
         }
-        val lowered = word.lowercase()
         val ownMatch = ownWords.firstOrNull { it.equals(word, ignoreCase = true) }
         if (ownMatch != null) {
             return Suggestions(typed = word, candidatesForRetroactive = listOf(ownMatch))
@@ -71,7 +71,7 @@ class AutocorrectEngine(
             return Suggestions(typed = word, candidatesForRetroactive = retroPool)
         }
 
-        return rankCandidates(word, previousWord, leftContext)
+        return rankCandidates(word, previousWord, leftContext, useNeuralLm)
     }
 
     private fun collectRetroPool(word: String): List<String> {
@@ -91,7 +91,8 @@ class AutocorrectEngine(
     private fun rankCandidates(
         word: String,
         previousWord: String?,
-        leftContext: String?
+        leftContext: String?,
+        useNeuralLm: Boolean
     ): Suggestions {
         val farthest = max(1.5, word.length / 3.0)
         val raw = LinkedHashSet<String>()
@@ -108,11 +109,12 @@ class AutocorrectEngine(
             }
         }
 
+        // Stage 1 (< 1 ms): fast edit distance + Wortschatz unigram/bigram ranking.
         val scored = ArrayList<ScoredCandidate>(raw.size + 1)
         for (cand in raw) {
             val d = cost(word, cand)
             val isOwn = ownWords.any { it.equals(cand, ignoreCase = true) }
-            val s = scoreCandidate(cand, d, isOwn, previousWord, leftContext)
+            val s = scoreCandidateFast(cand, d, isOwn, previousWord)
             scored.add(ScoredCandidate(cand, d, s))
         }
 
@@ -125,6 +127,19 @@ class AutocorrectEngine(
 
         if (scored.isEmpty()) return Suggestions(typed = word, candidatesForRetroactive = listOf(word))
         scored.sortBy { it.score }
+
+        // Stage 2 (bounded): only re-rank the top LM_RERANK_TOP_K candidates with the neural LM.
+        if (useNeuralLm && typingLM.isReady && !leftContext.isNullOrBlank()) {
+            val limit = min(LM_RERANK_TOP_K, scored.size)
+            for (i in 0 until limit) {
+                val item = scored[i]
+                val ll = typingLM.scoreClause("$leftContext${item.word}")
+                if (ll != null) {
+                    scored[i] = item.copy(score = item.score - 0.15 * ll.coerceIn(-12.0, 0.0))
+                }
+            }
+            scored.subList(0, limit).sortBy { it.score }
+        }
 
         val top = scored[0]
         val second = scored.getOrNull(1)
@@ -145,12 +160,11 @@ class AutocorrectEngine(
         )
     }
 
-    private fun scoreCandidate(
+    private fun scoreCandidateFast(
         candidate: String,
         editCost: Double,
         isOwn: Boolean,
-        previousWord: String?,
-        leftContext: String?
+        previousWord: String?
     ): Double {
         if (isOwn || frequency.isEmpty) return editCost
         val count = frequency.count(candidate)
@@ -158,10 +172,6 @@ class AutocorrectEngine(
         if (previousWord != null) {
             val pair = frequency.pairCount(candidate, previousWord)
             if (pair > 0) s -= 0.25 * log10(1.0 + pair.toDouble())
-        }
-        if (typingLM.isReady && !leftContext.isNullOrBlank()) {
-            val ll = typingLM.scoreClause("$leftContext$candidate")
-            if (ll != null) s -= 0.15 * ll.coerceIn(-12.0, 0.0)
         }
         return s
     }
@@ -193,6 +203,7 @@ class AutocorrectEngine(
 
     companion object {
         const val BACKING_NOUN = 100
+        const val LM_RERANK_TOP_K = 3
 
         val ARTICLES = setOf(
             "ein", "eine", "einen", "einem", "einer", "eines",

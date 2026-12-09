@@ -94,4 +94,30 @@ class AutocorrectEngineTest {
         assertNull(url.best)
         assertFalse(url.replacesOnSpace)
     }
+
+    @Test
+    fun boundsNeuralLmCallsAndSupportsInstantFastPath() {
+        val words = listOf("Haus", "Maus", "Raus", "Laus", "Saus", "Baus", "Taus", "Faus")
+            .joinToString("\n") { "$it\t1000" }
+        val freq = WordFrequency.load(ByteArrayInputStream(words.toByteArray(Charsets.UTF_8)))
+        var calls = 0
+        val countingLm = object : TypingLanguageModel {
+            override val isReady: Boolean = true
+            override fun scoreClause(text: String): Double {
+                calls++
+                return -2.0
+            }
+        }
+        val engine = AutocorrectEngine(frequency = freq, typingLM = countingLm)
+
+        // Instant UI path must never invoke the neural LM.
+        val fast = engine.suggestions("Haud", leftContext = "Ich gehe ins ", useNeuralLm = false)
+        assertEquals(0, calls)
+        assertTrue(fast.best != null)
+
+        // Neural refinement must be strictly bounded to LM_RERANK_TOP_K candidates.
+        engine.suggestions("Haud", leftContext = "Ich gehe ins ", useNeuralLm = true)
+        assertTrue("expected <= ${AutocorrectEngine.LM_RERANK_TOP_K} LM calls, got $calls",
+            calls in 1..AutocorrectEngine.LM_RERANK_TOP_K)
+    }
 }

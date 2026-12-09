@@ -43,11 +43,13 @@ class RetroactiveRepair(
     private var liveUndo: UndoUnit? = null
     private val suppressed = LinkedHashSet<Pair<String, String>>()
 
+    @Synchronized
     fun clear() {
         lastSnapshot = null
         liveUndo = null
     }
 
+    @Synchronized
     fun recordCommittedWord(
         prefixBeforeWord: String,
         committedWord: String,
@@ -72,6 +74,7 @@ class RetroactiveRepair(
      * justifies retroactively replacing `t-1`. `currentTextBeforeCursor` must end with
      * `snapshot.committedWord + " " + nextWord + trailingSeparator`.
      */
+    @Synchronized
     fun evaluate(
         currentTextBeforeCursor: String,
         nextWord: String,
@@ -89,14 +92,22 @@ class RetroactiveRepair(
         val prefix = currentTextBeforeCursor.dropLast(expectedTail.length)
         val prevOfPrev = AutocorrectEngine.currentWordBefore(prefix.trimEnd())
 
+        val eligible = snap.candidates.filter { cand ->
+            !suppressed.contains(snap.committedWord.lowercase() to cand.lowercase()) &&
+                AutocorrectEngine.cost(snap.committedWord, cand) <= 1.0
+        }
+        if (eligible.isEmpty()) return null
+
+        // Score the original clause at most once instead of repeating it for every candidate.
+        val lmReady = typingLM.isReady
+        val wrongLmScore = if (lmReady) typingLM.scoreClause("$prefix${snap.committedWord} $nextWord") else null
+
         var bestCandidate: String? = null
         var bestGain = 0.0
 
-        for (cand in snap.candidates) {
-            if (suppressed.contains(snap.committedWord.lowercase() to cand.lowercase())) continue
-            if (AutocorrectEngine.cost(snap.committedWord, cand) > 1.0) continue
-
-            val gain = scoreGain(prefix, prevOfPrev, snap.committedWord, cand, nextWord)
+        for ((idx, cand) in eligible.withIndex()) {
+            val useLmForCand = lmReady && wrongLmScore != null && idx < MAX_LM_CANDIDATES
+            val gain = scoreGain(prefix, prevOfPrev, snap.committedWord, cand, nextWord, wrongLmScore, useLmForCand)
             if (gain > bestGain) {
                 bestGain = gain
                 bestCandidate = cand
@@ -126,15 +137,14 @@ class RetroactiveRepair(
         prevOfPrev: String,
         wrong: String,
         candidate: String,
-        nextWord: String
+        nextWord: String,
+        wrongLmScore: Double?,
+        useLm: Boolean
     ): Double {
-        if (typingLM.isReady) {
-            val wrongClause = "$prefix$wrong $nextWord"
-            val candClause = "$prefix$candidate $nextWord"
-            val wrongScore = typingLM.scoreClause(wrongClause)
-            val candScore = typingLM.scoreClause(candClause)
-            if (wrongScore != null && candScore != null) {
-                val delta = candScore - wrongScore
+        if (useLm && wrongLmScore != null) {
+            val candScore = typingLM.scoreClause("$prefix$candidate $nextWord")
+            if (candScore != null) {
+                val delta = candScore - wrongLmScore
                 return if (delta >= lmMarginNats) delta else 0.0
             }
         }
@@ -162,6 +172,7 @@ class RetroactiveRepair(
      * Called on immediate Backspace after a retroactive repair.
      * Restores the original text and suppresses this pair for the rest of the session.
      */
+    @Synchronized
     fun consumeUndoIfApplicable(currentTextBeforeCursor: String): UndoUnit? {
         val undo = liveUndo ?: return null
         liveUndo = null
@@ -175,6 +186,7 @@ class RetroactiveRepair(
         return undo
     }
 
+    @Synchronized
     fun clearUndo() {
         liveUndo = null
     }
@@ -183,5 +195,6 @@ class RetroactiveRepair(
         private const val MAX_AGE_MS = 5_000L
         private const val MAX_SUPPRESSED = 16
         private const val MIN_FORWARD_BIGRAM = 200
+        const val MAX_LM_CANDIDATES = 3
     }
 }
