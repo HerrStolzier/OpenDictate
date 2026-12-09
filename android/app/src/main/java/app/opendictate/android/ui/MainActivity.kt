@@ -157,8 +157,8 @@ class MainActivity : AppCompatActivity() {
             PackageManager.PERMISSION_GRANTED
         micStatus.text = if (hasMic) "Bereit: Mikrofon erlaubt." else "Noch offen: Bitte Mikrofon erlauben."
 
-        val enabledIds = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_INPUT_METHODS).orEmpty()
-        val imeEnabled = enabledIds.contains(packageName)
+        val imm = getSystemService(InputMethodManager::class.java)
+        val imeEnabled = imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
         imeStatus.text = if (imeEnabled) {
             "Aktiviert. Wähle OpenDictate als aktive Tastatur."
         } else {
