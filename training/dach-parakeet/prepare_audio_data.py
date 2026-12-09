@@ -149,12 +149,28 @@ def render_prep_licenses_md(
 
 
 def _decode_audio_to_16k_mono(audio_obj, target_sr: int = 16_000):
-    """Extract float32 mono waveform at target_sr from HF Audio dict or torchcodec decoder."""
+    """Extract float32 mono waveform at target_sr from HF Audio dict (decode=False/True) or decoder."""
+    import io
+
     import numpy as np
 
-    if isinstance(audio_obj, dict) and "array" in audio_obj:
+    if isinstance(audio_obj, dict) and audio_obj.get("array") is not None:
         arr = np.asarray(audio_obj["array"], dtype=np.float32)
         sr = int(audio_obj.get("sampling_rate", target_sr))
+    elif isinstance(audio_obj, dict) and (audio_obj.get("bytes") is not None or audio_obj.get("path")):
+        import soundfile as sf
+
+        raw_bytes = audio_obj.get("bytes")
+        try:
+            source = io.BytesIO(raw_bytes) if raw_bytes is not None else str(audio_obj["path"])
+            arr, sr = sf.read(source, dtype="float32")
+            arr = np.asarray(arr, dtype=np.float32)
+        except Exception:
+            import librosa
+
+            source = io.BytesIO(raw_bytes) if raw_bytes is not None else str(audio_obj["path"])
+            arr, sr = librosa.load(source, sr=target_sr, mono=True)
+            arr = np.asarray(arr, dtype=np.float32)
     elif hasattr(audio_obj, "get_all_samples"):
         samples = audio_obj.get_all_samples()
         arr = samples.data.detach().cpu().numpy().astype(np.float32)
@@ -291,7 +307,7 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
                 split=spec.hf_split,
                 streaming=True,
             )
-            ds = ds.cast_column(spec.audio_field, Audio(sampling_rate=cfg.sample_rate_hz))
+            ds = ds.cast_column(spec.audio_field, Audio(decode=False))
             row_iter = (
                 (row.get(spec.audio_field), extract_orthographic_text(row, spec.text_fields))
                 for row in ds

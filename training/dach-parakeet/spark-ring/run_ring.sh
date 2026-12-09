@@ -70,14 +70,13 @@ else
   LOG_NAME="train-${RUN_TAG}.log"
 fi
 
-# Bootstrap persistent --system-site-packages venv once per Spark while pinning
-# NVIDIA's container PyTorch version so pip never overwrites CUDA/ARM64 wheels.
+# Bootstrap persistent --system-site-packages --without-pip venv once per Spark
+# so the container's fast pip is used without backtracking or replacing NVIDIA PyTorch.
 BOOTSTRAP_CMD='
 set -e
 if [ ! -x /work/.venv/bin/python3 ] || ! /work/.venv/bin/python3 -c "import nemo.collections.asr, soundfile" >/dev/null 2>&1; then
-  python3 -m venv --system-site-packages /work/.venv
-  python3 -c "import torch; print(f'\''torch=={torch.__version__}'\'')" > /tmp/torch-pin.txt
-  /work/.venv/bin/pip install -q --no-input -c /tmp/torch-pin.txt "nemo_toolkit[asr]" soundfile librosa lhotse
+  python3 -m venv --system-site-packages --without-pip /work/.venv
+  /work/.venv/bin/python3 -m pip install -q --no-input --upgrade-strategy only-if-needed "nemo_toolkit[asr]" soundfile librosa lhotse
 fi
 '
 

@@ -347,7 +347,9 @@ class ParakeetDachPrepTests(unittest.TestCase):
             self.assertTrue(spec.has_true_casing_and_punct)
             self.assertIsNotNone(spec.hf_repo)
 
-        swiss_share = sum(s.target_share for s in sources if s.language == "de-CH")
+        swiss_sources = [s for s in sources if s.language == "de-CH"]
+        self.assertEqual([s.hf_repo for s in swiss_sources], ["i4ds/spc_r_segmented"])
+        swiss_share = sum(s.target_share for s in swiss_sources)
         self.assertLessEqual(swiss_share, 0.12)
         en_share = sum(s.target_share for s in sources if s.language == "en")
         self.assertGreaterEqual(en_share, 0.10)
@@ -518,6 +520,7 @@ class ParakeetDachPrepTests(unittest.TestCase):
         self.assertIn("NCCL_SOCKET_IFNAME='enP7s7'", run_dry.stdout)
         self.assertIn("NCCL_ALGO=Ring", run_dry.stdout)
         self.assertIn("NODE_RANK=3", run_dry.stdout)
+        self.assertIn("--without-pip", run_dry.stdout)
         self.assertIn("train_parakeet_ddp.py", run_dry.stdout)
 
         pull_dry = subprocess.run(
