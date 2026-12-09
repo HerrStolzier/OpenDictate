@@ -23,9 +23,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = x.float().pow(2).mean(dim=-1, keepdim=True)
-        out = x.float() * torch.rsqrt(norm + self.eps)
-        return out.type_as(x) * self.weight
+        xf = x if x.dtype == torch.float32 else x.float()
+        norm = xf.pow(2).mean(dim=-1, keepdim=True)
+        out = xf * torch.rsqrt(norm + self.eps)
+        return (out if out.dtype == x.dtype else out.type_as(x)) * self.weight
 
 
 def precompute_rope(head_dim: int, max_seq_len: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
