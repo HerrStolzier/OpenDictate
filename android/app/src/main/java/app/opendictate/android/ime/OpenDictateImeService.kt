@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
@@ -17,6 +18,7 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -24,6 +26,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import app.opendictate.android.R
 import app.opendictate.android.core.AutocorrectEngine
+import app.opendictate.android.core.EmojiCatalog
 import app.opendictate.android.core.NoOpTypingLanguageModel
 import app.opendictate.android.core.OnnxTypingLanguageModel
 import app.opendictate.android.core.RecoveryStore
@@ -44,12 +47,13 @@ import java.io.File
 import kotlin.math.abs
 
 /**
- * OpenDictate Android Input Method (QWERTZ + local Parakeet dictation + DACH autocorrect).
+ * OpenDictate Android Input Method (QWERTZ + Emojis + local Parakeet dictation + DACH autocorrect).
  * Never performs network access and never reads password, OTP, or no-suggestion fields.
  */
 class OpenDictateImeService : InputMethodService() {
 
     private enum class ShiftState { OFF, ONCE, CAPS }
+    private enum class KeyboardMode { LETTERS, SYMBOLS, EMOJI }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var modelManager: ModelManager
@@ -64,7 +68,10 @@ class OpenDictateImeService : InputMethodService() {
 
     private var shiftState = ShiftState.ONCE
     private var lastShiftTapMs = 0L
-    private var symbolsMode = false
+    private var keyboardMode = KeyboardMode.LETTERS
+    private var emojiCategories: List<List<String>> = EmojiCatalog.FALLBACK_CATEGORIES
+    private var emojiRecents: List<String> = emptyList()
+    private var selectedEmojiTab = 1
     private var allowAutocorrectForField = true
     private var currentSuggestions = Suggestions.NONE
 
@@ -80,8 +87,11 @@ class OpenDictateImeService : InputMethodService() {
         super.onCreate()
         modelManager = ModelManager(applicationContext)
         recoveryStore = RecoveryStore(File(filesDir, "recovery"))
+        emojiRecents = EmojiCatalog.deserializeRecents(
+            getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE).getString(KEY_EMOJI_RECENTS, null)
+        )
 
-        // Load German 50k word + bigram list off the main thread.
+        // Load German 50k word + bigram list and Unicode emoji catalog off the main thread.
         scope.launch(Dispatchers.IO) {
             val freq = runCatching {
                 assets.open("wortschatz-de.txt").use { w ->
@@ -90,6 +100,13 @@ class OpenDictateImeService : InputMethodService() {
                     }
                 }
             }.getOrDefault(WordFrequency())
+
+            val loadedEmojis = runCatching {
+                val glyphPaint = Paint().apply { textSize = 32f }
+                assets.open("emoji.txt").use { stream ->
+                    EmojiCatalog.parse(stream) { glyphPaint.hasGlyph(it) }
+                }
+            }.getOrDefault(EmojiCatalog.FALLBACK_CATEGORIES)
 
             val loadedLm = OnnxTypingLanguageModel.tryLoad(
                 File(modelManager.typingLmDir, "opendictate_typing_lm_int8.onnx"),
@@ -100,6 +117,10 @@ class OpenDictateImeService : InputMethodService() {
                 val lm = loadedLm ?: NoOpTypingLanguageModel
                 autocorrect = AutocorrectEngine(frequency = freq, typingLM = lm)
                 retroactive = RetroactiveRepair(frequency = freq, typingLM = lm)
+                emojiCategories = loadedEmojis
+                if (::keysContainer.isInitialized && keyboardMode == KeyboardMode.EMOJI) {
+                    rebuildKeys()
+                }
             }
         }
     }
@@ -205,6 +226,9 @@ class OpenDictateImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         allowAutocorrectForField = isAutocorrectAllowed(info)
+        if (keyboardMode == KeyboardMode.EMOJI) {
+            keyboardMode = KeyboardMode.LETTERS
+        }
         retroactive.clear()
         updateAutoShift()
         refreshSuggestions()
@@ -232,7 +256,13 @@ class OpenDictateImeService : InputMethodService() {
 
     private fun rebuildKeys() {
         keysContainer.removeAllViews()
-        val rows = if (symbolsMode) SYMBOL_ROWS else QWERTZ_ROWS
+        if (keyboardMode == KeyboardMode.EMOJI) {
+            buildEmojiPanel()
+            return
+        }
+
+        val isSymbols = keyboardMode == KeyboardMode.SYMBOLS
+        val rows = if (isSymbols) SYMBOL_ROWS else QWERTZ_ROWS
         for ((rowIdx, row) in rows.withIndex()) {
             val rowLayout = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -245,18 +275,18 @@ class OpenDictateImeService : InputMethodService() {
             if (rowIdx == 2) {
                 rowLayout.addView(
                     actionKey(
-                        label = if (symbolsMode) "ABC" else when (shiftState) {
+                        label = if (isSymbols) "ABC" else when (shiftState) {
                             ShiftState.OFF -> "⇧"
                             ShiftState.ONCE -> "⇧"
                             ShiftState.CAPS -> "⇪"
                         },
-                        active = !symbolsMode && shiftState != ShiftState.OFF,
+                        active = !isSymbols && shiftState != ShiftState.OFF,
                         weight = 1.4f
                     ) { onShiftPressed() }
                 )
             }
             for (ch in row) {
-                val label = if (!symbolsMode && shiftState != ShiftState.OFF && ch != "ß") ch.uppercase() else ch
+                val label = if (!isSymbols && shiftState != ShiftState.OFF && ch != "ß") ch.uppercase() else ch
                 rowLayout.addView(letterKey(label) { commitCharacter(label) })
             }
             if (rowIdx == 2) {
@@ -265,7 +295,7 @@ class OpenDictateImeService : InputMethodService() {
             keysContainer.addView(rowLayout)
         }
 
-        // Bottom row: 123, Globe, ".", Space (with cursor drag), ",", Enter.
+        // Bottom row: 123, Emoji (long-press switches keyboard), ".", Space (cursor drag), ",", Enter.
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -274,14 +304,24 @@ class OpenDictateImeService : InputMethodService() {
                 dp(48)
             ).apply { topMargin = dp(4) }
         }
-        bottom.addView(actionKey(if (symbolsMode) "ABC" else "123", false, 1.3f) {
-            symbolsMode = !symbolsMode
+        bottom.addView(actionKey(if (isSymbols) "ABC" else "123", false, 1.3f) {
+            keyboardMode = if (isSymbols) KeyboardMode.LETTERS else KeyboardMode.SYMBOLS
             rebuildKeys()
         })
-        bottom.addView(actionKey("🌐", false, 1.0f) {
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showInputMethodPicker()
-        })
+        bottom.addView(
+            actionKey("😊", false, 1.0f) {
+                selectedEmojiTab = if (emojiRecents.isNotEmpty()) 0 else 1
+                keyboardMode = KeyboardMode.EMOJI
+                rebuildKeys()
+            }.apply {
+                contentDescription = "Emojis (gedrückt halten für Tastaturwechsel)"
+                setOnLongClickListener {
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showInputMethodPicker()
+                    true
+                }
+            }
+        )
         bottom.addView(letterKey(".", 0.9f) { commitPunctuation(".") })
         bottom.addView(spaceKey(4.4f))
         bottom.addView(letterKey(",", 0.9f) { commitPunctuation(",") })
@@ -289,9 +329,143 @@ class OpenDictateImeService : InputMethodService() {
         keysContainer.addView(bottom)
     }
 
+    private fun buildEmojiPanel() {
+        val emojis = if (selectedEmojiTab == 0) {
+            emojiRecents
+        } else {
+            emojiCategories.getOrElse(selectedEmojiTab - 1) { emptyList() }
+        }
+
+        val gridContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        if (emojis.isEmpty()) {
+            gridContent.addView(
+                TextView(this).apply {
+                    text = "Noch keine Emojis verwendet — wähle unten eine Kategorie."
+                    setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink_muted))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(40), dp(12), dp(12))
+                }
+            )
+        } else {
+            val cols = EMOJI_COLUMNS
+            for (chunk in emojis.chunked(cols)) {
+                val rowLayout = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        dp(42)
+                    )
+                }
+                for (emoji in chunk) {
+                    rowLayout.addView(
+                        TextView(this).apply {
+                            text = emoji
+                            contentDescription = emoji
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                            gravity = Gravity.CENTER
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                            setOnClickListener { commitEmoji(emoji) }
+                        }
+                    )
+                }
+                // Fill partial last row so cells stay aligned on the left.
+                repeat(cols - chunk.size) {
+                    rowLayout.addView(
+                        View(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                        }
+                    )
+                }
+                gridContent.addView(rowLayout)
+            }
+        }
+
+        val scroller = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(122)
+            ).apply { topMargin = dp(4) }
+            addView(gridContent)
+        }
+        keysContainer.addView(scroller)
+
+        // Category selector bar matching iOS EmojiPanel: Recents + 8 Unicode categories.
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(34)
+            ).apply { topMargin = dp(2) }
+        }
+        val activeBg = ContextCompat.getColor(this, R.color.od_signal)
+        EmojiCatalog.TAB_ICONS.forEachIndexed { idx, icon ->
+            val isActive = idx == selectedEmojiTab
+            tabBar.addView(
+                TextView(this).apply {
+                    text = icon
+                    contentDescription = EmojiCatalog.TAB_LABELS_DE[idx]
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    gravity = Gravity.CENTER
+                    background = if (isActive) pillDrawable(activeBg, dp(6).toFloat()) else null
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                        setMargins(dp(1), 0, dp(1), 0)
+                    }
+                    setOnClickListener {
+                        if (selectedEmojiTab != idx) {
+                            selectedEmojiTab = idx
+                            rebuildKeys()
+                        }
+                    }
+                }
+            )
+        }
+        keysContainer.addView(tabBar)
+
+        // Bottom row in Emoji mode: ABC, Space, Backspace (grapheme-safe), Enter.
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply { topMargin = dp(4) }
+        }
+        bottom.addView(actionKey("ABC", false, 1.4f) {
+            keyboardMode = KeyboardMode.LETTERS
+            rebuildKeys()
+        })
+        bottom.addView(spaceKey(4.8f))
+        bottom.addView(actionKey("⌫", false, 1.5f) { onBackspace() })
+        bottom.addView(actionKey("↵", active = true, weight = 1.5f) { onEnterPressed() })
+        keysContainer.addView(bottom)
+    }
+
+    private fun commitEmoji(emoji: String) {
+        val ic = currentInputConnection ?: return
+        retroactive.clearUndo()
+        ic.commitText(emoji, 1)
+        emojiRecents = EmojiCatalog.recordRecent(emojiRecents, emoji)
+        getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_EMOJI_RECENTS, EmojiCatalog.serializeRecents(emojiRecents))
+            .apply()
+        refreshSuggestions()
+    }
+
     private fun onShiftPressed() {
-        if (symbolsMode) {
-            symbolsMode = false
+        if (keyboardMode == KeyboardMode.SYMBOLS) {
+            keyboardMode = KeyboardMode.LETTERS
             rebuildKeys()
             return
         }
@@ -379,7 +553,8 @@ class OpenDictateImeService : InputMethodService() {
             refreshSuggestions()
             return
         }
-        ic.deleteSurroundingText(1, 0)
+        val deleteCount = EmojiCatalog.lastGraphemeLength(before)
+        ic.deleteSurroundingText(deleteCount, 0)
         updateAutoShift()
         refreshSuggestions()
     }
@@ -661,6 +836,10 @@ class OpenDictateImeService : InputMethodService() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
+        private const val EMOJI_PREFS = "opendictate_emoji"
+        private const val KEY_EMOJI_RECENTS = "recents"
+        private const val EMOJI_COLUMNS = 8
+
         private val QWERTZ_ROWS = listOf(
             listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p", "ü"),
             listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "ö", "ä"),

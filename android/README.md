@@ -16,7 +16,7 @@
 ANDROID_HOME=/opt/android-sdk gradle -p android testDebugUnitTest assembleDebug
 ```
 
-Die fertige APK liegt danach unter `android/app/build/outputs/apk/debug/app-debug.apk`. Die deutschen Wort- und Bigrammlisten (`ios/Keyboard/wortschatz-de*.txt`) sowie das Modell-Manifest (`fixtures/local-models/manifest.json`) werden beim Build automatisch eingebunden — ohne Duplikate im Repository.
+Die fertige APK liegt danach unter `android/app/build/outputs/apk/debug/app-debug.apk`. Die deutschen Wort- und Bigrammlisten (`ios/Keyboard/wortschatz-de*.txt`), die Emoji-Tafel (`ios/Keyboard/emoji.txt`) sowie das Modell-Manifest (`fixtures/local-models/manifest.json`) werden beim Build automatisch eingebunden — ohne Duplikate im Repository.
 
 ## Auf deinem Android-Gerät installieren
 

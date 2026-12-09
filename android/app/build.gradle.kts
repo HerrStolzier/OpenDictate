@@ -8,6 +8,7 @@ val generatedAssetsDir = layout.buildDirectory.dir("generated/opendictateAssets"
 val copySharedAssets by tasks.registering(Copy::class) {
     from(rootProject.file("../ios/Keyboard/wortschatz-de.txt"))
     from(rootProject.file("../ios/Keyboard/wortschatz-de-pairs.txt"))
+    from(rootProject.file("../ios/Keyboard/emoji.txt"))
     from(rootProject.file("../fixtures/local-models/manifest.json")) {
         rename { "local-models-manifest.json" }
     }
