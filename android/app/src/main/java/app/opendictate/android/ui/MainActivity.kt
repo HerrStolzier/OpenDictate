@@ -3,11 +3,13 @@ package app.opendictate.android.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Settings
 import android.util.TypedValue
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -18,6 +20,9 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import app.opendictate.android.R
 import app.opendictate.android.core.RecoveryStore
 import app.opendictate.android.speech.ModelManager
@@ -58,15 +63,36 @@ class MainActivity : AppCompatActivity() {
         modelManager = ModelManager(applicationContext)
         recoveryStore = RecoveryStore(File(filesDir, "recovery"))
 
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !isNight
+            isAppearanceLightNavigationBars = !isNight
+        }
         val bg = ContextCompat.getColor(this, R.color.od_bg)
         val ink = ContextCompat.getColor(this, R.color.od_ink)
         val muted = ContextCompat.getColor(this, R.color.od_ink_muted)
 
-        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(bg)
+            clipToPadding = true
+            isFillViewport = true
+        }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(32))
+            setPadding(dp(20), dp(16), dp(20), dp(24))
         }
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        @Suppress("DEPRECATION")
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
         container.addView(TextView(this).apply {
             text = "OpenDictate"
@@ -135,11 +161,17 @@ class MainActivity : AppCompatActivity() {
             minLines = 3
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken))
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    scroll.postDelayed({ scroll.fullScroll(ScrollView.FOCUS_DOWN) }, 150L)
+                }
+            }
         }
         container.addView(card("Direkt ausprobieren", testBox, emptyList()))
 
         scroll.addView(container)
         setContentView(scroll)
+        ViewCompat.requestApplyInsets(scroll)
     }
 
     override fun onResume() {

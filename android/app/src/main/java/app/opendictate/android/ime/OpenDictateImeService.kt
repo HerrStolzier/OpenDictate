@@ -3,6 +3,7 @@ package app.opendictate.android.ime
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -18,6 +19,9 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import app.opendictate.android.R
 import app.opendictate.android.core.AutocorrectEngine
 import app.opendictate.android.core.NoOpTypingLanguageModel
@@ -120,6 +124,25 @@ class OpenDictateImeService : InputMethodService() {
             setBackgroundColor(bg)
             setPadding(dp(4), dp(4), dp(4), dp(8))
         }
+        window?.window?.let { win ->
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = bg
+            val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            WindowInsetsControllerCompat(win, win.decorView).isAppearanceLightNavigationBars = !isNight
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(
+                dp(4) + bars.left,
+                dp(4),
+                dp(4) + bars.right,
+                dp(12) + bars.bottom
+            )
+            insets
+        }
 
         // Top suggestion & dictation strip.
         val strip = LinearLayout(this).apply {
@@ -175,6 +198,7 @@ class OpenDictateImeService : InputMethodService() {
         }
         rootLayout.addView(keysContainer)
         rebuildKeys()
+        ViewCompat.requestApplyInsets(rootLayout)
         return rootLayout
     }
 
@@ -232,7 +256,7 @@ class OpenDictateImeService : InputMethodService() {
                 )
             }
             for (ch in row) {
-                val label = if (!symbolsMode && shiftState != ShiftState.OFF) ch.uppercase() else ch
+                val label = if (!symbolsMode && shiftState != ShiftState.OFF && ch != "ß") ch.uppercase() else ch
                 rowLayout.addView(letterKey(label) { commitCharacter(label) })
             }
             if (rowIdx == 2) {
