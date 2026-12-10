@@ -10,6 +10,7 @@ so each DGX Spark only stores its own 1/4 slice (~25-30 GB for 20-30B tokens).
 from __future__ import annotations
 
 import argparse
+from array import array
 import hashlib
 import json
 import sys
@@ -38,11 +39,11 @@ class SourceSpec:
 
 
 # Commercial-safe DACH mix:
-# - Stable (~85%): FineWeb-2 deu_Latn (ODC-By 1.0), German Commons v1.1 (ONLY CC0/CC-BY-4.0;
-#   CC-BY-SA rows are dropped mechanically by the license firewall), and 8% FineWeb-Edu EN
+# - Stable (~85%): FineWeb-2 deu_Latn (ODC-By 1.0), HPLT 2.0 Cleaned deu_Latn (CC0-1.0,
+#   modern German web text with bounded Parquet row groups), and 8% FineWeb-Edu EN
 #   for authentic Denglisch / code-switching.
 # - Cooldown (~15%): German conversational & Q&A corpora (OpenAssistant / Aya DE, Apache-2.0)
-#   plus clean German web discussion slices so the model adapts to everyday mobile chat.
+#   so the model adapts to everyday mobile chat.
 DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
     SourceSpec(
         name="fineweb2_deu",
@@ -57,16 +58,16 @@ DEFAULT_SOURCES: tuple[SourceSpec, ...] = (
         attribution="HuggingFaceFW/fineweb-2 (deu_Latn), ODC-By-1.0 (Common Crawl terms apply)",
     ),
     SourceSpec(
-        name="german_commons_permissive",
-        hf_dataset="coral-nlp/german-commons",
-        hf_config=None,
+        name="hplt2_deu_cleaned",
+        hf_dataset="HPLT/HPLT2.0_cleaned",
+        hf_config="deu_Latn",
         split="train",
         text_field="text",
-        license_field="license",
-        default_license=None,
+        license_field=None,
+        default_license="CC0-1.0",
         phase="stable",
         target_share=0.25,
-        attribution="coral-nlp/german-commons v1.1 (strictly CC0-1.0 and CC-BY-4.0 subsets only; CC-BY-SA excluded)",
+        attribution="HPLT/HPLT2.0_cleaned (deu_Latn), CC0-1.0",
     ),
     SourceSpec(
         name="fineweb_edu_en_denglisch",
@@ -114,7 +115,11 @@ def clean_text(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def stream_source(spec: SourceSpec, max_docs: int | None = None) -> Iterator[str]:
+def stream_source(
+    spec: SourceSpec,
+    max_docs: int | None = None,
+    max_doc_chars: int = 16_384,
+) -> Iterator[str]:
     from datasets import load_dataset
 
     kwargs = {"split": spec.split, "streaming": True}
@@ -132,19 +137,32 @@ def stream_source(spec: SourceSpec, max_docs: int | None = None) -> Iterator[str
         allowed, _ = is_license_allowed(raw_license)
         if not allowed:
             dropped_license += 1
+            if dropped_license % 100_000 == 0:
+                print(
+                    f"[{spec.name}] progress kept={kept} dropped_by_license_firewall={dropped_license}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             continue
 
         raw_text = row.get(spec.text_field)
         if not isinstance(raw_text, str):
             continue
-        text = clean_text(raw_text)
+        # Cap giant book/newspaper rows before Unicode normalization and BPE training.
+        text = clean_text(raw_text[:max_doc_chars])
         if len(text) < 24:
             continue
         kept += 1
+        if kept % 25_000 == 0:
+            print(
+                f"[{spec.name}] progress kept={kept} dropped_by_license_firewall={dropped_license}",
+                file=sys.stderr,
+                flush=True,
+            )
         yield text
         if max_docs is not None and kept >= max_docs:
             break
-    print(f"[{spec.name}] kept={kept} dropped_by_license_firewall={dropped_license}", file=sys.stderr)
+    print(f"[{spec.name}] kept={kept} dropped_by_license_firewall={dropped_license}", file=sys.stderr, flush=True)
 
 
 def train_tokenizer(out_path: Path, sample_docs: int, vocab_size: int) -> None:
@@ -164,7 +182,7 @@ def train_tokenizer(out_path: Path, sample_docs: int, vocab_size: int) -> None:
         per_source = max(1, sample_docs // 3)
         for spec in DEFAULT_SOURCES:
             if spec.phase == "stable":
-                yield from stream_source(spec, max_docs=per_source)
+                yield from stream_source(spec, max_docs=per_source, max_doc_chars=4_096)
 
     tokenizer.train_from_iterator(corpus(), trainer=trainer)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -194,20 +212,26 @@ def write_sharded_phase(
     quotas = [int(target_tokens * s.target_share) for s in specs]
     collected = [0 for _ in specs]
 
-    val_buf: list[int] = []
-    shard_buf: list[int] = []
+    val_buf = array("H")
+    shard_buf = array("H")
     shard_idx = 0
     written_shards: list[dict] = []
     total_written = 0
 
-    def flush_shard(buf: list[int], idx: int) -> None:
+    def sha256_path(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def flush_shard(buf: array, idx: int) -> None:
         nonlocal total_written
         rank = shard_rank_owner(idx, world_size)
         name = f"{phase}_rank{rank}_{idx:05d}.bin"
         shard_path = out_dir / name
         n = write_uint16_shard(shard_path, buf, vocab_size)
-        digest = hashlib.sha256(shard_path.read_bytes()).hexdigest()
-        written_shards.append({"file": name, "rank": rank, "tokens": n, "sha256": digest})
+        written_shards.append({"file": name, "rank": rank, "tokens": n, "sha256": sha256_path(shard_path)})
         total_written += n
 
     active = list(range(len(specs)))
@@ -231,7 +255,7 @@ def write_sharded_phase(
             shard_buf.extend(ids)
             while len(shard_buf) >= tokens_per_shard and total_written < target_tokens:
                 chunk = shard_buf[:tokens_per_shard]
-                shard_buf = shard_buf[tokens_per_shard:]
+                del shard_buf[:tokens_per_shard]
                 flush_shard(chunk, shard_idx)
                 shard_idx += 1
 
@@ -245,7 +269,7 @@ def write_sharded_phase(
         val_info = {
             "file": "val.bin",
             "tokens": n_val,
-            "sha256": hashlib.sha256(val_path.read_bytes()).hexdigest(),
+            "sha256": sha256_path(val_path),
         }
 
     return {
@@ -306,7 +330,7 @@ def main() -> int:
         out_dir=args.out,
         phase="cooldown",
         target_tokens=args.cooldown_tokens,
-        tokens_per_shard=args.tokens_per_shard,
+        tokens_per_shard=min(args.tokens_per_shard, 2_000_000),
         world_size=args.world_size,
         vocab_size=cfg.vocab_size,
     )

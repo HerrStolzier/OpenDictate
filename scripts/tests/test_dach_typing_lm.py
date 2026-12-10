@@ -56,13 +56,28 @@ class DachTypingLMTests(unittest.TestCase):
         self.assertAlmostEqual(wsd.lr_at(100), wsd.min_lr)
 
     def test_license_firewall_allows_permissive_and_blocks_sa_nc_copyleft(self) -> None:
-        for ok in ("ODC-By-1.0", "CC0-1.0", "CC-BY-4.0", "cc_by_2.5", "Apache-2.0", "MIT"):
+        for ok in (
+            "ODC-By-1.0",
+            "CC0-1.0",
+            "CC-PDM-1.0",
+            "CC-BY-4.0",
+            "cc_by_2.5",
+            "Apache-2.0",
+            "MIT",
+            "https://spdx.org/licenses/CC-PDM-1.0",
+            "http://spdx.org/licenses/CC-BY-4.0.html",
+            ["https://spdx.org/licenses/CC-PDM-1.0"],
+            ["https://spdx.org/licenses/CC0-1.0", "https://spdx.org/licenses/CC-BY-4.0"],
+        ):
             allowed, _ = CONFIG.is_license_allowed(ok)
             self.assertTrue(allowed, f"expected {ok!r} to be allowed")
         for blocked in (
             None,
             "",
+            [],
             "CC-BY-SA-4.0",
+            "https://spdx.org/licenses/CC-BY-SA-4.0",
+            ["https://spdx.org/licenses/CC-BY-4.0", "https://spdx.org/licenses/CC-BY-SA-4.0"],
             "cc-by-sa-3.0",
             "CC-BY-NC-4.0",
             "CC-BY-NC-SA-4.0",
@@ -81,6 +96,8 @@ class DachTypingLMTests(unittest.TestCase):
             self.assertIn("blocked license marker", reason)
 
     def test_uint16_shard_round_trip_and_no_overwrite(self) -> None:
+        from array import array
+
         with tempfile.TemporaryDirectory() as tmp:
             shard = Path(tmp) / "stable_rank0_00000.bin"
             tokens = [0, 1, 42, 1024, 32_767]
@@ -89,10 +106,19 @@ class DachTypingLMTests(unittest.TestCase):
             vocab, loaded = CONFIG.read_uint16_shard(shard)
             self.assertEqual(vocab, 32_768)
             self.assertEqual(loaded, tokens)
+
+            arr_shard = Path(tmp) / "stable_rank1_00001.bin"
+            written_arr = CONFIG.write_uint16_shard(arr_shard, array("H", tokens), vocab_size=32_768)
+            self.assertEqual(written_arr, len(tokens))
+            _, loaded_arr = CONFIG.read_uint16_shard(arr_shard)
+            self.assertEqual(loaded_arr, tokens)
+
             with self.assertRaises(FileExistsError):
                 CONFIG.write_uint16_shard(shard, tokens, vocab_size=32_768)
             with self.assertRaises(ValueError):
                 CONFIG.write_uint16_shard(Path(tmp) / "bad.bin", [32_768], vocab_size=32_768)
+            with self.assertRaises(ValueError):
+                CONFIG.write_uint16_shard(Path(tmp) / "bad2.bin", array("H", [32_768]), vocab_size=32_768)
 
     def test_shard_rank_owner_distributes_evenly(self) -> None:
         owners = [CONFIG.shard_rank_owner(i, 4) for i in range(8)]
@@ -159,9 +185,32 @@ class DachTypingLMTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("GLOO_SOCKET_IFNAME='enP7s7'", proc.stdout)
+        self.assertIn("NCCL_SOCKET_IFNAME='enP7s7'", proc.stdout)
         self.assertIn("NCCL_ALGO=Ring", proc.stdout)
         self.assertIn("NCCL_IB_SUBNET_AWARE_ROUTING=1", proc.stdout)
         self.assertIn("--node_rank=3", proc.stdout)
+
+        model_src = (TRAIN_DIR / "model.py").read_text(encoding="utf-8")
+        self.assertIn("logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1)", model_src)
+        ddp_src = (TRAIN_DIR / "train_ddp.py").read_text(encoding="utf-8")
+        self.assertIn("logits = model(x)", ddp_src)
+        self.assertIn("logits.reshape(-1, cfg.vocab_size), y.reshape(-1)", ddp_src)
+        self.assertNotIn("model.module.loss", ddp_src)
+
+        prep_src = (TRAIN_DIR / "prepare_data.py").read_text(encoding="utf-8")
+        self.assertIn('hf_dataset="HPLT/HPLT2.0_cleaned"', prep_src)
+        self.assertIn("min(args.tokens_per_shard, 2_000_000)", prep_src)
+
+        full_env = dict(**subprocess.os.environ, SPARK_TOTAL_STEPS="10500", SPARK_WARMUP_STEPS="500", SPARK_COOLDOWN_STEPS="1500")
+        proc_full = subprocess.run(
+            ["bash", str(TRAIN_DIR / "spark-ring/run_ring.sh"), "--full", "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=full_env,
+        )
+        self.assertEqual(proc_full.returncode, 0, proc_full.stderr)
+        self.assertIn("--total-steps 10500 --warmup-steps 500 --cooldown-steps 1500", proc_full.stdout)
 
 
 if __name__ == "__main__":

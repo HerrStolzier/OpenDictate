@@ -9,6 +9,8 @@ REMOTE_DIR="${SPARK_WORK_DIR:-/home/${REMOTE_USER}/opendictate-typing-lm}"
 IMAGE="${SPARK_PYTORCH_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
 MASTER_ADDR="${SPARK_MASTER_ADDR:-192.168.178.158}"
 MASTER_PORT="${SPARK_MASTER_PORT:-29500}"
+SOCKET_IFNAME="${SPARK_SOCKET_IFNAME:-enP7s7}"
+NCCL_IB_DISABLE="${SPARK_NCCL_IB_DISABLE:-0}"
 NCCL_GRAPH_FILE="${SPARK_NCCL_GRAPH_FILE:-}"
 MODE=""
 DRY_RUN=0
@@ -49,11 +51,15 @@ if [[ -z "$MODE" ]]; then
   exit 2
 fi
 
+TOTAL_STEPS="${SPARK_TOTAL_STEPS:-40000}"
+WARMUP_STEPS="${SPARK_WARMUP_STEPS:-1000}"
+COOLDOWN_STEPS="${SPARK_COOLDOWN_STEPS:-6000}"
+
 if [[ "$MODE" == "smoke" ]]; then
   TRAIN_ARGS="--smoke-test --out-dir /work/out/smoke"
   LOG_NAME="train-smoke.log"
 else
-  TRAIN_ARGS="--data-dir /work/data --out-dir /work/out/full --total-steps 40000 --warmup-steps 1000 --cooldown-steps 6000 --pause-temp-c 80"
+  TRAIN_ARGS="--data-dir /work/data --out-dir /work/out/full --total-steps ${TOTAL_STEPS} --warmup-steps ${WARMUP_STEPS} --cooldown-steps ${COOLDOWN_STEPS} --pause-temp-c 80"
   LOG_NAME="train-full.log"
 fi
 
@@ -69,9 +75,14 @@ for rank in 0 1 2 3; do
 docker rm -f ${cname} >/dev/null 2>&1 || true
 setsid nohup docker run --rm --name ${cname} \
   --network host --ipc host --gpus all \
+  -e GLOO_SOCKET_IFNAME='${SOCKET_IFNAME}' \
+  -e NCCL_SOCKET_IFNAME='${SOCKET_IFNAME}' \
   -e NCCL_ALGO=Ring \
   -e NCCL_IB_SUBNET_AWARE_ROUTING=1 \
   -e NCCL_IB_SUBNET_PREFIX_LEN=24 \
+  -e NCCL_IB_DISABLE='${NCCL_IB_DISABLE}' \
+  -e NCCL_DEBUG=WARN \
+  -e TORCH_NCCL_ASYNC_ERROR_HANDLING=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   ${GRAPH_ENV} \
   -v '${REMOTE_DIR}:/work' \

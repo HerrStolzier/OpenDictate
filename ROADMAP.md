@@ -1,6 +1,6 @@
 # OpenDictate Roadmap
 
-Stand: 2. Dezember 2026.
+Stand: 9. Dezember 2026.
 
 Diese Datei ist die **einzige laufende Feature- und Plattform-To-do-Liste** (schlank
 gehalten seit der Doku-Diät vom 2. Dezember 2026). Sie hält je Plattform nur den
@@ -149,7 +149,7 @@ und gemischtes Deutsch/Englisch den Beta-Nutzern überlassen.
 | Thema | Stand | Nächster Schritt |
 | --- | --- | --- |
 | Beta-Feedback vor Verkauf | Am 2. Dezember 2026 entschieden ([PROJECT](PROJECT.md#preismodell)): erst Beta-Rückmeldungen, dann neuer Name, Markenanwalt, Firma, Bezahlweg. | Wenn Basti bereit ist: erste öffentliche Beta-Runde (Go je Ort). |
-| Lokale Modelle in der App (Stufe 2, Standardweg) | DACH-Referenzset und Modell-Lizenzen geprüft ([fixtures/dach/](fixtures/dach/README.md), [fixtures/local-models/](fixtures/local-models/README.md): Parakeet CC BY 4.0, Firefox Translations MPL 2.0; Swiss-German-Fine-Tune wegen CC-BY-NC-4.0 ausgeschlossen). Auf Linux (`main`) und iOS (Parakeet + Apple-Übersetzung) umgesetzt; macOS/Windows haben bisher „Eigener Server“ (Stufe 1). | Linux live auf omarchy abnehmen; als Nächstes Android-Prototyp (IME + dieselben ONNX-Modelle), danach macOS und Windows nachziehen. |
+| Lokale Modelle in der App (Stufe 2, Standardweg) | DACH-Referenzset und Modell-Lizenzen geprüft ([fixtures/dach/](fixtures/dach/README.md), [fixtures/local-models/](fixtures/local-models/README.md): Parakeet CC BY 4.0, Firefox Translations MPL 2.0; Non-Commercial-Audio wie `STT4SG-350`/`Emilia` ausgeschlossen). Auf Linux (`main`) und iOS (Parakeet + Apple-Übersetzung) umgesetzt; eigenes `OpenDictate-DE-38M v1`-Tippmodell trainiert auf den 4× DGX Sparks. | Nach v1-Auswertung & Export: (1) DE-38M v2 (Stolperstellen + Chat-Feinschliff), (2) Parakeet-DACH Benchmark & eigenes NeMo-Fine-Tune (Core ML + Per-Channel-INT8 ONNX), (3) Offline-Homophon-Zweitmeinung + lokales Wörterbuch. |
 | Vokabular & Lernen | Mac hat explizites Vokabular; Linux wendet Einträge und `alt -> Neu`-Ersetzungen lokal an (#164); Windows-Kern hat die Liste (#166). Mac-Machbarkeit für Textfeld-Mitlesen belegt ([Bericht](docs/machbarkeit-textfeld-lesen-mac-2026-11-26.md)). | Windows-UI und iOS nachziehen; vor Bau von „Lernen aus Korrekturen“ Schalter und `PRIVACY.md` festlegen. |
 | Zahlen als Ziffern | Auf iOS, Mac und Linux (`main`, inkl. Zeilenumbruch-Fix) umgesetzt (Deutsch, Uhrzeiten und Zahlen ab 13). | Mac und Linux live prüfen; Zeilenumbruch-Randfall im Swift-Kern und Windows nachziehen. |
 | Glätten auf Wunsch | Beschlossen (16. Oktober), Standard bleibt treue Abschrift ([PROJECT](PROJECT.md#grenzen-und-offene-entscheidungen)); nicht gebaut. | Zuerst auf macOS, vorher klären ob lokal oder über den gewählten Dienst. |

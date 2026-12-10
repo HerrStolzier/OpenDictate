@@ -52,6 +52,8 @@ for rank in 0 1 2 3; do
     --include='*.py' \
     --include='eval_suite_dach.json' \
     --include='README.md' \
+    --include='spark-ring/' \
+    --include='spark-ring/*.sh' \
     --exclude='*' \
     "${SCRIPT_DIR}/" "${REMOTE_USER}@${host}:${REMOTE_DIR}/code/"
 
