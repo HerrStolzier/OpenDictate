@@ -203,8 +203,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Noch nicht geladen. Einmalig per WLAN laden (~670 MB, CC BY 4.0)."
         }
-        downloadBtn.isEnabled = !speechReady
-        deleteModelBtn.isEnabled = speechReady
+        updateSpeechModelButtons(ready = speechReady, downloading = false)
 
         typingLmStatus.text = if (modelManager.isTypingLmReady()) {
             "OpenDictate-DE-38M (ONNX int8) aktiv."
@@ -221,8 +220,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateSpeechModelButtons(ready: Boolean, downloading: Boolean) {
+        when {
+            downloading -> {
+                downloadBtn.text = "Lade Modell …"
+                downloadBtn.isEnabled = false
+                downloadBtn.setTextColor(ContextCompat.getColor(this, R.color.od_ink_muted))
+                downloadBtn.background = cardDrawable(ContextCompat.getColor(this, R.color.od_surface_sunken))
+                downloadBtn.alpha = 0.85f
+            }
+            ready -> {
+                downloadBtn.text = "Modell geladen ✓"
+                downloadBtn.isEnabled = false
+                downloadBtn.setTextColor(ContextCompat.getColor(this, R.color.od_ink_muted))
+                downloadBtn.background = cardDrawable(ContextCompat.getColor(this, R.color.od_surface_sunken))
+                downloadBtn.alpha = 0.85f
+            }
+            else -> {
+                downloadBtn.text = "Parakeet laden (~670 MB)"
+                downloadBtn.isEnabled = true
+                downloadBtn.setTextColor(ContextCompat.getColor(this, R.color.od_on_signal))
+                downloadBtn.background = cardDrawable(ContextCompat.getColor(this, R.color.od_signal))
+                downloadBtn.alpha = 1.0f
+            }
+        }
+        deleteModelBtn.isEnabled = ready && !downloading
+        deleteModelBtn.alpha = if (deleteModelBtn.isEnabled) 1.0f else 0.45f
+    }
+
     private fun startSpeechDownload() {
-        downloadBtn.isEnabled = false
+        updateSpeechModelButtons(ready = false, downloading = true)
         progressBar.visibility = ProgressBar.VISIBLE
         progressBar.progress = 0
         speechModelStatus.text = "Lade Parakeet (SHA-256 geprüft) …"
@@ -245,7 +272,7 @@ class MainActivity : AppCompatActivity() {
             } catch (exc: Exception) {
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = ProgressBar.GONE
-                    downloadBtn.isEnabled = true
+                    updateSpeechModelButtons(ready = modelManager.isSpeechModelReady(), downloading = false)
                     speechModelStatus.text = "Download abgebrochen: ${exc.message ?: "Unbekannter Fehler"}"
                 }
             }
