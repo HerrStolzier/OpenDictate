@@ -67,6 +67,45 @@ class VerifyAndroidE2ETests(unittest.TestCase):
         )
         self.assertEqual(MOD.check_ime_geometry(2404, pixel_real), (1337, 906))
 
+        # Real Pixel 11 Pro XL Android 15-17 dump: contentTopInsets=0 is relative to wrap_content window frame=[0,1652][1080,2404]!
+        pixel_android17 = MOD.parse_ime_metrics(
+            "      mInputShown=true\n"
+            "  mFullscreenMode=false\n"
+            "    contentTopInsets=0 visibleTopInsets=0 touchableInsets=2 touchableRegion=SkRegion()\n",
+            "  Window #7 Window{a9e27a4 u0 InputMethod}:\n"
+            "    mOwnerUid=10431 showForAllUsers=false package=app.opendictate.android appop=NONE\n"
+            "    mViewVisibility=0x0 mHaveFrame=true mObscured=false\n"
+            "    touchable region=SkRegion((0,1652,1080,2404))\n"
+            "    Frames: parent=[0,161][1080,2404] display=[0,161][1080,2404] frame=[0,1652][1080,2404] last=[0,1652][1080,2404]\n"
+            "    isVisible=true\n"
+            "  Window #8 Window{deadbeef u0 MainActivity}:\n"
+            "    package=com.other.app\n"
+            "    frame=[0,0][1080,2404]\n",
+        )
+        self.assertEqual(MOD.check_ime_geometry(2404, pixel_android17), (1652, 752))
+
+        # Same Android 15-17 frame=[0,1652][1080,2404] even when touchable region is absent:
+        pixel_frame_only = MOD.parse_ime_metrics(
+            "mInputShown=true\ncontentTopInsets=0\n",
+            "  Window #7 Window{a9e27a4 u0 InputMethod}:\n"
+            "    package=app.opendictate.android\n"
+            "    Frames: frame=[0,1652][1080,2404]\n"
+            "  Window #8 Window{deadbeef u0 MainActivity}:\n"
+            "    frame=[0,0][1080,2404]\n",
+        )
+        self.assertEqual(MOD.check_ime_geometry(2404, pixel_frame_only), (1652, 752))
+
+        # Gboard fallback in Window dump MUST be rejected even when mCurMethodId is absent!
+        gboard_window = MOD.parse_ime_metrics(
+            "mInputShown=true\ncontentTopInsets=0\n",
+            "  Window #7 Window{a9e27a4 u0 InputMethod}:\n"
+            "    package=com.google.android.inputmethod.latin\n"
+            "    touchable region=SkRegion((0,1652,1080,2404))\n"
+            "    Frames: frame=[0,1652][1080,2404]\n",
+        )
+        with self.assertRaisesRegex(ValueError, "Wrong IME window package"):
+            MOD.check_ime_geometry(2404, gboard_window)
+
         # Gboard fallback MUST be rejected loudly so we never accidentally test the wrong keyboard!
         gboard_fallback = MOD.parse_ime_metrics(
             "curMethodId=com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n"

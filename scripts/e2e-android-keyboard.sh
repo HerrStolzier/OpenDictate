@@ -111,11 +111,11 @@ IME_HEIGHT="$(echo "$GEO_OUT" | sed -n 's/.*IME_HEIGHT=\([0-9]*\).*/\1/p')"
 SCREEN_W="$(echo "$GEO_OUT" | sed -n 's/.*SCREEN_W=\([0-9]*\).*/\1/p')"
 
 echo "==> [6/7] Live typing roundtrip + hold-to-repeat Backspace + gfxinfo latency check"
-# Strip is 0..16%, Row 0 center ~26%, Row 1 center ~45%, Row 2 (with Backspace on far right) center ~65%.
-ROW1_Y=$((IME_TOP + IME_HEIGHT * 26 / 100))
-ROW2_Y=$((IME_TOP + IME_HEIGHT * 45 / 100))
+# Strip is 0..14%, Row 0 center ~24%, Row 1 center ~41%, Row 2 (Backspace on far right) center ~59%.
+ROW1_Y=$((IME_TOP + IME_HEIGHT * 24 / 100))
+ROW2_Y=$((IME_TOP + IME_HEIGHT * 41 / 100))
 BACKSPACE_X=$((SCREEN_W * 92 / 100))
-BACKSPACE_Y=$((IME_TOP + IME_HEIGHT * 65 / 100))
+BACKSPACE_Y=$((IME_TOP + IME_HEIGHT * 59 / 100))
 
 # Tap 8 real letter keys across rows 1 and 2.
 for frac in 18 28 38 48 58 68 32 42; do

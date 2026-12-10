@@ -32,10 +32,11 @@ def parse_screen_size(wm_size_text: str) -> tuple[int, int]:
 
 
 EXPECTED_IME_ID = "app.opendictate.android/.ime.OpenDictateImeService"
+EXPECTED_IME_PACKAGE = "app.opendictate.android"
 
 
 def parse_ime_metrics(input_method_dump: str, window_dump: str) -> dict[str, int | bool | str | None]:
-    """Extract active IME ID, visibility, and exact visible top/bottom from Android dumpsys outputs."""
+    """Extract active IME ID/package, visibility, and exact screen bounds from Android dumpsys outputs."""
     visible = bool(
         re.search(r"mInputShown\s*=\s*true", input_method_dump)
         or re.search(r"InputMethod.*isVisible=true", window_dump, re.DOTALL)
@@ -46,27 +47,41 @@ def parse_ime_metrics(input_method_dump: str, window_dump: str) -> dict[str, int
     top_matches = re.findall(r"contentTopInsets\s*=\s*(\d+)", input_method_dump)
     content_top = int(top_matches[-1]) if top_matches else -1
 
-    touch_region = re.findall(r"touchableRegion=SkRegion\(\(\d+,(\d+),\d+,(\d+)\)\)", input_method_dump)
-    touch_top = int(touch_region[-1][0]) if touch_region else None
-    touch_bottom = int(touch_region[-1][1]) if touch_region else None
+    touch_region = re.findall(r"touchable\s*[Rr]egion=SkRegion\(\(\d+,(\d+),\d+,(\d+)\)\)", input_method_dump)
+    touch_top: int | None = int(touch_region[-1][0]) if touch_region else None
+    touch_bottom: int | None = int(touch_region[-1][1]) if touch_region else None
 
+    ime_package = ""
     ime_frame_top = -1
     ime_frame_bottom = -1
-    ime_block = re.search(r"Window\{[^}]*InputMethod[^}]*\}.*?(?=\n\s*Window\{|\Z)", window_dump, re.DOTALL)
+    ime_block = re.search(
+        r"Window\{[^}]*InputMethod[^}]*\}.*?(?=\n\s*Window\s*#\d+|\n\s*Window\{|\Z)",
+        window_dump,
+        re.DOTALL,
+    )
     if ime_block:
-        frame = re.search(r"mFrame=\[\d+,(\d+)\]\[\d+,(\d+)\]", ime_block.group(0))
+        block = ime_block.group(0)
+        pkg_m = re.search(r"\bpackage=(\S+)", block)
+        if pkg_m:
+            ime_package = pkg_m.group(1)
+        frame = re.search(r"\b(?:mFrame|frame)=\[\d+,(\d+)\]\[\d+,(\d+)\]", block)
         if frame:
             ime_frame_top = int(frame.group(1))
             ime_frame_bottom = int(frame.group(2))
+        win_touch = re.findall(r"touchable\s*[Rr]egion=SkRegion\(\(\d+,(\d+),\d+,(\d+)\)\)", block)
+        if win_touch:
+            touch_top = int(win_touch[-1][0])
+            touch_bottom = int(win_touch[-1][1])
         if content_top < 0:
-            given = re.search(r"mGivenContentInsets=\[\d+,(\d+)\]\[\d+,\d+\]", ime_block.group(0))
+            given = re.search(r"mGivenContentInsets=\[\d+,(\d+)\]\[\d+,\d+\]", block)
             if given:
                 content_top = int(given.group(1))
-        if "mViewVisibility=0x0" in ime_block.group(0):
+        if "mViewVisibility=0x0" in block:
             visible = True
 
     return {
         "cur_method": cur_method,
+        "ime_package": ime_package,
         "visible": visible,
         "content_top": content_top,
         "touch_top": touch_top,
@@ -82,6 +97,7 @@ def check_ime_geometry(
     min_ratio: float = 0.16,
     max_ratio: float = 0.48,
     expected_ime: str = EXPECTED_IME_ID,
+    expected_package: str = EXPECTED_IME_PACKAGE,
 ) -> tuple[int, int]:
     """Validate that OpenDictate (not Gboard!) is the active visible IME, compact and docked at bottom.
 
@@ -94,6 +110,11 @@ def check_ime_geometry(
     if expected_ime and cur_method and cur_method != expected_ime:
         raise ValueError(
             f"Wrong IME active on screen! Expected {expected_ime}, got {cur_method} (fell back to another keyboard!)"
+        )
+    ime_package = str(metrics.get("ime_package", ""))
+    if expected_package and ime_package and ime_package != expected_package:
+        raise ValueError(
+            f"Wrong IME window package on screen! Expected {expected_package}, got {ime_package} (fell back to another keyboard!)"
         )
     if not metrics.get("visible"):
         raise ValueError("InputMethod is NOT visible on screen (mInputShown != true)")
