@@ -81,57 +81,54 @@ class ParakeetOnnxEngine private constructor(
 
         val s1Elems = (state1Shape[0] * state1Shape[2]).toInt()
         val s2Elems = (state2Shape[0] * state2Shape[2]).toInt()
-        var state1 = FloatArray(s1Elems)
-        var state2 = FloatArray(s2Elems)
+        val state1 = FloatArray(s1Elems)
+        val state2 = FloatArray(s2Elems)
         val frameBuf = FloatArray(encDim)
+        val targetArr = IntArray(1)
         val encFrameShape = longArrayOf(1L, encDim.toLong(), 1L)
         val targetShape = longArrayOf(1L, 1L)
         val targetLen = intArrayOf(1)
+        val decOutputs = setOf("outputs", "output_states_1", "output_states_2")
+        val decInputs = HashMap<String, OnnxTensor>(5)
 
         val vocabSize = vocab.size
         val tokens = ArrayList<Int>()
         var t = 0
         var emitted = 0
 
-        while (t < validFrames) {
-            for (d in 0 until encDim) {
-                frameBuf[d] = encData[d * totalFrames + t]
-            }
-            val prevTok = if (tokens.isEmpty()) blankIdx else tokens.last()
+        OnnxTensor.createTensor(env, IntBuffer.wrap(targetLen), lenShape).use { tlTensor ->
+            while (t < validFrames) {
+                for (d in 0 until encDim) {
+                    frameBuf[d] = encData[d * totalFrames + t]
+                }
+                targetArr[0] = if (tokens.isEmpty()) blankIdx else tokens.last()
 
-            OnnxTensor.createTensor(env, FloatBuffer.wrap(frameBuf), encFrameShape).use { eFrame ->
-                OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(prevTok)), targetShape).use { tTensor ->
-                    OnnxTensor.createTensor(env, IntBuffer.wrap(targetLen), lenShape).use { tlTensor ->
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(frameBuf), encFrameShape).use { eFrame ->
+                    OnnxTensor.createTensor(env, IntBuffer.wrap(targetArr), targetShape).use { tTensor ->
                         OnnxTensor.createTensor(env, FloatBuffer.wrap(state1), state1Shape).use { s1Tensor ->
                             OnnxTensor.createTensor(env, FloatBuffer.wrap(state2), state2Shape).use { s2Tensor ->
-                                decoderJoint.run(
-                                    mapOf(
-                                        "encoder_outputs" to eFrame,
-                                        "targets" to tTensor,
-                                        "target_length" to tlTensor,
-                                        "input_states_1" to s1Tensor,
-                                        "input_states_2" to s2Tensor
-                                    ),
-                                    setOf("outputs", "output_states_1", "output_states_2")
-                                ).use { decOut ->
+                                decInputs["encoder_outputs"] = eFrame
+                                decInputs["targets"] = tTensor
+                                decInputs["target_length"] = tlTensor
+                                decInputs["input_states_1"] = s1Tensor
+                                decInputs["input_states_2"] = s2Tensor
+                                decoderJoint.run(decInputs, decOutputs).use { decOut ->
                                     val outFb = (decOut[0] as OnnxTensor).floatBuffer
-                                    val vec = FloatArray(outFb.remaining())
-                                    outFb.get(vec)
-                                    if (vec.size <= vocabSize) {
+                                    val totalOut = outFb.remaining()
+                                    if (totalOut <= vocabSize) {
                                         throw IOException("Parakeet: ungültige TDT-Ausgabe")
                                     }
-                                    val tok = argmax(vec, 0, vocabSize)
-                                    val step = argmax(vec, vocabSize, vec.size) - vocabSize
+                                    val basePos = outFb.position()
+                                    val tok = argmaxBuffer(outFb, basePos, basePos + vocabSize) - basePos
+                                    val step = argmaxBuffer(outFb, basePos + vocabSize, basePos + totalOut) - (basePos + vocabSize)
 
                                     if (tok != blankIdx) {
                                         val ns1 = (decOut[1] as OnnxTensor).floatBuffer
                                         val ns2 = (decOut[2] as OnnxTensor).floatBuffer
-                                        val next1 = FloatArray(ns1.remaining())
-                                        val next2 = FloatArray(ns2.remaining())
-                                        ns1.get(next1)
-                                        ns2.get(next2)
-                                        state1 = next1
-                                        state2 = next2
+                                        if (ns1.remaining() == state1.size && ns2.remaining() == state2.size) {
+                                            ns1.get(state1)
+                                            ns2.get(state2)
+                                        }
                                         tokens.add(tok)
                                         emitted += 1
                                     }
@@ -170,12 +167,13 @@ class ParakeetOnnxEngine private constructor(
         private const val MIN_SAMPLES = 4_000 // 0.25s at 16 kHz
         private const val MAX_TOKENS_PER_FRAME = 10
 
-        private fun argmax(values: FloatArray, start: Int, endExclusive: Int): Int {
+        private fun argmaxBuffer(buf: FloatBuffer, start: Int, endExclusive: Int): Int {
             var bestIdx = start
             var bestVal = Float.NEGATIVE_INFINITY
             for (i in start until endExclusive) {
-                if (values[i] > bestVal) {
-                    bestVal = values[i]
+                val v = buf.get(i)
+                if (v > bestVal) {
+                    bestVal = v
                     bestIdx = i
                 }
             }
@@ -186,6 +184,7 @@ class ParakeetOnnxEngine private constructor(
             val env = OrtEnvironment.getEnvironment()
             val opts = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(4)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
             val pre = env.createSession(File(speechDir, "nemo128.onnx").absolutePath, opts)
             val enc = env.createSession(File(speechDir, "encoder-model.int8.onnx").absolutePath, opts)

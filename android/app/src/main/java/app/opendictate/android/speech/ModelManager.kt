@@ -26,7 +26,7 @@ class ModelManager(private val context: Context) {
 
     fun isTypingLmReady(): Boolean =
         File(typingLmDir, "opendictate_typing_lm_int8.onnx").isFile &&
-            File(typingLmDir, "vocab.tsv").isFile
+            (File(typingLmDir, "tokenizer.json").isFile || File(typingLmDir, "vocab.tsv").isFile)
 
     fun deleteSpeechModel() {
         speechDir.deleteRecursively()

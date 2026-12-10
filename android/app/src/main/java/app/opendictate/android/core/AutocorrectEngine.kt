@@ -313,13 +313,15 @@ class AutocorrectEngine(
         }
         scored.sortBy { it.score }
 
-        // Stage 2 (bounded): only re-rank the top LM_RERANK_TOP_K candidates with the neural LM.
+        // Stage 2 (bounded): re-rank the top LM_RERANK_TOP_K candidates in one batched LM call.
         if (useNeuralLm && typingLM.isReady && !leftContext.isNullOrBlank()) {
             val limit = min(LM_RERANK_TOP_K, scored.size)
+            val topWords = List(limit) { scored[it].word }
+            val scores = typingLM.scoreCandidates(leftContext, topWords)
             for (i in 0 until limit) {
-                val item = scored[i]
-                val ll = typingLM.scoreClause("$leftContext${item.word}")
+                val ll = scores.getOrNull(i)
                 if (ll != null) {
+                    val item = scored[i]
                     scored[i] = item.copy(score = item.score - 0.15 * ll.coerceIn(-12.0, 0.0))
                 }
             }

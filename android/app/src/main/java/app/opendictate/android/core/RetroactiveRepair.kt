@@ -98,16 +98,25 @@ class RetroactiveRepair(
         }
         if (eligible.isEmpty()) return null
 
-        // Score the original clause at most once instead of repeating it for every candidate.
+        // Score the original word + top-K candidates together in one batched LM call.
         val lmReady = typingLM.isReady
-        val wrongLmScore = if (lmReady) typingLM.scoreClause("$prefix${snap.committedWord} $nextWord") else null
+        val lmLimit = minOf(eligible.size, MAX_LM_CANDIDATES)
+        val lmScores = if (lmReady) {
+            val batchWords = ArrayList<String>(1 + lmLimit)
+            batchWords.add(snap.committedWord)
+            for (i in 0 until lmLimit) batchWords.add(eligible[i])
+            typingLM.scoreCandidates(prefix, batchWords, suffix = " $nextWord")
+        } else {
+            emptyList()
+        }
+        val wrongLmScore = lmScores.firstOrNull()
 
         var bestCandidate: String? = null
         var bestGain = 0.0
 
         for ((idx, cand) in eligible.withIndex()) {
-            val useLmForCand = lmReady && wrongLmScore != null && idx < MAX_LM_CANDIDATES
-            val gain = scoreGain(prefix, prevOfPrev, snap.committedWord, cand, nextWord, wrongLmScore, useLmForCand)
+            val candLmScore = if (idx < lmLimit) lmScores.getOrNull(idx + 1) else null
+            val gain = scoreGain(prefix, prevOfPrev, snap.committedWord, cand, nextWord, wrongLmScore, candLmScore)
             if (gain > bestGain) {
                 bestGain = gain
                 bestCandidate = cand
@@ -139,14 +148,11 @@ class RetroactiveRepair(
         candidate: String,
         nextWord: String,
         wrongLmScore: Double?,
-        useLm: Boolean
+        candLmScore: Double?
     ): Double {
-        if (useLm && wrongLmScore != null) {
-            val candScore = typingLM.scoreClause("$prefix$candidate $nextWord")
-            if (candScore != null) {
-                val delta = candScore - wrongLmScore
-                return if (delta >= lmMarginNats) delta else 0.0
-            }
+        if (wrongLmScore != null && candLmScore != null) {
+            val delta = candLmScore - wrongLmScore
+            return if (delta >= lmMarginNats) delta else 0.0
         }
         if (frequency.isEmpty) return 0.0
         val wrongForward = frequency.pairCount(nextWord, wrong)

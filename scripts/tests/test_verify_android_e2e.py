@@ -298,6 +298,17 @@ class VerifyAndroidE2ETests(unittest.TestCase):
             )
             self.assertEqual(r_bad.returncode, 1)
 
+    def test_typing_lm_onnx_export_declares_dynamic_batch_axis(self) -> None:
+        import ast
+
+        src = (ROOT / "training" / "dach-typing-lm" / "export_models.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        axes = None
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "ONNX_DYNAMIC_AXES":
+                axes = ast.literal_eval(node.value)
+        self.assertEqual(axes, {"input_ids": {0: "batch"}, "logits": {0: "batch"}})
+
 
 if __name__ == "__main__":
     unittest.main()
