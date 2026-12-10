@@ -58,6 +58,44 @@ class VerifyAndroidE2ETests(unittest.TestCase):
         )
         self.assertEqual(MOD.check_ime_geometry(2992, win_fallback), (2050, 942))
 
+        # Exact touchableRegion bounds from real Pixel dumpsys input_method:
+        pixel_real = MOD.parse_ime_metrics(
+            "mCurMethodId=app.opendictate.android/.ime.OpenDictateImeService\n"
+            "mInputShown=true\n"
+            "contentTopInsets=1337 visibleTopInsets=1337 touchableRegion=SkRegion((0,1337,1080,2243))\n",
+            "",
+        )
+        self.assertEqual(MOD.check_ime_geometry(2404, pixel_real), (1337, 906))
+
+        # Gboard fallback MUST be rejected loudly so we never accidentally test the wrong keyboard!
+        gboard_fallback = MOD.parse_ime_metrics(
+            "curMethodId=com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n"
+            "mInputShown=true\n"
+            "touchableRegion=SkRegion((0,1337,1080,2243))\n",
+            "",
+        )
+        with self.assertRaisesRegex(ValueError, "Wrong IME active"):
+            MOD.check_ime_geometry(2404, gboard_fallback)
+
+        # Fullscreen blowup via touchableRegion starting at y=0:
+        touch_blowup = MOD.parse_ime_metrics(
+            "mCurMethodId=app.opendictate.android/.ime.OpenDictateImeService\n"
+            "mInputShown=true\n"
+            "touchableRegion=SkRegion((0,0,1080,2243))\n",
+            "",
+        )
+        with self.assertRaisesRegex(ValueError, "fullscreen blowup"):
+            MOD.check_ime_geometry(2404, touch_blowup)
+
+        # Degenerate zero-height touchableRegion falls back cleanly to contentTopInsets:
+        empty_touch = MOD.parse_ime_metrics(
+            "mCurId=app.opendictate.android/.ime.OpenDictateImeService\n"
+            "mInputShown=true\n"
+            "contentTopInsets=1500 touchableRegion=SkRegion((0,1500,1080,1500))\n",
+            "",
+        )
+        self.assertEqual(MOD.check_ime_geometry(2404, empty_touch), (1500, 904))
+
         # Fullscreen blowup (exactly what happened when KeyPopupOverlayView used MATCH_PARENT!):
         blowup = MOD.parse_ime_metrics(
             "mInputShown=true\nmLastComputedInsets: contentTopInsets=0\n",
@@ -65,6 +103,11 @@ class VerifyAndroidE2ETests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "fullscreen blowup"):
             MOD.check_ime_geometry(2992, blowup)
+
+        # Fullscreen blowup via contentTopInsets=0 alone (without window frame fallback):
+        content_zero = MOD.parse_ime_metrics("mInputShown=true\ncontentTopInsets=0\n", "")
+        with self.assertRaisesRegex(ValueError, "fullscreen blowup"):
+            MOD.check_ime_geometry(2992, content_zero)
 
         # Hidden IME must also fail loudly!
         hidden = MOD.parse_ime_metrics("mInputShown=false\n", "")

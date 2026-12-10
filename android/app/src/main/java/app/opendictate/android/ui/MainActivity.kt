@@ -231,7 +231,7 @@ class MainActivity : AppCompatActivity() {
         }
         val passwordBox = EditText(this).apply {
             contentDescription = "test_input_password"
-            hint = "Passwort-Testfeld (Vorschläge & Lernen aus)"
+            hint = "Passwort-Testfeld (Lernen aus)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setTextColor(ink)
             setHintTextColor(muted)

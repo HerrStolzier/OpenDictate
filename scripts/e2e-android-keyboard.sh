@@ -68,15 +68,17 @@ adb shell am instrument -w -r \
   | tee "$OUT_DIR/instrument.log"
 grep -q "OK (" "$OUT_DIR/instrument.log"
 
-echo "==> [4/7] Activating OpenDictate IME, launching MainActivity & locating test EditText"
-adb shell ime enable app.opendictate.android/.ime.OpenDictateImeService || true
-adb shell ime set app.opendictate.android/.ime.OpenDictateImeService
+echo "==> [4/7] Launching MainActivity, activating OpenDictate IME & locating test EditText"
 adb logcat -c
 adb shell dumpsys gfxinfo app.opendictate.android reset >/dev/null || true
 
-adb shell am force-stop app.opendictate.android
-adb shell am start -W -n app.opendictate.android/.ui.MainActivity >/dev/null
-sleep 1.5
+# Launch MainActivity FIRST (never am force-stop after ime set — that kills OpenDictateImeService
+# and makes Android silently fall back to Gboard!).
+adb shell am start -W -n app.opendictate.android/.ui.MainActivity --activity-clear-top >/dev/null
+sleep 1.2
+adb shell ime enable app.opendictate.android/.ime.OpenDictateImeService || true
+adb shell ime set app.opendictate.android/.ime.OpenDictateImeService
+sleep 0.5
 adb shell wm size > "$OUT_DIR/wm_size.txt"
 # Scroll to the bottom card where test_input_normal lives.
 adb shell input swipe 500 2000 500 300 250
@@ -109,11 +111,11 @@ IME_HEIGHT="$(echo "$GEO_OUT" | sed -n 's/.*IME_HEIGHT=\([0-9]*\).*/\1/p')"
 SCREEN_W="$(echo "$GEO_OUT" | sed -n 's/.*SCREEN_W=\([0-9]*\).*/\1/p')"
 
 echo "==> [6/7] Live typing roundtrip + hold-to-repeat Backspace + gfxinfo latency check"
-# Strip is 0..15%, Row 0 center ~25%, Row 1 center ~43%, Row 2 (with Backspace on far right) center ~61%.
-ROW1_Y=$((IME_TOP + IME_HEIGHT * 25 / 100))
-ROW2_Y=$((IME_TOP + IME_HEIGHT * 43 / 100))
+# Strip is 0..16%, Row 0 center ~26%, Row 1 center ~45%, Row 2 (with Backspace on far right) center ~65%.
+ROW1_Y=$((IME_TOP + IME_HEIGHT * 26 / 100))
+ROW2_Y=$((IME_TOP + IME_HEIGHT * 45 / 100))
 BACKSPACE_X=$((SCREEN_W * 92 / 100))
-BACKSPACE_Y=$((IME_TOP + IME_HEIGHT * 61 / 100))
+BACKSPACE_Y=$((IME_TOP + IME_HEIGHT * 65 / 100))
 
 # Tap 8 real letter keys across rows 1 and 2.
 for frac in 18 28 38 48 58 68 32 42; do

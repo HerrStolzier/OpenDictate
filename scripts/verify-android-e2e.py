@@ -31,17 +31,25 @@ def parse_screen_size(wm_size_text: str) -> tuple[int, int]:
     raise ValueError(f"Could not parse screen size from wm size output: {wm_size_text!r}")
 
 
-def parse_ime_metrics(input_method_dump: str, window_dump: str) -> dict[str, int | bool]:
-    """Extract IME visibility and visible top/height from Android dumpsys outputs."""
+EXPECTED_IME_ID = "app.opendictate.android/.ime.OpenDictateImeService"
+
+
+def parse_ime_metrics(input_method_dump: str, window_dump: str) -> dict[str, int | bool | str | None]:
+    """Extract active IME ID, visibility, and exact visible top/bottom from Android dumpsys outputs."""
     visible = bool(
         re.search(r"mInputShown\s*=\s*true", input_method_dump)
         or re.search(r"InputMethod.*isVisible=true", window_dump, re.DOTALL)
     )
-    # `contentTopInsets` is the Y coordinate (from top of IME window) where the keyboard starts.
+    cur_method_m = re.search(r"\b(?:mCurMethodId|curMethodId|mCurId)\s*=\s*(\S+)", input_method_dump)
+    cur_method = cur_method_m.group(1) if cur_method_m else ""
+
     top_matches = re.findall(r"contentTopInsets\s*=\s*(\d+)", input_method_dump)
     content_top = int(top_matches[-1]) if top_matches else -1
 
-    # Also inspect the InputMethod window frame `[left,top][right,bottom]` if present.
+    touch_region = re.findall(r"touchableRegion=SkRegion\(\(\d+,(\d+),\d+,(\d+)\)\)", input_method_dump)
+    touch_top = int(touch_region[-1][0]) if touch_region else None
+    touch_bottom = int(touch_region[-1][1]) if touch_region else None
+
     ime_frame_top = -1
     ime_frame_bottom = -1
     ime_block = re.search(r"Window\{[^}]*InputMethod[^}]*\}.*?(?=\n\s*Window\{|\Z)", window_dump, re.DOTALL)
@@ -58,8 +66,11 @@ def parse_ime_metrics(input_method_dump: str, window_dump: str) -> dict[str, int
             visible = True
 
     return {
+        "cur_method": cur_method,
         "visible": visible,
         "content_top": content_top,
+        "touch_top": touch_top,
+        "touch_bottom": touch_bottom,
         "frame_top": ime_frame_top,
         "frame_bottom": ime_frame_bottom,
     }
@@ -67,25 +78,36 @@ def parse_ime_metrics(input_method_dump: str, window_dump: str) -> dict[str, int
 
 def check_ime_geometry(
     screen_h: int,
-    metrics: dict[str, int | bool],
+    metrics: dict[str, int | bool | str | None],
     min_ratio: float = 0.16,
     max_ratio: float = 0.48,
+    expected_ime: str = EXPECTED_IME_ID,
 ) -> tuple[int, int]:
-    """Validate that the live IME is visible, compact (16%-48% of screen), and docked at bottom.
+    """Validate that OpenDictate (not Gboard!) is the active visible IME, compact and docked at bottom.
 
     Returns (ime_top_y, ime_visible_height).
-    Raises ValueError on any violation (hidden, collapsed, or fullscreen blowup).
+    Raises ValueError on any violation (wrong IME, hidden, collapsed, or fullscreen blowup).
     """
     if screen_h <= 0:
         raise ValueError(f"Invalid screen height: {screen_h}")
+    cur_method = str(metrics.get("cur_method", ""))
+    if expected_ime and cur_method and cur_method != expected_ime:
+        raise ValueError(
+            f"Wrong IME active on screen! Expected {expected_ime}, got {cur_method} (fell back to another keyboard!)"
+        )
     if not metrics.get("visible"):
         raise ValueError("InputMethod is NOT visible on screen (mInputShown != true)")
 
+    touch_top = metrics.get("touch_top")
+    touch_bottom = metrics.get("touch_bottom")
     content_top = int(metrics.get("content_top", -1))
     frame_top = int(metrics.get("frame_top", -1))
     frame_bottom = int(metrics.get("frame_bottom", -1))
 
-    if content_top >= 0:
+    if isinstance(touch_top, int) and isinstance(touch_bottom, int) and touch_top >= 0 and touch_bottom > touch_top:
+        ime_top_y = touch_top
+        ime_visible_h = touch_bottom - touch_top
+    elif content_top >= 0:
         window_bottom = frame_bottom if frame_bottom > 0 else screen_h
         window_top = frame_top if frame_top >= 0 else 0
         ime_top_y = window_top + content_top
