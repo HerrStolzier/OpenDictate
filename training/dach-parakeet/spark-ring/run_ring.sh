@@ -105,8 +105,13 @@ exec /work/.venv/bin/python3 -m torch.distributed.run \
 
   remote_cmd=$(cat <<EOF
 docker rm -f ${cname} >/dev/null 2>&1 || true
+IB_ARGS=""
+if [[ -d /dev/infiniband ]]; then
+  IB_ARGS="--device=/dev/infiniband --ulimit memlock=-1"
+fi
 setsid nohup docker run --rm --name ${cname} \
   --network host --ipc host --gpus all \
+  \${IB_ARGS} \
   -e NODE_RANK=${rank} \
   -e HF_HOME=/work/.hf-cache \
   -e CUDA_CACHE_PATH=/work/.cuda-cache \
