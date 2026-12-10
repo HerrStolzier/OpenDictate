@@ -219,6 +219,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         typingLm?.close()
     }
 
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
     override fun onCreateInputView(): View {
         val bg = ContextCompat.getColor(this, R.color.od_surface_sunken)
         val ink = ContextCompat.getColor(this, R.color.od_ink)
@@ -226,7 +228,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val signal = ContextCompat.getColor(this, R.color.od_signal)
         val onSignal = ContextCompat.getColor(this, R.color.od_on_signal)
 
-        rootFrame = FrameLayout(this).apply {
+        rootFrame = KeyboardRootFrame(this).apply {
             setBackgroundColor(bg)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,

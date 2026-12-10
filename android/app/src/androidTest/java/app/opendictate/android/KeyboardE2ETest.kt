@@ -123,6 +123,60 @@ class KeyboardE2ETest {
     }
 
     @Test
+    fun rootFrameNeverExpandsToFullscreenUnderImeMeasureSpec() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        var rootH = 0
+        var contentH = 0
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val root = app.opendictate.android.ime.KeyboardRootFrame(ctx)
+            val column = android.widget.LinearLayout(ctx).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                addView(
+                    KeyboardPlaneView(ctx),
+                    android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            val overlay = app.opendictate.android.ime.KeyPopupOverlayView(ctx).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            root.addView(column)
+            root.addView(overlay)
+
+            // Simulate Android InputMethodService passing AT_MOST(screenHeight=2992px).
+            val wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+            val hSpec = View.MeasureSpec.makeMeasureSpec(2992, View.MeasureSpec.AT_MOST)
+            root.measure(wSpec, hSpec)
+            rootH = root.measuredHeight
+            contentH = column.measuredHeight
+        }
+        assertEquals("Root frame must strictly match keyboard column height", contentH, rootH)
+        assertTrue("Keyboard height $rootH px must stay compact (< 45% of 2992 px screen)", rootH in 350..1300)
+    }
+
+    @Test
+    fun bundledApkAssetsLoadAllBigramsAndFixPixelRegressions() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val freq = ctx.assets.open("wortschatz-de.txt").use { w ->
+            ctx.assets.open("wortschatz-de-pairs.txt").use { p ->
+                app.opendictate.android.core.WordFrequency.load(w, p)
+            }
+        }
+        assertTrue("Expected real bigrams loaded from APK assets", freq.pairCount("Problem", "kein") >= 100)
+        val engine = app.opendictate.android.core.AutocorrectEngine(frequency = freq)
+        assertEquals("Verantwortung", engine.suggestions("beranrwortung", previousWord = "die").best)
+        assertEquals("Problem", engine.suggestions("Proben", previousWord = "kein").best)
+        val heiltn = engine.suggestions("heiltn", previousWord = "pala")
+        val offered = listOfNotNull(heiltn.best, heiltn.second).map { it.lowercase() }
+        assertTrue("Expected 'heilt' in $offered", "heilt" in offered)
+    }
+
+    @Test
     fun mainActivityLaunchesCleanlyWithSettingsAndTestFields() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->

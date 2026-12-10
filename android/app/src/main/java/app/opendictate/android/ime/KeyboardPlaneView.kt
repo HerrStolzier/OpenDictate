@@ -1075,3 +1075,34 @@ class KeyPopupOverlayView(context: Context) : View(context) {
     private fun sp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, resources.displayMetrics)
 }
+
+/**
+ * Root container for the IME input view that strictly derives its measured height from
+ * its first child (the keyboard column) and sizes the floating popup overlay to match it.
+ * Prevents `FrameLayout` from expanding `MATCH_PARENT` overlay children to full screen height
+ * inside Android's `InputMethodService` window.
+ */
+class KeyboardRootFrame(context: Context) : android.widget.FrameLayout(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (childCount == 0) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
+        }
+        val content = getChildAt(0)
+        val wSpec = MeasureSpec.makeMeasureSpec(
+            MeasureSpec.getSize(widthMeasureSpec),
+            MeasureSpec.EXACTLY
+        )
+        val hSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        content.measure(wSpec, hSpec)
+        val contentW = content.measuredWidth
+        val contentH = content.measuredHeight
+
+        val exactW = MeasureSpec.makeMeasureSpec(contentW, MeasureSpec.EXACTLY)
+        val exactH = MeasureSpec.makeMeasureSpec(contentH, MeasureSpec.EXACTLY)
+        for (i in 1 until childCount) {
+            getChildAt(i).measure(exactW, exactH)
+        }
+        setMeasuredDimension(contentW, contentH)
+    }
+}

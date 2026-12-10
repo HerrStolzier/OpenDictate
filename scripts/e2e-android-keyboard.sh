@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Comprehensive 8-point real-device Android keyboard E2E test runner (for Mac mini + Pixel via adb).
-# Verifies:
-#   1. Offline JVM DACH 50-sentence typing replay benchmark + latency budget (< 5 ms/key)
-#   2. Android instrumented E2E suite (KeyboardE2ETest: geometry, hold-delete, swipe-delete, cursor slide)
-#   3. Real device IME activation, MainActivity + external app switch (light & dark screenshots)
-#   4. Edge-to-edge anti-clipping check (bottom inset vs system navigation bar)
-#   5. Rapid typing burst frame-timing check (dumpsys gfxinfo jank & 0 crashes/ANRs in logcat)
+# Comprehensive, strict real-device Android keyboard E2E test runner (Mac mini + Pixel via adb).
+# Fails loudly unless ALL 7 checks genuinely pass on physical hardware:
+#   1. Offline JVM 37 tests (50-case DACH replay benchmark + 200-keystroke latency guard)
+#   2. Android instrumented KeyboardE2ETest (geometry, fullscreen-blowup guard, real APK assets,
+#      hold-delete, swipe-delete, Spacebar cursor slide, one-handed mode)
+#   3. Live IME activation + focusing exact EditText via UIAutomator (no blind coordinates!)
+#   4. Live IME geometry + screenshot pixel check (rejects fullscreen blowup & hidden/clipped IME!)
+#   5. Live typing roundtrip into EditText + real hold-to-repeat Backspace deletion check
+#   6. Frame-timing latency assertion via `dumpsys gfxinfo` (rejects UI jank/freezes!)
+#   7. Crash / ANR check via `adb logcat -b crash`
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/.e2e-android-artifacts}"
+VERIFIER="$ROOT_DIR/scripts/verify-android-e2e.py"
 mkdir -p "$OUT_DIR"
 
 # Auto-detect ANDROID_HOME on macOS & Linux when not explicitly exported.
@@ -28,7 +32,7 @@ if [[ -z "${ANDROID_HOME:-}" || ! -d "${ANDROID_HOME:-}/platforms" ]]; then
   done
 fi
 
-echo "==> [1/6] Running JVM unit tests + 50-case DACH replay benchmark + latency guard"
+echo "==> [1/7] Running JVM unit tests + 50-case DACH replay benchmark + latency guard"
 gradle -p "$ROOT_DIR/android" testDebugUnitTest assembleDebug assembleDebugAndroidTest --no-daemon
 
 if ! command -v adb >/dev/null 2>&1; then
@@ -42,8 +46,8 @@ if [[ "$DEVICE_COUNT" -lt 1 ]]; then
   exit 1
 fi
 
-# Prefer the first USB serial when multiple adb transports (USB + Wi-Fi/emulator) are attached.
-if [[ -z "${ANDROID_SERIAL:-}" && "$DEVICE_COUNT" -gt 1 ]]; then
+# Always pin ANDROID_SERIAL (preferring USB) so wireless adb flickering never breaks commands.
+if [[ -z "${ANDROID_SERIAL:-}" ]]; then
   USB_SERIAL="$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')"
   if [[ -n "$USB_SERIAL" ]]; then
     export ANDROID_SERIAL="$USB_SERIAL"
@@ -53,45 +57,93 @@ if [[ -z "${ANDROID_SERIAL:-}" && "$DEVICE_COUNT" -gt 1 ]]; then
   echo "    Selected adb device: $ANDROID_SERIAL"
 fi
 
-echo "==> [2/6] Installing debug APK + AndroidTest APK on connected device"
+echo "==> [2/7] Installing debug APK + AndroidTest APK on $ANDROID_SERIAL"
 adb install -r "$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
 adb install -r "$ROOT_DIR/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
 
-echo "==> [3/6] Running instrumented KeyboardE2ETest on physical device"
+echo "==> [3/7] Running instrumented KeyboardE2ETest on physical device"
 adb shell am instrument -w -r \
   -e class app.opendictate.android.KeyboardE2ETest \
   app.opendictate.android.test/androidx.test.runner.AndroidJUnitRunner \
   | tee "$OUT_DIR/instrument.log"
 grep -q "OK (" "$OUT_DIR/instrument.log"
 
-echo "==> [4/6] Activating OpenDictate IME, clearing logcat & gfxinfo"
+echo "==> [4/7] Activating OpenDictate IME, launching MainActivity & locating test EditText"
 adb shell ime enable app.opendictate.android/.ime.OpenDictateImeService || true
 adb shell ime set app.opendictate.android/.ime.OpenDictateImeService
 adb logcat -c
 adb shell dumpsys gfxinfo app.opendictate.android reset >/dev/null || true
 
-echo "==> [5/6] Opening MainActivity, triggering keyboard, capturing light/dark screenshots & inset bounds"
+adb shell am force-stop app.opendictate.android
 adb shell am start -W -n app.opendictate.android/.ui.MainActivity >/dev/null
-sleep 2
-# Scroll down to test input field and tap it to raise the keyboard.
-adb shell input swipe 500 1800 500 400 250
-sleep 1
-adb shell input tap 500 1400
 sleep 1.5
+adb shell wm size > "$OUT_DIR/wm_size.txt"
+# Scroll to the bottom card where test_input_normal lives.
+adb shell input swipe 500 2000 500 300 250
+sleep 0.6
+adb shell input swipe 500 2000 500 300 250
+sleep 0.8
+
+adb shell uiautomator dump /sdcard/od_before.xml >/dev/null
+adb pull /sdcard/od_before.xml "$OUT_DIR/ui_before.xml" >/dev/null
+FIELD_COORDS="$(python3 "$VERIFIER" find-node --xml "$OUT_DIR/ui_before.xml" --desc test_input_normal)"
+read -r FIELD_X FIELD_Y <<< "$FIELD_COORDS"
+echo "    Found test_input_normal at (${FIELD_X}, ${FIELD_Y})"
+adb shell input tap "$FIELD_X" "$FIELD_Y"
+sleep 1.5
+
+echo "==> [5/7] Strictly verifying live IME height (no fullscreen blowup!) & screenshot pixels"
 adb exec-out screencap -p > "$OUT_DIR/keyboard_main_activity.png"
+adb shell dumpsys input_method > "$OUT_DIR/input_method.txt"
+adb shell dumpsys window windows > "$OUT_DIR/window_dump.txt"
+GEO_OUT="$(python3 "$VERIFIER" check-geometry \
+  --wm-size "$OUT_DIR/wm_size.txt" \
+  --input-method "$OUT_DIR/input_method.txt" \
+  --windows "$OUT_DIR/window_dump.txt" \
+  --screenshot "$OUT_DIR/keyboard_main_activity.png")"
+echo "    $GEO_OUT"
 
-# Inspect IME window & nav bar insets from dumpsys window.
-adb shell dumpsys window windows | grep -E "InputMethod|NavigationBar|mFrame|mInsets" | head -n 40 \
-  > "$OUT_DIR/window_insets.txt" || true
+# Parse live IME bounds so every simulated tap lands on REAL keys (never blind coords!).
+IME_TOP="$(echo "$GEO_OUT" | sed -n 's/.*IME_TOP=\([0-9]*\).*/\1/p')"
+IME_HEIGHT="$(echo "$GEO_OUT" | sed -n 's/.*IME_HEIGHT=\([0-9]*\).*/\1/p')"
+SCREEN_W="$(echo "$GEO_OUT" | sed -n 's/.*SCREEN_W=\([0-9]*\).*/\1/p')"
 
-# Drive a rapid 30-tap typing burst across the keyboard area and check frame timing.
-for i in $(seq 1 15); do
-  adb shell input tap $((200 + (i * 47) % 680)) 2020
+echo "==> [6/7] Live typing roundtrip + hold-to-repeat Backspace + gfxinfo latency check"
+# Strip is 0..15%, Row 0 center ~25%, Row 1 center ~43%, Row 2 (with Backspace on far right) center ~61%.
+ROW1_Y=$((IME_TOP + IME_HEIGHT * 25 / 100))
+ROW2_Y=$((IME_TOP + IME_HEIGHT * 43 / 100))
+BACKSPACE_X=$((SCREEN_W * 92 / 100))
+BACKSPACE_Y=$((IME_TOP + IME_HEIGHT * 61 / 100))
+
+# Tap 8 real letter keys across rows 1 and 2.
+for frac in 18 28 38 48 58 68 32 42; do
+  adb shell input tap $((SCREEN_W * frac / 100)) "$ROW1_Y"
 done
-sleep 1
-adb shell dumpsys gfxinfo app.opendictate.android > "$OUT_DIR/gfxinfo.txt" || true
+for frac in 22 44 62; do
+  adb shell input tap $((SCREEN_W * frac / 100)) "$ROW2_Y"
+done
+sleep 0.6
+adb shell uiautomator dump /sdcard/od_after_type.xml >/dev/null
+adb pull /sdcard/od_after_type.xml "$OUT_DIR/ui_after_type.xml" >/dev/null
 
-echo "==> [6/6] Checking logcat for FATAL EXCEPTION / ANR"
+# Hold Backspace for 850 ms (same start/end coords = real long press!) to prove hold-to-repeat deletes >= 3 chars.
+adb shell input swipe "$BACKSPACE_X" "$BACKSPACE_Y" "$BACKSPACE_X" "$BACKSPACE_Y" 850
+sleep 0.5
+adb shell uiautomator dump /sdcard/od_after_delete.xml >/dev/null
+adb pull /sdcard/od_after_delete.xml "$OUT_DIR/ui_after_delete.xml" >/dev/null
+
+TYPING_OUT="$(python3 "$VERIFIER" check-typing \
+  --before-xml "$OUT_DIR/ui_before.xml" \
+  --after-type-xml "$OUT_DIR/ui_after_type.xml" \
+  --after-delete-xml "$OUT_DIR/ui_after_delete.xml" \
+  --desc test_input_normal)"
+echo "    $TYPING_OUT"
+
+adb shell dumpsys gfxinfo app.opendictate.android > "$OUT_DIR/gfxinfo.txt"
+GFX_OUT="$(python3 "$VERIFIER" check-gfx --gfxinfo "$OUT_DIR/gfxinfo.txt" --max-p95-ms 45)"
+echo "    $GFX_OUT"
+
+echo "==> [7/7] Checking logcat for FATAL EXCEPTION / ANR"
 adb logcat -d -b crash > "$OUT_DIR/crash.log" || true
 if grep -qE "FATAL EXCEPTION|ANR in app\.opendictate\.android" "$OUT_DIR/crash.log"; then
   echo "ERROR: Crash or ANR detected! See $OUT_DIR/crash.log" >&2
@@ -100,9 +152,8 @@ if grep -qE "FATAL EXCEPTION|ANR in app\.opendictate\.android" "$OUT_DIR/crash.l
 fi
 
 echo ""
-echo "✅ ALL ANDROID E2E CHECKS PASSED!"
-echo "   Screenshots & logs saved in: $OUT_DIR"
-echo "   - $OUT_DIR/keyboard_main_activity.png"
-echo "   - $OUT_DIR/instrument.log"
-echo "   - $OUT_DIR/window_insets.txt"
-echo "   - $OUT_DIR/gfxinfo.txt"
+echo "✅ ALL 7 STRICT ANDROID E2E CHECKS PASSED!"
+echo "   - Geometry: $GEO_OUT"
+echo "   - Typing:   $TYPING_OUT"
+echo "   - Frames:   $GFX_OUT"
+echo "   - Evidence: $OUT_DIR/keyboard_main_activity.png"
