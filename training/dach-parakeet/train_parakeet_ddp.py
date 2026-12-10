@@ -82,8 +82,11 @@ def build_nemo_dataset_cfg(
 ) -> dict:
     """Return a NeMo AudioToBPEDataset config (Lhotse dynamic bucketing or fixed batch_size)."""
     if use_lhotse:
+        # Passing a 1-element list routes NeMo's read_nemo_manifest() through mux(..., force_finite=False),
+        # making non-tarred JSONL manifests an infinite Lhotse stream so all 4 DDP ranks stay strictly
+        # in lockstep up to Lightning's exact `limit_train_batches` / `max_steps` without deadlocking.
         return {
-            "manifest_filepath": manifest_filepath,
+            "manifest_filepath": [manifest_filepath],
             "sample_rate": sample_rate,
             "use_lhotse": True,
             "is_tarred": False,
@@ -94,8 +97,8 @@ def build_nemo_dataset_cfg(
             "use_bucketing": True,
             "num_buckets": int(num_buckets),
             "num_cuts_for_bins_estimate": 32 if num_buckets <= 4 else 10_000,
-            "bucket_buffer_size": 10_000,
-            "shuffle_buffer_size": 10_000,
+            "bucket_buffer_size": 128 if num_buckets <= 4 else 10_000,
+            "shuffle_buffer_size": 128 if num_buckets <= 4 else 10_000,
             "shuffle": shuffle,
             "drop_last": True,
             "shard_seed": "trng",
@@ -386,7 +389,7 @@ def run_training(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> int:
 
         def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx) -> None:
             step = int(trainer.global_step)
-            if step <= 0 or step % 25 != 0:
+            if step <= 0 or (not args.smoke_test and step % 25 != 0):
                 return
             temp = query_gpu_temp_c()
             max_temp = temp if temp is not None else 0
