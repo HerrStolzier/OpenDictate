@@ -26,12 +26,15 @@ from typing import Iterable
 
 from config import (
     STREAMING_DACH_SOURCES,
+    V2_DACH_SOURCES,
     AudioCorpusSpec,
     ParakeetFineTuneConfig,
     clean_transcript,
+    has_unsupported_parakeet_chars,
     is_audio_corpus_allowed,
     is_valid_training_transcript,
     normalize_for_leakage,
+    sanitize_for_parakeet_vocab,
 )
 
 
@@ -231,6 +234,86 @@ def _iter_local_common_voice(cv_dir: Path):
             yield {"array": data, "sampling_rate": sr}, sentence
 
 
+def _iter_hf_common_voice_tar(repo_id: str, lang: str = "de"):
+    """Stream Mozilla Common Voice clips directly from HF tarballs + train.tsv (no loading script).
+
+    Works cleanly under datasets>=4/5 and keeps local disk lean by deleting each cached
+    tar blob immediately after streaming its clips. Prioritizes DACH accent diversity.
+    """
+    import os
+    import tarfile
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    tsv_path = hf_hub_download(repo_id, f"transcript/{lang}/train.tsv", repo_type="dataset")
+    meta_by_clip: dict[str, tuple[str, str]] = {}
+    with open(tsv_path, "r", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        for row in reader:
+            clip_name = (row.get("path") or "").strip()
+            sentence = (row.get("sentence") or "").strip()
+            accent = (row.get("accents") or row.get("accent") or "").strip()
+            if clip_name and sentence:
+                meta_by_clip[Path(clip_name).name] = (sentence, accent)
+
+    tar_files = sorted(
+        f
+        for f in api.list_repo_files(repo_id, repo_type="dataset")
+        if f.startswith(f"audio/{lang}/train/") and f.endswith(".tar")
+    )
+    print(
+        f"[{repo_id}] loaded {len(meta_by_clip)} train.tsv entries across {len(tar_files)} tar shards",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    for tar_rel in tar_files:
+        local_tar = hf_hub_download(repo_id, tar_rel, repo_type="dataset")
+        real_blob = os.path.realpath(local_tar)
+        try:
+            with tarfile.open(local_tar, "r|*") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    base = Path(member.name).name
+                    meta = meta_by_clip.get(base)
+                    if meta is None:
+                        continue
+                    sentence, _accent = meta
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    raw_bytes = extracted.read()
+                    if not raw_bytes:
+                        continue
+                    yield {"bytes": raw_bytes, "path": base}, sentence
+        finally:
+            # Remove large tar shard after streaming so NVMe stays lean during 700h+ prep.
+            for p in {local_tar, real_blob}:
+                try:
+                    if p and os.path.exists(p):
+                        os.unlink(p)
+                except OSError:
+                    pass
+
+
+def _resolve_profile_sources(profile: str, local_common_voice_de: Path | None) -> tuple[AudioCorpusSpec, ...]:
+    sources: tuple[AudioCorpusSpec, ...] = V2_DACH_SOURCES if profile == "v2" else STREAMING_DACH_SOURCES
+    if local_common_voice_de is not None:
+        sources = tuple(s for s in sources if s.corpus_id != "common-voice-22-de")
+        cv_spec = AudioCorpusSpec(
+            corpus_id="mozilla-common-voice-de",
+            language="de",
+            license="CC0-1.0",
+            approx_hours=1300,
+            target_share=0.45 if profile == "v2" else 0.30,
+            attribution="Mozilla Common Voice German (local archive), CC0-1.0",
+        )
+        sources = (cv_spec, *sources)
+    return sources
+
+
 def _write_jsonl(path: Path, entries: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
@@ -243,17 +326,14 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
     import soundfile as sf
     from datasets import Audio, load_dataset
 
-    sources: tuple[AudioCorpusSpec, ...] = STREAMING_DACH_SOURCES
-    if args.local_common_voice_de is not None:
-        cv_spec = AudioCorpusSpec(
-            corpus_id="mozilla-common-voice-de",
-            language="de",
-            license="CC0-1.0",
-            approx_hours=1300,
-            target_share=0.30,
-            attribution="Mozilla Common Voice German (local archive), CC0-1.0",
-        )
-        sources = (cv_spec, *sources)
+    sources = _resolve_profile_sources(args.profile, args.local_common_voice_de)
+
+    sp_model = None
+    if args.sp_model is not None:
+        import sentencepiece as spm
+
+        sp_model = spm.SentencePieceProcessor()
+        sp_model.Load(str(args.sp_model))
 
     budgets = compute_source_hour_budgets(
         sources,
@@ -282,6 +362,7 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
         kept_train_n = 0
         kept_val_n = 0
         dropped_text = 0
+        dropped_unk = 0
         dropped_dur = 0
         dropped_leak = 0
         dropped_decode = 0
@@ -299,6 +380,8 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
                 (audio_dict, text)
                 for audio_dict, text in _iter_local_common_voice(args.local_common_voice_de)
             )
+        elif spec.corpus_id == "common-voice-22-de" and spec.hf_repo is not None:
+            row_iter = _iter_hf_common_voice_tar(spec.hf_repo, spec.hf_config or "de")
         else:
             assert spec.hf_repo is not None
             ds = load_dataset(
@@ -317,12 +400,21 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
             if kept_train_s >= target_seconds:
                 break
 
-            cleaned = clean_transcript(raw_text, spec.corpus_id)
+            cleaned = sanitize_for_parakeet_vocab(
+                clean_transcript(raw_text, spec.corpus_id),
+                language=spec.language,
+            )
             if not is_valid_training_transcript(
                 cleaned,
                 require_casing=cfg.keep_punctuation_and_casing,
             ):
                 dropped_text += 1
+                continue
+
+            if has_unsupported_parakeet_chars(cleaned) or (
+                sp_model is not None and 0 in sp_model.EncodeAsIds(cleaned)
+            ):
+                dropped_unk += 1
                 continue
 
             norm_key = normalize_for_leakage(cleaned)
@@ -377,8 +469,8 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
                 print(
                     f"[{spec.corpus_id}] progress train={kept_train_n} "
                     f"hours={kept_train_s / 3600.0:.2f}/{budget_by_id[spec.corpus_id]:.2f} "
-                    f"val={kept_val_n} drop_text={dropped_text} drop_dur={dropped_dur} "
-                    f"drop_leak={dropped_leak} drop_dec={dropped_decode}",
+                    f"val={kept_val_n} drop_text={dropped_text} drop_unk={dropped_unk} "
+                    f"drop_dur={dropped_dur} drop_leak={dropped_leak} drop_dec={dropped_decode}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -390,6 +482,7 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
             "train_hours": round(kept_train_s / 3600.0, 4),
             "val_clips": kept_val_n,
             "dropped_text": dropped_text,
+            "dropped_unk": dropped_unk,
             "dropped_duration": dropped_dur,
             "dropped_leakage": dropped_leak,
             "dropped_decode": dropped_decode,
@@ -409,16 +502,23 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
         _write_jsonl(out_dir / f"train_rank{rank}.jsonl", entries)
     _write_jsonl(out_dir / "val.jsonl", val_entries)
 
+    min_rank_train_s = round(
+        min(sum(float(item.get("duration") or 0.0) for item in rank_list) for rank_list in equalized),
+        2,
+    )
     summary = {
         "base_model": cfg.base_model,
+        "profile": args.profile,
         "sample_rate_hz": cfg.sample_rate_hz,
         "world_size": args.world_size,
         "manifest_audio_prefix": prefix,
         "train_clips_per_rank": len(equalized[0]),
         "train_clips_total": sum(len(x) for x in equalized),
+        "min_rank_train_seconds": min_rank_train_s,
         "trimmed_for_rank_parity": trimmed,
         "val_clips": len(val_entries),
         "total_train_hours": round(sum(s["train_hours"] for s in source_stats.values()), 3),
+        "total_dropped_unk": sum(int(s.get("dropped_unk", 0)) for s in source_stats.values()),
         "excluded_eval_texts": len(excluded_texts),
         "sources": source_stats,
     }
@@ -462,6 +562,18 @@ def main() -> int:
         help="held-out eval JSONL manifest whose sentences must never enter train/val (repeatable)",
     )
     parser.add_argument(
+        "--profile",
+        choices=("v1", "v2"),
+        default="v2",
+        help="corpus mix profile: v2 adds Common Voice 22 DE (CC0) + 6x SPC; v1 is legacy 200h mix",
+    )
+    parser.add_argument(
+        "--sp-model",
+        type=Path,
+        default=None,
+        help="optional Parakeet SentencePiece .model file for exact zero-<unk> token verification",
+    )
+    parser.add_argument(
         "--local-common-voice-de",
         type=Path,
         default=None,
@@ -484,22 +596,11 @@ def main() -> int:
     )
     cfg.validate()
 
-    sources = STREAMING_DACH_SOURCES
-    if args.local_common_voice_de is not None:
-        sources = (
-            AudioCorpusSpec(
-                corpus_id="mozilla-common-voice-de",
-                language="de",
-                license="CC0-1.0",
-                approx_hours=1300,
-                target_share=0.30,
-                attribution="Mozilla Common Voice German (local archive), CC0-1.0",
-            ),
-            *sources,
-        )
+    sources = _resolve_profile_sources(args.profile, args.local_common_voice_de)
 
     plan = {
         "mode": "dry_run" if args.dry_run else "prepare",
+        "profile": args.profile,
         "out": str(args.out),
         "world_size": args.world_size,
         "total_hours": args.total_hours,

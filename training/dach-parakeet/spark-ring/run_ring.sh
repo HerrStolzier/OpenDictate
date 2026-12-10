@@ -14,8 +14,12 @@ NCCL_IB_DISABLE="${SPARK_NCCL_IB_DISABLE:-0}"
 EPOCHS="${SPARK_PARAKEET_EPOCHS:-2}"
 BATCH_SIZE="${SPARK_PARAKEET_BATCH_SIZE:-8}"
 ACCUM="${SPARK_PARAKEET_ACCUM:-2}"
-MAX_LR="${SPARK_PARAKEET_MAX_LR:-1e-4}"
+USE_LHOTSE="${SPARK_PARAKEET_USE_LHOTSE:-1}"
+BATCH_DURATION="${SPARK_PARAKEET_BATCH_DURATION:-180}"
+MAX_LR="${SPARK_PARAKEET_MAX_LR:-5e-5}"
 MIN_LR="${SPARK_PARAKEET_MIN_LR:-1e-6}"
+FREEZE_ENCODER_EPOCHS="${SPARK_PARAKEET_FREEZE_ENCODER_EPOCHS:-0}"
+DATA_SUBDIR="${SPARK_PARAKEET_DATA_SUBDIR:-data}"
 RUN_TAG="${SPARK_PARAKEET_RUN_TAG:-}"
 MODE=""
 DRY_RUN=0
@@ -62,19 +66,26 @@ if [[ -z "$RUN_TAG" ]]; then
   RUN_TAG="$MODE"
 fi
 
+LHOTSE_FLAG=""
+if [[ "${USE_LHOTSE}" == "1" ]]; then
+  LHOTSE_FLAG="--use-lhotse --batch-duration ${BATCH_DURATION}"
+fi
+
 if [[ "$MODE" == "smoke" ]]; then
-  TRAIN_ARGS="--smoke-test --out-dir /work/out/${RUN_TAG} --world-size 4 --batch-size 4 --accumulate-grad-batches 1 --num-workers 2"
+  TRAIN_ARGS="--smoke-test --out-dir /work/out/${RUN_TAG} --world-size 4 --batch-size 4 --accumulate-grad-batches 1 --num-workers 2 ${LHOTSE_FLAG}"
   LOG_NAME="train-${RUN_TAG}.log"
 else
-  TRAIN_ARGS="--data-dir /work/data --out-dir /work/out/${RUN_TAG} --world-size 4 --epochs ${EPOCHS} --batch-size ${BATCH_SIZE} --accumulate-grad-batches ${ACCUM} --max-lr ${MAX_LR} --min-lr ${MIN_LR} --pause-temp-c 80 --resume-temp-c 72"
+  TRAIN_ARGS="--data-dir /work/${DATA_SUBDIR} --out-dir /work/out/${RUN_TAG} --world-size 4 --epochs ${EPOCHS} --batch-size ${BATCH_SIZE} --accumulate-grad-batches ${ACCUM} --max-lr ${MAX_LR} --min-lr ${MIN_LR} --freeze-encoder-epochs ${FREEZE_ENCODER_EPOCHS} --pause-temp-c 80 --resume-temp-c 72 ${LHOTSE_FLAG}"
   LOG_NAME="train-${RUN_TAG}.log"
 fi
 
 # Bootstrap persistent --system-site-packages --without-pip venv once per Spark
-# so the container's fast pip is used without backtracking or replacing NVIDIA PyTorch.
+# so the container's fast pip is used without backtracking or replacing NVIDIA PyTorch,
+# and ensure persistent CUDA PTX cache (eliminates Blackwell GB10 SM_121 JIT stalls).
 BOOTSTRAP_CMD='
 set -e
-if [ ! -x /work/.venv/bin/python3 ] || ! /work/.venv/bin/python3 -c "import nemo.collections.asr, soundfile" >/dev/null 2>&1; then
+mkdir -p /work/.cuda-cache
+if [ ! -x /work/.venv/bin/python3 ] || ! /work/.venv/bin/python3 -c "import nemo.collections.asr, soundfile, lhotse" >/dev/null 2>&1; then
   python3 -m venv --system-site-packages --without-pip /work/.venv
   /work/.venv/bin/python3 -m pip install -q --no-input --upgrade-strategy only-if-needed "nemo_toolkit[asr]" soundfile librosa lhotse
 fi
@@ -98,6 +109,8 @@ setsid nohup docker run --rm --name ${cname} \
   --network host --ipc host --gpus all \
   -e NODE_RANK=${rank} \
   -e HF_HOME=/work/.hf-cache \
+  -e CUDA_CACHE_PATH=/work/.cuda-cache \
+  -e CUDA_CACHE_MAXSIZE=2147483648 \
   -e GLOO_SOCKET_IFNAME='${SOCKET_IFNAME}' \
   -e NCCL_SOCKET_IFNAME='${SOCKET_IFNAME}' \
   -e NCCL_ALGO=Ring \

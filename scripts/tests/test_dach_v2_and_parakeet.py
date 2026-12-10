@@ -533,6 +533,53 @@ class ParakeetDachPrepTests(unittest.TestCase):
         self.assertIn("train_summary.json", pull_dry.stdout)
         self.assertIn("LICENSES.md", pull_dry.stdout)
 
+    def test_v2_parakeet_charset_sanitizer_v2_sources_and_lhotse_turbo(self) -> None:
+        # Quotes, parentheses, dashes, semicolons, and curly apostrophes normalize cleanly to 0-<unk>.
+        raw = "Das Wort „Zivilisation“ (lateinisch ‚civilis‘) — groß; Rock & Roll…"
+        sanitized = ASR_CFG.sanitize_for_parakeet_vocab(raw, language="de")
+        self.assertEqual(sanitized, "Das Wort Zivilisation lateinisch civilis - groß, Rock und Roll...")
+        self.assertFalse(ASR_CFG.has_unsupported_parakeet_chars(sanitized))
+        self.assertIn("ß", sanitized)
+        self.assertTrue(ASR_CFG.has_unsupported_parakeet_chars("Hallo ⁇ Welt"))
+        self.assertTrue(ASR_CFG.has_unsupported_parakeet_chars("A + B = C"))
+
+        # v2 source catalog: commercial-safe, true casing/punct only (NO MLS-DE!), includes Common Voice 22 DE.
+        v2 = ASR_CFG.V2_DACH_SOURCES
+        self.assertAlmostEqual(sum(s.target_share for s in v2), 1.0)
+        ids = [s.corpus_id for s in v2]
+        self.assertIn("common-voice-22-de", ids)
+        self.assertNotIn("multilingual-librispeech-de", ids)
+        for spec in v2:
+            allowed, _ = ASR_CFG.is_audio_corpus_allowed(spec.corpus_id, spec.license)
+            self.assertTrue(allowed, f"v2 source {spec.corpus_id} must pass firewall")
+            self.assertTrue(spec.has_true_casing_and_punct)
+
+        # Lhotse dynamic bucketing config & persistent CUDA_CACHE_PATH in run_ring.sh.
+        lhotse_cfg = ASR_TRAIN.build_nemo_dataset_cfg(
+            manifest_filepath="/work/data/train_rank0.jsonl",
+            sample_rate=16_000,
+            batch_size=8,
+            shuffle=True,
+            drop_last=True,
+            num_workers=4,
+            min_duration=1.0,
+            max_duration=18.0,
+            use_lhotse=True,
+            batch_duration=180.0,
+        )
+        self.assertTrue(lhotse_cfg["use_lhotse"])
+        self.assertEqual(lhotse_cfg["batch_duration"], 180.0)
+        self.assertTrue(lhotse_cfg["use_bucketing"])
+
+        run_dry = subprocess.run(
+            ["bash", str(ASR_DIR / "spark-ring/run_ring.sh"), "--full", "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run_dry.returncode, 0, run_dry.stderr)
+        self.assertIn("CUDA_CACHE_PATH=/work/.cuda-cache", run_dry.stdout)
+        self.assertIn("--use-lhotse --batch-duration 180", run_dry.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

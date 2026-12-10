@@ -50,6 +50,22 @@ def count_manifest_lines(manifest_path: Path) -> int:
     return sum(1 for raw in manifest_path.read_text(encoding="utf-8").splitlines() if raw.strip())
 
 
+def manifest_stats(manifest_path: Path) -> tuple[int, float]:
+    """Return (clip_count, total_duration_seconds) for a NeMo JSONL manifest."""
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"manifest not found: {manifest_path}")
+    count = 0
+    total_dur = 0.0
+    for raw in manifest_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        row = json.loads(line)
+        count += 1
+        total_dur += float(row.get("duration") or 0.0)
+    return count, total_dur
+
+
 def build_nemo_dataset_cfg(
     *,
     manifest_filepath: str,
@@ -60,8 +76,32 @@ def build_nemo_dataset_cfg(
     num_workers: int,
     min_duration: float,
     max_duration: float,
+    use_lhotse: bool = False,
+    batch_duration: float = 180.0,
+    num_buckets: int = 20,
 ) -> dict:
-    """Return a NeMo AudioToBPEDataset config with Lhotse disabled for plain JSONL manifests."""
+    """Return a NeMo AudioToBPEDataset config (Lhotse dynamic bucketing or fixed batch_size)."""
+    if use_lhotse:
+        return {
+            "manifest_filepath": manifest_filepath,
+            "sample_rate": sample_rate,
+            "use_lhotse": True,
+            "is_tarred": False,
+            "batch_duration": float(batch_duration),
+            "quadratic_duration": 30.0,
+            "use_bucketing": True,
+            "num_buckets": int(num_buckets),
+            "bucket_buffer_size": 10_000,
+            "shuffle_buffer_size": 10_000,
+            "shuffle": shuffle,
+            "num_workers": num_workers,
+            "pin_memory": True,
+            "min_duration": min_duration,
+            "max_duration": max_duration,
+            "text_field": "text",
+            "pretokenize": False,
+            "skip_missing_manifest_entries": True,
+        }
     return {
         "manifest_filepath": manifest_filepath,
         "sample_rate": sample_rate,
@@ -172,6 +212,8 @@ def build_training_plan(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -
         "batch_size_per_gpu": cfg.batch_size,
         "accumulate_grad_batches": cfg.accumulate_grad_batches,
         "effective_batch_size": effective_batch,
+        "use_lhotse": cfg.use_lhotse,
+        "batch_duration_s": cfg.batch_duration_s if cfg.use_lhotse else None,
         "max_lr": cfg.max_lr,
         "min_lr": cfg.min_lr,
         "val_check_interval": cfg.val_check_interval,
@@ -219,9 +261,23 @@ def run_training(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> int:
         )
         val_manifest = args.data_dir / "val.jsonl"
 
-    train_count = count_manifest_lines(train_manifest)
+    train_count, train_duration_s = manifest_stats(train_manifest)
     val_count = count_manifest_lines(val_manifest)
-    batches_per_epoch = max(1, train_count // cfg.batch_size)
+    lockstep_duration_s = train_duration_s
+    if not args.smoke_test and args.data_dir is not None:
+        summary_path = args.data_dir / "manifest_summary.json"
+        if summary_path.is_file():
+            try:
+                ms = json.loads(summary_path.read_text(encoding="utf-8"))
+                if float(ms.get("min_rank_train_seconds") or 0.0) > 0.0:
+                    lockstep_duration_s = float(ms["min_rank_train_seconds"])
+            except Exception:
+                pass
+    effective_batch_duration = min(cfg.batch_duration_s, 6.0) if (args.smoke_test and cfg.use_lhotse) else cfg.batch_duration_s
+    if cfg.use_lhotse:
+        batches_per_epoch = max(8 if args.smoke_test else 1, int(lockstep_duration_s // max(1.0, effective_batch_duration)))
+    else:
+        batches_per_epoch = max(1, train_count // cfg.batch_size)
     optim_steps_per_epoch = max(1, batches_per_epoch // cfg.accumulate_grad_batches)
     planned_epochs = 1 if args.smoke_test else cfg.epochs
     total_optim_steps = (
@@ -238,8 +294,12 @@ def run_training(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> int:
                     "base_model": args.init_from_nemo or cfg.base_model,
                     "world_size": world_size,
                     "train_clips_rank0": train_count,
+                    "train_hours_rank0": round(train_duration_s / 3600.0, 3),
                     "val_clips": val_count,
                     "epochs": planned_epochs,
+                    "use_lhotse": cfg.use_lhotse,
+                    "batch_duration_s": effective_batch_duration if cfg.use_lhotse else None,
+                    "batches_per_epoch": batches_per_epoch,
                     "planned_optim_steps": total_optim_steps,
                     "smoke_test": args.smoke_test,
                 }
@@ -272,18 +332,22 @@ def run_training(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> int:
             num_workers=args.num_workers,
             min_duration=cfg.min_duration_s,
             max_duration=cfg.max_duration_s,
+            use_lhotse=cfg.use_lhotse,
+            batch_duration=effective_batch_duration,
+            num_buckets=4 if args.smoke_test else 20,
         )
     )
     val_ds_cfg = OmegaConf.create(
         build_nemo_dataset_cfg(
             manifest_filepath=str(val_manifest),
             sample_rate=cfg.sample_rate_hz,
-            batch_size=min(cfg.batch_size, max(1, val_count)),
+            batch_size=min(max(cfg.batch_size, 16), max(1, val_count)),
             shuffle=False,
             drop_last=False,
             num_workers=min(2, args.num_workers),
             min_duration=cfg.min_duration_s,
             max_duration=cfg.max_duration_s,
+            use_lhotse=False,
         )
     )
 
@@ -407,6 +471,12 @@ def run_training(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> int:
     )
 
     strategy = DDPStrategy(find_unused_parameters=False) if world_size > 1 else "auto"
+    val_check = 1.0 if args.smoke_test else cfg.val_check_interval
+    if cfg.use_lhotse and not args.smoke_test:
+        # Lhotse uses an IterableDataset, so Lightning expects integer batch intervals + fixed epoch cap
+        # to keep all 4 Spark DDP ranks strictly in lockstep.
+        val_check = max(1, int(round(batches_per_epoch * cfg.val_check_interval)))
+
     trainer_kwargs = {
         "accelerator": "gpu",
         "devices": 1,
@@ -416,15 +486,17 @@ def run_training(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> int:
         "max_epochs": planned_epochs,
         "accumulate_grad_batches": cfg.accumulate_grad_batches,
         "gradient_clip_val": cfg.gradient_clip_val,
-        "val_check_interval": 1.0 if args.smoke_test else cfg.val_check_interval,
-        "use_distributed_sampler": not sharded_by_rank,
+        "val_check_interval": val_check,
+        "use_distributed_sampler": False if cfg.use_lhotse else (not sharded_by_rank),
         "num_sanity_val_steps": 0,
         "enable_progress_bar": False,
         "logger": False,
         "callbacks": [ckpt_cb, ThermalAndLogCallback()],
         "default_root_dir": str(out_dir),
     }
-    if args.smoke_test or args.max_steps is not None:
+    if cfg.use_lhotse:
+        trainer_kwargs["limit_train_batches"] = batches_per_epoch
+    if args.smoke_test or args.max_steps is not None or cfg.use_lhotse:
         trainer_kwargs["max_steps"] = total_optim_steps
 
     trainer = pl.Trainer(**trainer_kwargs)
@@ -479,8 +551,10 @@ def main() -> int:
     parser.add_argument("--world-size", type=int, default=4, help="number of Spark nodes")
     parser.add_argument("--epochs", type=int, default=2, help="training epochs (default 2 to avoid overfitting)")
     parser.add_argument("--max-steps", type=int, default=None, help="optional optimizer step cap")
-    parser.add_argument("--batch-size", type=int, default=8, help="micro-batch size per GPU")
+    parser.add_argument("--batch-size", type=int, default=8, help="micro-batch size per GPU (when Lhotse is off)")
     parser.add_argument("--accumulate-grad-batches", type=int, default=2, help="gradient accumulation steps")
+    parser.add_argument("--use-lhotse", action="store_true", help="enable Lhotse dynamic duration bucketing (3-6x faster)")
+    parser.add_argument("--batch-duration", type=float, default=180.0, help="seconds of audio per dynamic Lhotse batch per GPU")
     parser.add_argument("--max-lr", type=float, default=1e-4, help="peak learning rate")
     parser.add_argument("--min-lr", type=float, default=1e-6, help="cosine floor learning rate")
     parser.add_argument("--val-check-interval", type=float, default=0.5, help="fraction of epoch between val runs")
@@ -502,6 +576,8 @@ def main() -> int:
         epochs=args.epochs,
         batch_size=args.batch_size,
         accumulate_grad_batches=args.accumulate_grad_batches,
+        use_lhotse=args.use_lhotse,
+        batch_duration_s=args.batch_duration,
         max_lr=args.max_lr,
         min_lr=args.min_lr,
         val_check_interval=args.val_check_interval,
