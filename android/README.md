@@ -1,9 +1,9 @@
 # OpenDictate für Android
 
 **TL;DR**
-- Deutsche QWERTZ-Systemtastatur mit 100 % lokalem Diktat (Parakeet TDT 0.6B v3 INT8 über ONNX Runtime) — ohne Cloud, ohne Account und ohne API-Key.
-- Autokorrektur mit QWERTZ-Nachbartasten, Umlaut-Faltung, strukturellem Token-Schutz (`TokenPolicy`) und rückwirkender `t-1`-Reparatur mit 1-Tap-Undo.
-- Einmal bauen mit `gradle -p android testDebugUnitTest assembleDebug` und per `adb install -r` direkt aufs Android-Gerät spielen.
+- Deutsche QWERTZ-Systemtastatur mit 100 % lokalem Diktat (Parakeet INT8 über ONNX Runtime) — ohne Cloud, ohne Account und ohne API-Key.
+- Schnelle Canvas-Tastaturfläche mit Dauer-/Wisch-Löschen, Leertasten-Cursor, Zwei-Daumen-Überlappung, Doppel-Leertaste (`. `), Langdruck-Zahlen/Satzzeichen/Akzenten, Wisch-Tippen, adaptivem Tippen lernen, Einhand-Modus, Emoji-Suche, Android-Autofill-Leiste und lokaler Zwischenablage (60 Min., nur im Arbeitsspeicher).
+- Einmal bauen & prüfen mit `gradle -p android testDebugUnitTest assembleDebug assembleDebugAndroidTest` oder komplett am echten Android-Gerät mit `bash scripts/e2e-android-keyboard.sh`.
 
 ## Voraussetzungen
 
@@ -13,7 +13,13 @@
 ## Bauen & testen
 
 ```bash
-ANDROID_HOME=/opt/android-sdk gradle -p android testDebugUnitTest assembleDebug
+ANDROID_HOME=/opt/android-sdk gradle -p android testDebugUnitTest assembleDebug assembleDebugAndroidTest
+```
+
+Für die komplette End-to-End-Prüfung am verbundenen Android-Gerät (50-Fälle-DACH-Replay-Benchmark, Latenzgrenze, `KeyboardE2ETest`, Rand-Prüfung, `gfxinfo`-Frame-Timing und Screenshots):
+
+```bash
+bash scripts/e2e-android-keyboard.sh
 ```
 
 Die fertige APK liegt danach unter `android/app/build/outputs/apk/debug/app-debug.apk`. Die deutschen Wort- und Bigrammlisten (`ios/Keyboard/wortschatz-de*.txt`), die Emoji-Tafel (`ios/Keyboard/emoji.txt`) sowie das Modell-Manifest (`fixtures/local-models/manifest.json`) werden beim Build automatisch eingebunden — ohne Duplikate im Repository.

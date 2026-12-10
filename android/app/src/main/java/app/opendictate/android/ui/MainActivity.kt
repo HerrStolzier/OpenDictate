@@ -8,10 +8,14 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -24,6 +28,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import app.opendictate.android.R
+import app.opendictate.android.core.KeyboardPreferences
 import app.opendictate.android.core.RecoveryStore
 import app.opendictate.android.speech.ModelManager
 import kotlinx.coroutines.CoroutineScope
@@ -35,13 +40,13 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Companion setup & status screen for OpenDictate Android (100% local, zero API keys).
- * Guides through microphone permission, IME activation, SHA-256-verified Parakeet model
- * download, and shows bounded recovery recordings (max 5 / 24h).
+ * Companion setup, keyboard settings, and live test screen for OpenDictate Android
+ * (100% local, zero API keys, zero cloud sync).
  */
 class MainActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var prefs: KeyboardPreferences
     private lateinit var modelManager: ModelManager
     private lateinit var recoveryStore: RecoveryStore
 
@@ -50,6 +55,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var speechModelStatus: TextView
     private lateinit var typingLmStatus: TextView
     private lateinit var recoveryStatus: TextView
+    private lateinit var learnedStatus: TextView
+    private lateinit var heightBtn: Button
+    private lateinit var oneHandBtn: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var downloadBtn: Button
     private lateinit var deleteModelBtn: Button
@@ -60,6 +68,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = KeyboardPreferences(applicationContext)
         modelManager = ModelManager(applicationContext)
         recoveryStore = RecoveryStore(File(filesDir, "recovery"))
 
@@ -140,11 +149,62 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(card("3. Lokales Sprachmodell (Parakeet)", speechModelStatus, listOf(progressBar, downloadBtn, deleteModelBtn)))
 
-        // Card 4: Optional DACH Typing LM
+        // Card 4: Keyboard Ergonomics & Comfort Settings
+        val settingsGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        settingsGroup.addView(settingToggle("Eigene Zahlenreihe oben", prefs.showNumberRow) {
+            prefs.showNumberRow = it
+        })
+        settingsGroup.addView(settingToggle("Doppel-Leertaste fügt Punkt (. ) ein", prefs.doubleSpacePeriod) {
+            prefs.doubleSpacePeriod = it
+        })
+        settingsGroup.addView(settingToggle("Wisch-Tippen (über Tasten gleiten)", prefs.swipeTypingEnabled) {
+            prefs.swipeTypingEnabled = it
+        })
+        settingsGroup.addView(settingToggle("Adaptives Tippen lernen (nur lokal)", prefs.adaptiveTouchEnabled) {
+            prefs.adaptiveTouchEnabled = it
+        })
+        settingsGroup.addView(settingToggle("Lokale Zwischenablage-Leiste (60 Min.)", prefs.clipboardStripEnabled) {
+            prefs.clipboardStripEnabled = it
+        })
+        settingsGroup.addView(settingToggle("Gesprochene Satzzeichen („Komma“, „Punkt“)", prefs.spokenPunctuationEnabled) {
+            prefs.spokenPunctuationEnabled = it
+        })
+        settingsGroup.addView(settingToggle("Füllwörter beim Diktieren entfernen („ähm“)", prefs.fillerCleanupEnabled) {
+            prefs.fillerCleanupEnabled = it
+        })
+
+        heightBtn = secondaryButton("") {
+            val presets = KeyboardPreferences.HeightPreset.entries
+            val next = presets[(presets.indexOf(prefs.heightPreset) + 1) % presets.size]
+            prefs.heightPreset = next
+            refreshState()
+        }
+        oneHandBtn = secondaryButton("") {
+            val modes = KeyboardPreferences.OneHandedMode.entries
+            val next = modes[(modes.indexOf(prefs.oneHandedMode) + 1) % modes.size]
+            prefs.oneHandedMode = next
+            refreshState()
+        }
+        learnedStatus = statusLabel().apply { setPadding(0, dp(6), 0, 0) }
+        val resetLearnedBtn = secondaryButton("Gelerntes & eigene Wörter zurücksetzen") {
+            prefs.resetAllLearned()
+            refreshState()
+        }
+        container.addView(
+            card(
+                "Tastatur-Einstellungen",
+                settingsGroup,
+                listOf(heightBtn, oneHandBtn, learnedStatus, resetLearnedBtn)
+            )
+        )
+
+        // Card 5: Optional DACH Typing LM
         typingLmStatus = statusLabel()
         container.addView(card("DACH-Tippmodell (Satzkontext)", typingLmStatus, emptyList()))
 
-        // Card 5: Bounded Audio Recovery (max 5 / 24h)
+        // Card 6: Bounded Audio Recovery (max 5 / 24h)
         recoveryStatus = statusLabel()
         container.addView(card("Gesicherte Aufnahmen (max. 5 / 24 Std.)", recoveryStatus, listOf(
             secondaryButton("Gesicherte Aufnahmen löschen") {
@@ -153,9 +213,11 @@ class MainActivity : AppCompatActivity() {
             }
         )))
 
-        // Card 6: Direct test input box
+        // Card 7: Direct test input boxes (normal + password for E2E privacy verification)
+        val testGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val testBox = EditText(this).apply {
-            hint = "Hier tippen oder per Mikro-Taste testen …"
+            contentDescription = "test_input_normal"
+            hint = "Hier tippen, wischen oder per Mikro-Taste testen …"
             setTextColor(ink)
             setHintTextColor(muted)
             minLines = 3
@@ -167,7 +229,22 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        container.addView(card("Direkt ausprobieren", testBox, emptyList()))
+        val passwordBox = EditText(this).apply {
+            contentDescription = "test_input_password"
+            hint = "Passwort-Testfeld (Vorschläge & Lernen aus)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(ink)
+            setHintTextColor(muted)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        testGroup.addView(testBox)
+        testGroup.addView(passwordBox)
+        container.addView(card("Direkt ausprobieren", testGroup, emptyList()))
 
         scroll.addView(container)
         setContentView(scroll)
@@ -204,6 +281,12 @@ class MainActivity : AppCompatActivity() {
             "Noch nicht geladen. Einmalig per WLAN laden (~670 MB, CC BY 4.0)."
         }
         updateSpeechModelButtons(ready = speechReady, downloading = false)
+
+        heightBtn.text = "Tastaturhöhe: ${prefs.heightPreset.labelDe} (tippen zum Wechseln)"
+        oneHandBtn.text = "Einhand-Modus: ${prefs.oneHandedMode.labelDe} (tippen zum Wechseln)"
+        val ownCount = prefs.loadPersonalWords().size
+        val blockedCount = prefs.loadBlockedWords().size
+        learnedStatus.text = "Eigene Wörter: $ownCount · Ausgeblendet: $blockedCount (bleibt 100 % lokal)"
 
         typingLmStatus.text = if (modelManager.isTypingLmReady()) {
             "OpenDictate-DE-38M (ONNX int8) aktiv."
@@ -279,7 +362,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun card(title: String, body: android.view.View, actions: List<android.view.View>): LinearLayout {
+    private fun settingToggle(label: String, initial: Boolean, onChanged: (Boolean) -> Unit): CheckBox =
+        CheckBox(this).apply {
+            text = label
+            isChecked = initial
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.od_ink))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            setOnCheckedChangeListener { _, isChecked -> onChanged(isChecked) }
+        }
+
+    private fun card(title: String, body: View, actions: List<View>): LinearLayout {
         val surface = ContextCompat.getColor(this, R.color.od_surface)
         val ink = ContextCompat.getColor(this, R.color.od_ink)
         return LinearLayout(this).apply {

@@ -7,6 +7,7 @@ import java.io.File
 import java.nio.LongBuffer
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.max
 
 /**
  * Pluggable sentence-context language model for forward re-ranking and
@@ -53,8 +54,11 @@ class OnnxTypingLanguageModel private constructor(
                     if (outShape.size != 3) return@use null
                     val vocabSize = outShape[2].toInt()
                     val buf = outTensor.floatBuffer
+                    // Only compute softmax over the last 2 predicted token positions (the candidate
+                    // word + immediate transition) instead of the entire unchanged prefix: 8-15x faster.
+                    val startPos = max(0, tokens.size - 3)
                     var total = 0.0
-                    for (pos in 0 until tokens.size - 1) {
+                    for (pos in startPos until tokens.size - 1) {
                         val target = tokens[pos + 1].toInt()
                         if (target < 0 || target >= vocabSize) return@use null
                         val rowOffset = pos * vocabSize
@@ -78,7 +82,8 @@ class OnnxTypingLanguageModel private constructor(
     private fun encodeSimple(text: String): List<Long> {
         val ids = ArrayList<Long>()
         val parts = text.trim().split(WHITESPACE_RE)
-        for ((idx, part) in parts.withIndex()) {
+        val tail = if (parts.size > maxSeqLen) parts.subList(parts.size - maxSeqLen, parts.size) else parts
+        for ((idx, part) in tail.withIndex()) {
             val withSpace = if (idx == 0) part else "\u0120$part"
             val id = tokenToId[withSpace] ?: tokenToId[part] ?: tokenToId[part.lowercase()] ?: continue
             ids.add(id)

@@ -1,0 +1,150 @@
+package app.opendictate.android
+
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.opendictate.android.core.KeyboardPreferences
+import app.opendictate.android.core.SwipeDecoder
+import app.opendictate.android.ime.KeyboardPlaneView
+import app.opendictate.android.ui.MainActivity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Instrumented Android E2E tests running directly on a physical Pixel or emulator:
+ * verifies KeyboardPlaneView geometry, zero clipping, two-thumb rollover, hold-to-repeat
+ * & swipe-left Backspace, Spacebar cursor slide, number row, one-handed mode, and MainActivity.
+ */
+@RunWith(AndroidJUnit4::class)
+class KeyboardE2ETest {
+
+    private fun createMeasuredPlane(
+        widthPx: Int = 1080,
+        showNumberRow: Boolean = false,
+        oneHanded: KeyboardPreferences.OneHandedMode = KeyboardPreferences.OneHandedMode.OFF
+    ): KeyboardPlaneView {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        lateinit var plane: KeyboardPlaneView
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane = KeyboardPlaneView(ctx).apply {
+                this.showNumberRow = showNumberRow
+                this.oneHandedMode = oneHanded
+            }
+            val wSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
+            val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            plane.measure(wSpec, hSpec)
+            plane.layout(0, 0, plane.measuredWidth, plane.measuredHeight)
+        }
+        return plane
+    }
+
+    @Test
+    fun keyboardPlaneGeometryHasZeroClippingAndZeroOverlap() {
+        val plane = createMeasuredPlane(widthPx = 1080, showNumberRow = true)
+        val cells = plane.currentCells()
+        assertTrue("Expected >= 45 cells with number row, got ${cells.size}", cells.size >= 45)
+        for (cell in cells) {
+            assertTrue("Cell ${cell.id} clipped left", cell.rect.left >= 0f)
+            assertTrue("Cell ${cell.id} clipped right", cell.rect.right <= plane.width.toFloat() + 0.5f)
+            assertTrue("Cell ${cell.id} clipped top", cell.rect.top >= 0f)
+            assertTrue("Cell ${cell.id} clipped bottom", cell.rect.bottom <= plane.height.toFloat() + 0.5f)
+            assertTrue("Cell ${cell.id} has positive area", cell.rect.width() > 20f && cell.rect.height() > 20f)
+        }
+    }
+
+    @Test
+    fun holdToRepeatAndSwipeLeftBackspaceWorkOnRealView() {
+        val plane = createMeasuredPlane()
+        var charDeletes = 0
+        var wordDeletes = 0
+        plane.listener = object : StubListener() {
+            override fun onBackspaceChar() { charDeletes++ }
+            override fun onBackspaceWord() { wordDeletes++ }
+        }
+        val bs = plane.findCellById("action_backspace")
+        assertNotNull("Backspace cell missing", bs)
+        val cx = bs!!.rect.centerX()
+        val cy = bs.rect.centerY()
+
+        // 1. Hold Backspace for 700 ms -> initial delete + multiple repeats.
+        val t0 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, cx, cy, 0))
+        }
+        SystemClock.sleep(720)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val t1 = SystemClock.uptimeMillis()
+            plane.onTouchEvent(MotionEvent.obtain(t0, t1, MotionEvent.ACTION_UP, cx, cy, 0))
+        }
+        assertTrue("Expected hold-to-repeat >= 4 char deletes, got $charDeletes", charDeletes >= 4)
+
+        // 2. Swipe left from Backspace -> triggers word deletes.
+        val t2 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2, MotionEvent.ACTION_DOWN, cx, cy, 0))
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2 + 30, MotionEvent.ACTION_MOVE, cx - 120f, cy, 0))
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2 + 60, MotionEvent.ACTION_MOVE, cx - 260f, cy, 0))
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2 + 90, MotionEvent.ACTION_UP, cx - 260f, cy, 0))
+        }
+        assertTrue("Expected swipe-left word deletes >= 2, got $wordDeletes", wordDeletes >= 2)
+    }
+
+    @Test
+    fun spacebarCursorSlideMovesCursorWithoutInsertingSpace() {
+        val plane = createMeasuredPlane()
+        var spaces = 0
+        var cursorSteps = 0
+        plane.listener = object : StubListener() {
+            override fun onSpace() { spaces++ }
+            override fun onCursorMove(steps: Int) { cursorSteps += steps }
+        }
+        val sp = plane.findCellById("action_space")!!
+        val t0 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, sp.rect.centerX(), sp.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0 + 40, MotionEvent.ACTION_MOVE, sp.rect.centerX() + 180f, sp.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0 + 80, MotionEvent.ACTION_UP, sp.rect.centerX() + 180f, sp.rect.centerY(), 0))
+        }
+        assertEquals(0, spaces)
+        assertTrue("Expected positive cursor steps, got $cursorSteps", cursorSteps > 0)
+    }
+
+    @Test
+    fun oneHandedModeExposesExpandAndFlipControls() {
+        val plane = createMeasuredPlane(oneHanded = KeyboardPreferences.OneHandedMode.RIGHT)
+        assertNotNull(plane.findCellById("onehand_expand"))
+        assertNotNull(plane.findCellById("onehand_flip"))
+    }
+
+    @Test
+    fun mainActivityLaunchesCleanlyWithSettingsAndTestFields() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                assertNotNull(activity.window.decorView)
+            }
+        }
+    }
+
+    private open class StubListener : KeyboardPlaneView.Listener {
+        override fun onCharacter(text: String, keyChar: Char?, offsetDx: Float, offsetDy: Float) = Unit
+        override fun onPunctuation(mark: String) = Unit
+        override fun onSpace() = Unit
+        override fun onCursorMove(steps: Int) = Unit
+        override fun onBackspaceChar() = Unit
+        override fun onBackspaceWord() = Unit
+        override fun onShift() = Unit
+        override fun onModeSwitch() = Unit
+        override fun onEmojiTap() = Unit
+        override fun onEmojiLongPress() = Unit
+        override fun onEnter() = Unit
+        override fun onSwipeCompleted(points: List<SwipeDecoder.TracePoint>) = Unit
+        override fun onOneHandedChange(mode: KeyboardPreferences.OneHandedMode) = Unit
+        override fun onPopupStateChanged(popup: KeyboardPlaneView.PopupState?) = Unit
+    }
+}

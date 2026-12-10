@@ -1,6 +1,7 @@
 package app.opendictate.android.ime
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -9,30 +10,46 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.os.Build
+import android.os.Bundle
 import android.text.InputType
+import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.inline.InlinePresentationSpec
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import app.opendictate.android.R
+import app.opendictate.android.core.AdaptiveTouchModel
 import app.opendictate.android.core.AutocorrectEngine
 import app.opendictate.android.core.EmojiCatalog
+import app.opendictate.android.core.KeyboardPreferences
+import app.opendictate.android.core.LocalClipboardStore
+import app.opendictate.android.core.LocalTextBuffer
 import app.opendictate.android.core.NoOpTypingLanguageModel
 import app.opendictate.android.core.OnnxTypingLanguageModel
 import app.opendictate.android.core.RecoveryStore
 import app.opendictate.android.core.RetroactiveRepair
+import app.opendictate.android.core.SpokenTextFormatter
 import app.opendictate.android.core.Suggestions
+import app.opendictate.android.core.SwipeDecoder
 import app.opendictate.android.core.WordFrequency
 import app.opendictate.android.speech.AudioRecorder
 import app.opendictate.android.speech.ModelManager
@@ -48,58 +65,105 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.max
 
 /**
- * OpenDictate Android Input Method (QWERTZ + Emojis + local Parakeet dictation + DACH autocorrect).
- * Never performs network access and never reads password, OTP, or no-suggestion fields.
+ * OpenDictate Android Input Method:
+ * - Hardware-accelerated single-Canvas QWERTZ plane (`KeyboardPlaneView`) with < 16 ms touch latency
+ * - Zero-IPC local text buffer (`LocalTextBuffer`) + 100% background suggestion ranking
+ * - Hold-to-repeat + swipe-left word Backspace, Spacebar cursor slide, two-thumb rollover,
+ *   double-space period, long-press digits/accents/punctuation, Swipe typing, adaptive touch,
+ *   optional number row, one-handed mode, dynamic Enter label
+ * - Inline Android Autofill (API 30+), RAM-only local clipboard history, Emoji panel with search
+ * - Local Parakeet-DACH dictation with spoken punctuation & filler cleanup + bounded recovery
+ * - Zero network requests, zero learning in password/OTP/no-suggestion fields.
  */
-class OpenDictateImeService : InputMethodService() {
+class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     private enum class ShiftState { OFF, ONCE, CAPS }
-    private enum class KeyboardMode { LETTERS, SYMBOLS, EMOJI }
+    private enum class PanelMode { KEYBOARD, EMOJI, CLIPBOARD }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var prefs: KeyboardPreferences
     private lateinit var modelManager: ModelManager
     private lateinit var recoveryStore: RecoveryStore
     private val recorder = AudioRecorder()
+    private val localBuffer = LocalTextBuffer()
+    private val clipboardStore = LocalClipboardStore()
+    private val adaptiveTouch = AdaptiveTouchModel()
 
+    private var wordFrequency = WordFrequency()
     private var autocorrect = AutocorrectEngine()
     private var retroactive = RetroactiveRepair()
+    private var swipeDecoder = SwipeDecoder()
     private var parakeet: ParakeetOnnxEngine? = null
     private var typingLm: OnnxTypingLanguageModel? = null
     private var dictatingBusy = false
+
     private var suggestionJob: Job? = null
     private var retroJob: Job? = null
+    private var statusClearJob: Job? = null
+    private var adaptiveSaveCounter = 0
 
     private var shiftState = ShiftState.ONCE
     private var lastShiftTapMs = 0L
-    private var keyboardMode = KeyboardMode.LETTERS
+    private var panelMode = PanelMode.KEYBOARD
     private var emojiCategories: List<List<String>> = EmojiCatalog.FALLBACK_CATEGORIES
     private var emojiRecents: List<String> = emptyList()
     private var selectedEmojiTab = 1
+    private var emojiSearchQuery = ""
+    private var emojiSearchActive = false
+
     private var allowAutocorrectForField = true
     private var currentSuggestions = Suggestions.NONE
+    private var lastAppliedBottomInsetPx = 0
+    private var inlineAutofillActive = false
+    private var lastSelectionEnd = -1
 
-    private val letterKeyViews = ArrayList<Pair<String, TextView>>(32)
-    private var shiftKeyView: TextView? = null
-
-    private lateinit var rootLayout: LinearLayout
+    private lateinit var rootFrame: FrameLayout
+    private lateinit var mainColumn: LinearLayout
+    private lateinit var stripContainer: LinearLayout
+    private lateinit var suggestionsGroup: LinearLayout
+    private lateinit var inlineAutofillScroll: HorizontalScrollView
+    private lateinit var inlineAutofillRow: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var slotTyped: TextView
     private lateinit var slotBest: TextView
     private lateinit var slotSecond: TextView
+    private lateinit var clipButton: TextView
     private lateinit var micButton: TextView
-    private lateinit var keysContainer: LinearLayout
+    private lateinit var bodySlot: FrameLayout
+    private lateinit var keyboardPlane: KeyboardPlaneView
+    private lateinit var bottomInsetSpacer: View
+    private lateinit var popupOverlay: KeyPopupOverlayView
+
+    private var clipboardManager: ClipboardManager? = null
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        captureClipboardItem()
+    }
 
     override fun onCreate() {
         super.onCreate()
+        prefs = KeyboardPreferences(applicationContext)
         modelManager = ModelManager(applicationContext)
         recoveryStore = RecoveryStore(File(filesDir, "recovery"))
+        adaptiveTouch.load(prefs.loadAdaptiveTouchData())
         emojiRecents = EmojiCatalog.deserializeRecents(
             getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE).getString(KEY_EMOJI_RECENTS, null)
         )
 
-        // Load German 50k word + bigram list and Unicode emoji catalog off the main thread.
+        clipboardManager = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+        runCatching { clipboardManager?.addPrimaryClipChangedListener(clipboardListener) }
+
+        val savedOwn = prefs.loadPersonalWords()
+        val savedBlocked = prefs.loadBlockedWords()
+        autocorrect = AutocorrectEngine(
+            frequency = wordFrequency,
+            ownWords = savedOwn,
+            blockedWords = savedBlocked
+        )
+
+        // Load German 50k word + bigram list, Unicode emoji catalog, and optional ONNX LM off UI thread.
         scope.launch(Dispatchers.IO) {
             val freq = runCatching {
                 assets.open("wortschatz-de.txt").use { w ->
@@ -120,21 +184,34 @@ class OpenDictateImeService : InputMethodService() {
                 File(modelManager.typingLmDir, "opendictate_typing_lm_int8.onnx"),
                 File(modelManager.typingLmDir, "vocab.tsv")
             )
+
             withContext(Dispatchers.Main) {
+                wordFrequency = freq
                 typingLm = loadedLm
                 val lm = loadedLm ?: NoOpTypingLanguageModel
-                autocorrect = AutocorrectEngine(frequency = freq, typingLM = lm)
+                autocorrect = AutocorrectEngine(
+                    frequency = freq,
+                    ownWords = prefs.loadPersonalWords(),
+                    blockedWords = prefs.loadBlockedWords(),
+                    typingLM = lm
+                )
                 retroactive = RetroactiveRepair(frequency = freq, typingLM = lm)
+                swipeDecoder = SwipeDecoder(freq)
                 emojiCategories = loadedEmojis
-                if (::keysContainer.isInitialized && keyboardMode == KeyboardMode.EMOJI) {
-                    rebuildKeys()
+                if (::bodySlot.isInitialized && panelMode == PanelMode.EMOJI) {
+                    renderPanelMode()
                 }
+                scheduleSuggestions()
             }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        runCatching { clipboardManager?.removePrimaryClipChangedListener(clipboardListener) }
+        if (adaptiveSaveCounter > 0) {
+            prefs.saveAdaptiveTouchData(adaptiveTouch.serialize())
+        }
         scope.cancel()
         parakeet?.close()
         typingLm?.close()
@@ -142,231 +219,963 @@ class OpenDictateImeService : InputMethodService() {
 
     override fun onCreateInputView(): View {
         val bg = ContextCompat.getColor(this, R.color.od_surface_sunken)
-        val surface = ContextCompat.getColor(this, R.color.od_surface)
         val ink = ContextCompat.getColor(this, R.color.od_ink)
         val muted = ContextCompat.getColor(this, R.color.od_ink_muted)
         val signal = ContextCompat.getColor(this, R.color.od_signal)
         val onSignal = ContextCompat.getColor(this, R.color.od_on_signal)
 
-        rootLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        rootFrame = FrameLayout(this).apply {
             setBackgroundColor(bg)
-            setPadding(dp(4), dp(4), dp(4), dp(8))
-        }
-        window?.window?.let { win ->
-            @Suppress("DEPRECATION")
-            win.navigationBarColor = bg
-            val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
-            WindowInsetsControllerCompat(win, win.decorView).isAppearanceLightNavigationBars = !isNight
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { view, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            view.setPadding(
-                dp(4) + bars.left,
-                dp(4),
-                dp(4) + bars.right,
-                dp(12) + bars.bottom
-            )
-            insets
         }
 
-        // Top suggestion & dictation strip.
-        val strip = LinearLayout(this).apply {
+        mainColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        styleNavigationBar(bg)
+
+        // Top fixed-height strip (44 dp) — never triggers relayout of the keyboard plane below.
+        stripContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(2), dp(4), dp(4))
+            setPadding(dp(6), dp(2), dp(6), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(44)
             )
         }
 
-        slotTyped = stripChip(muted) { applySuggestion(currentSuggestions.typed, rememberOwn = true) }
-        slotBest = stripChip(ink, bold = true) { currentSuggestions.best?.let { applySuggestion(it) } }
-        slotSecond = stripChip(muted) { currentSuggestions.second?.let { applySuggestion(it) } }
+        suggestionsGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+
+        slotTyped = stripChip(
+            color = muted,
+            bold = false,
+            onClick = { onSuggestionSlotClicked(0) },
+            onLongClick = { onSuggestionSlotLongClicked(0) }
+        )
+        slotBest = stripChip(
+            color = ink,
+            bold = true,
+            onClick = { onSuggestionSlotClicked(1) },
+            onLongClick = { onSuggestionSlotLongClicked(1) }
+        )
+        slotSecond = stripChip(
+            color = muted,
+            bold = false,
+            onClick = { onSuggestionSlotClicked(2) },
+            onLongClick = { onSuggestionSlotLongClicked(2) }
+        )
+        suggestionsGroup.addView(slotTyped)
+        suggestionsGroup.addView(slotBest)
+        suggestionsGroup.addView(slotSecond)
+
+        // Android 11+ Inline Autofill strip (passwords / SMS OTPs), shown automatically when provided.
+        inlineAutofillRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        inlineAutofillScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            addView(inlineAutofillRow)
+        }
 
         statusView = TextView(this).apply {
             setTextColor(muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 3f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+
+        clipButton = TextView(this).apply {
+            text = "📋"
+            contentDescription = "Lokale Zwischenablage"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            gravity = Gravity.CENTER
+            background = pillDrawable(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_line), dp(8).toFloat())
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginStart = dp(4) }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                panelMode = if (panelMode == PanelMode.CLIPBOARD) PanelMode.KEYBOARD else PanelMode.CLIPBOARD
+                renderPanelMode()
+            }
         }
 
         micButton = TextView(this).apply {
             text = "Mikro"
+            contentDescription = "Lokal diktieren"
             setTextColor(onSignal)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             background = pillDrawable(signal, dp(10).toFloat())
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(11), dp(4), dp(11), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(34)
-            ).apply { marginStart = dp(6) }
-            setOnClickListener { toggleDictation() }
+                dp(32)
+            ).apply { marginStart = dp(5) }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                toggleDictation()
+            }
         }
 
-        strip.addView(slotTyped)
-        strip.addView(slotBest)
-        strip.addView(slotSecond)
-        strip.addView(statusView)
-        strip.addView(micButton)
-        rootLayout.addView(strip)
+        stripContainer.addView(suggestionsGroup)
+        stripContainer.addView(inlineAutofillScroll)
+        stripContainer.addView(statusView)
+        stripContainer.addView(clipButton)
+        stripContainer.addView(micButton)
+        mainColumn.addView(stripContainer)
 
-        keysContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        // Main body slot: holds KeyboardPlaneView (default) or Emoji/Clipboard drawer.
+        bodySlot = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        rootLayout.addView(keysContainer)
-        rebuildKeys()
-        ViewCompat.requestApplyInsets(rootLayout)
-        return rootLayout
+        keyboardPlane = KeyboardPlaneView(this).apply {
+            listener = this@OpenDictateImeService
+            adaptiveTouch = this@OpenDictateImeService.adaptiveTouch
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        applyPreferencesToPlane()
+        bodySlot.addView(keyboardPlane)
+        mainColumn.addView(bodySlot)
+
+        // Dedicated bottom spacer guarantees the bottom row can NEVER clip behind Android 15-17 nav bars.
+        bottomInsetSpacer = View(this).apply {
+            setBackgroundColor(bg)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                fallbackBottomInsetPx()
+            )
+        }
+        mainColumn.addView(bottomInsetSpacer)
+
+        popupOverlay = KeyPopupOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        rootFrame.addView(mainColumn)
+        rootFrame.addView(popupOverlay)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
+            applySafeInsets(insets)
+            insets
+        }
+        rootFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            popupOverlay.planeTopOffsetY = bodySlot.top.toFloat()
+        }
+
+        ViewCompat.requestApplyInsets(rootFrame)
+        return rootFrame
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        if (::rootFrame.isInitialized) {
+            applySafeInsets(ViewCompat.getRootWindowInsets(rootFrame))
+            ViewCompat.requestApplyInsets(rootFrame)
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         allowAutocorrectForField = isAutocorrectAllowed(info)
-        if (keyboardMode == KeyboardMode.EMOJI) {
-            keyboardMode = KeyboardMode.LETTERS
+        inlineAutofillActive = false
+        inlineAutofillRow.removeAllViews()
+        inlineAutofillScroll.visibility = View.GONE
+        suggestionsGroup.visibility = View.VISIBLE
+
+        if (panelMode != PanelMode.KEYBOARD) {
+            panelMode = PanelMode.KEYBOARD
+            emojiSearchActive = false
+            emojiSearchQuery = ""
         }
+        applyPreferencesToPlane()
+        keyboardPlane.isSymbolsMode = false
+        keyboardPlane.enterLabel = resolveEnterLabel(info)
+        renderPanelMode()
+
+        // Single IPC sync per editor start — typing thereafter runs purely against LocalTextBuffer.
+        val before = currentInputConnection?.getTextBeforeCursor(LocalTextBuffer.MAX_LEN, 0)?.toString()
+        localBuffer.syncFromEditor(before)
+        lastSelectionEnd = info?.initialSelEnd ?: -1
         retroactive.clear()
-        updateAutoShift()
-        refreshSuggestions()
-        rebuildKeys()
-    }
 
-    private fun isAutocorrectAllowed(info: EditorInfo?): Boolean {
-        if (info == null) return true
-        val inputType = info.inputType
-        val cls = inputType and InputType.TYPE_MASK_CLASS
-        val variation = inputType and InputType.TYPE_MASK_VARIATION
-        val flags = inputType and InputType.TYPE_MASK_FLAGS
-        if (cls != InputType.TYPE_CLASS_TEXT) return false
-        if ((flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0) return false
-        return when (variation) {
-            InputType.TYPE_TEXT_VARIATION_PASSWORD,
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-            InputType.TYPE_TEXT_VARIATION_URI,
-            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
-            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS -> false
-            else -> true
+        updateAutoShiftFromBuffer()
+        scheduleSuggestions()
+        if (::rootFrame.isInitialized) {
+            applySafeInsets(ViewCompat.getRootWindowInsets(rootFrame))
+            ViewCompat.requestApplyInsets(rootFrame)
         }
     }
 
-    private fun rebuildKeys() {
-        keysContainer.removeAllViews()
-        letterKeyViews.clear()
-        shiftKeyView = null
-        if (keyboardMode == KeyboardMode.EMOJI) {
-            buildEmojiPanel()
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        // Resync shadow buffer only when the cursor jumped externally (e.g. user tapped inside text).
+        if (lastSelectionEnd >= 0 && abs(newSelEnd - lastSelectionEnd) > 2) {
+            val before = currentInputConnection?.getTextBeforeCursor(LocalTextBuffer.MAX_LEN, 0)?.toString()
+            localBuffer.syncFromEditor(before)
+            retroactive.clear()
+            updateAutoShiftFromBuffer()
+            scheduleSuggestions()
+        }
+        lastSelectionEnd = newSelEnd
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::rootFrame.isInitialized) {
+            applySafeInsets(ViewCompat.getRootWindowInsets(rootFrame))
+            ViewCompat.requestApplyInsets(rootFrame)
+        }
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        if (::keyboardPlane.isInitialized) {
+            keyboardPlane.cancelAllGestures()
+        }
+        if (adaptiveSaveCounter > 0) {
+            prefs.saveAdaptiveTouchData(adaptiveTouch.serialize())
+            adaptiveSaveCounter = 0
+        }
+    }
+
+    // MARK: Android 11+ Inline Autofill (Password managers & SMS OTP codes)
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
+        val minSize = Size(dp(72), dp(32))
+        val maxSize = Size(dp(220), dp(38))
+        val spec = InlinePresentationSpec.Builder(minSize, maxSize).build()
+        return InlineSuggestionsRequest.Builder(listOf(spec))
+            .setMaxSuggestionCount(4)
+            .build()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        val suggestions = response.inlineSuggestions
+        if (suggestions.isEmpty()) {
+            inlineAutofillActive = false
+            inlineAutofillRow.removeAllViews()
+            inlineAutofillScroll.visibility = View.GONE
+            if (statusView.visibility != View.VISIBLE) {
+                suggestionsGroup.visibility = View.VISIBLE
+            }
+            return false
+        }
+        inlineAutofillRow.removeAllViews()
+        var inflatedCount = 0
+        for (suggestion in suggestions.take(4)) {
+            val size = Size(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+            suggestion.inflate(this, size, mainExecutor) { view ->
+                if (view != null) {
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        dp(34)
+                    ).apply { marginEnd = dp(6) }
+                    inlineAutofillRow.addView(view, lp)
+                    inflatedCount++
+                    inlineAutofillActive = true
+                    suggestionsGroup.visibility = View.GONE
+                    statusView.visibility = View.GONE
+                    inlineAutofillScroll.visibility = View.VISIBLE
+                }
+            }
+        }
+        return true
+    }
+
+    // MARK: Edge-to-Edge Safe Insets (Android 15-17 anti-clipping)
+
+    private fun styleNavigationBar(bgColor: Int) {
+        window?.window?.let { win ->
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = bgColor
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                win.isNavigationBarContrastEnforced = false
+            }
+            val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            WindowInsetsControllerCompat(win, win.decorView).isAppearanceLightNavigationBars = !isNight
+        }
+    }
+
+    private fun applySafeInsets(insets: WindowInsetsCompat?) {
+        if (!::bottomInsetSpacer.isInitialized) return
+        val visibleBars = insets?.getInsets(
+            WindowInsetsCompat.Type.navigationBars() or
+                WindowInsetsCompat.Type.mandatorySystemGestures() or
+                WindowInsetsCompat.Type.displayCutout()
+        )
+        val stableBars = insets?.getInsetsIgnoringVisibility(
+            WindowInsetsCompat.Type.navigationBars()
+        )
+        val leftInset = visibleBars?.left ?: 0
+        val rightInset = visibleBars?.right ?: 0
+        val reportedBottom = max(visibleBars?.bottom ?: 0, stableBars?.bottom ?: 0)
+        val safeBottom = if (reportedBottom > 0) {
+            reportedBottom + dp(6)
+        } else {
+            fallbackBottomInsetPx()
+        }
+
+        mainColumn.setPadding(leftInset, 0, rightInset, 0)
+        if (safeBottom != lastAppliedBottomInsetPx) {
+            lastAppliedBottomInsetPx = safeBottom
+            bottomInsetSpacer.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                safeBottom
+            )
+            bottomInsetSpacer.requestLayout()
+        }
+    }
+
+    private fun fallbackBottomInsetPx(): Int {
+        val resId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        val sysNav = if (resId > 0) resources.getDimensionPixelSize(resId) else dp(24)
+        // Reserve a clean safe margin even when Android 15-17 transiently reports bottom=0 on IME attach.
+        return sysNav.coerceIn(dp(18), dp(48))
+    }
+
+    // MARK: KeyboardPlaneView.Listener (Zero-IPC fast path)
+
+    override fun onCharacter(text: String, keyChar: Char?, offsetDx: Float, offsetDy: Float) {
+        if (emojiSearchActive) {
+            emojiSearchQuery += text.lowercase()
+            renderPanelMode()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        retroJob?.cancel()
+        retroactive.clearUndo()
+        clearInlineAutofill()
+
+        ic.commitText(text, 1)
+        localBuffer.append(text)
+        if (lastSelectionEnd >= 0) lastSelectionEnd += text.length
+
+        if (allowAutocorrectForField && prefs.adaptiveTouchEnabled && keyChar != null) {
+            adaptiveTouch.record(keyChar, offsetDx, offsetDy)
+            adaptiveSaveCounter++
+            if (adaptiveSaveCounter >= 25) {
+                prefs.saveAdaptiveTouchData(adaptiveTouch.serialize())
+                adaptiveSaveCounter = 0
+            }
+        }
+
+        if (shiftState == ShiftState.ONCE) {
+            shiftState = ShiftState.OFF
+            syncShiftVisual()
+        }
+        scheduleSuggestions()
+    }
+
+    override fun onPunctuation(mark: String) {
+        if (emojiSearchActive) {
+            emojiSearchQuery += mark
+            renderPanelMode()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        retroJob?.cancel()
+        retroactive.clearUndo()
+        clearInlineAutofill()
+
+        if (localBuffer.shouldAttachPunctuation(mark)) {
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText("$mark ", 1)
+            localBuffer.replaceTrailing(1, "$mark ")
+            if (lastSelectionEnd >= 0) lastSelectionEnd += mark.length
+        } else {
+            ic.commitText(mark, 1)
+            localBuffer.append(mark)
+            if (lastSelectionEnd >= 0) lastSelectionEnd += mark.length
+        }
+
+        if (mark in setOf(".", "!", "?")) {
+            updateAutoShiftFromBuffer()
+        }
+        scheduleSuggestions()
+    }
+
+    override fun onSpace() {
+        if (emojiSearchActive) {
+            emojiSearchQuery += " "
+            renderPanelMode()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        suggestionJob?.cancel()
+        retroJob?.cancel()
+        clearInlineAutofill()
+
+        // Double-space -> ". " (Gboard / Apple iOS / Hex standard).
+        if (localBuffer.checkDoubleSpacePeriod(System.currentTimeMillis(), prefs.doubleSpacePeriod)) {
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText(". ", 1)
+            localBuffer.replaceTrailing(1, ". ")
+            if (lastSelectionEnd >= 0) lastSelectionEnd += 1
+            retroactive.clear()
+            updateAutoShiftFromBuffer()
+            scheduleSuggestions()
             return
         }
 
-        val isSymbols = keyboardMode == KeyboardMode.SYMBOLS
-        val rows = if (isSymbols) SYMBOL_ROWS else QWERTZ_ROWS
-        for ((rowIdx, row) in rows.withIndex()) {
-            val rowLayout = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(48)
-                ).apply { topMargin = dp(4) }
+        val before = localBuffer.text
+        val word = AutocorrectEngine.currentWordBefore(before)
+        var committedWord = word
+        val retroCandidates = currentSuggestions.candidatesForRetroactive
+
+        if (allowAutocorrectForField &&
+            !currentSuggestions.isNextWordPrediction &&
+            word.isNotEmpty() &&
+            currentSuggestions.replacesOnSpace
+        ) {
+            val replacement = currentSuggestions.best
+            if (replacement != null && replacement != word) {
+                ic.deleteSurroundingText(word.length, 0)
+                ic.commitText("$replacement ", 1)
+                localBuffer.replaceTrailing(word.length, "$replacement ")
+                localBuffer.recordAutoCorrection(word, replacement)
+                if (lastSelectionEnd >= 0) lastSelectionEnd += (replacement.length - word.length + 1)
+                committedWord = replacement
+            } else {
+                ic.commitText(" ", 1)
+                localBuffer.append(" ")
+                if (lastSelectionEnd >= 0) lastSelectionEnd += 1
             }
-            if (rowIdx == 2) {
-                val shiftView = actionKey(
-                    label = if (isSymbols) "ABC" else when (shiftState) {
-                        ShiftState.OFF -> "⇧"
-                        ShiftState.ONCE -> "⇧"
-                        ShiftState.CAPS -> "⇪"
-                    },
-                    active = !isSymbols && shiftState != ShiftState.OFF,
-                    weight = 1.4f
-                ) { onShiftPressed() }
-                if (!isSymbols) shiftKeyView = shiftView
-                rowLayout.addView(shiftView)
-            }
-            for (ch in row) {
-                val label = if (!isSymbols && shiftState != ShiftState.OFF && ch != "ß") ch.uppercase() else ch
-                lateinit var keyView: TextView
-                keyView = letterKey(label) { commitCharacter(keyView.text.toString()) }
-                if (!isSymbols) letterKeyViews.add(ch to keyView)
-                rowLayout.addView(keyView)
-            }
-            if (rowIdx == 2) {
-                rowLayout.addView(actionKey(label = "⌫", active = false, weight = 1.4f) { onBackspace() })
-            }
-            keysContainer.addView(rowLayout)
+        } else {
+            ic.commitText(" ", 1)
+            localBuffer.append(" ")
+            if (lastSelectionEnd >= 0) lastSelectionEnd += 1
         }
 
-        // Bottom row: 123, Emoji (long-press switches keyboard), ".", Space (cursor drag), ",", Enter.
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(48)
-            ).apply { topMargin = dp(4) }
-        }
-        bottom.addView(actionKey(if (isSymbols) "ABC" else "123", false, 1.3f) {
-            keyboardMode = if (isSymbols) KeyboardMode.LETTERS else KeyboardMode.SYMBOLS
-            rebuildKeys()
-        })
-        bottom.addView(
-            actionKey("😊", false, 1.0f) {
-                selectedEmojiTab = if (emojiRecents.isNotEmpty()) 0 else 1
-                keyboardMode = KeyboardMode.EMOJI
-                rebuildKeys()
-            }.apply {
-                contentDescription = "Emojis (gedrückt halten für Tastaturwechsel)"
-                setOnLongClickListener {
-                    val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.showInputMethodPicker()
-                    true
+        // Background retroactive t-1 repair (never blocks UI thread!).
+        if (allowAutocorrectForField && committedWord.isNotEmpty()) {
+            val afterCommitSnapshot = localBuffer.text
+            val prefixBefore = before.dropLast(word.length)
+            retroJob = scope.launch(Dispatchers.Default) {
+                val repair = retroactive.evaluate(afterCommitSnapshot, committedWord, trailingSeparator = " ")
+                if (repair != null) {
+                    withContext(Dispatchers.Main) {
+                        val liveIc = currentInputConnection ?: return@withContext
+                        if (localBuffer.text.endsWith(repair.undo.restoreText)) {
+                            liveIc.deleteSurroundingText(repair.deleteChars, 0)
+                            liveIc.commitText(repair.replacement, 1)
+                            localBuffer.replaceTrailing(repair.deleteChars, repair.replacement)
+                            if (lastSelectionEnd >= 0) {
+                                lastSelectionEnd += (repair.replacement.length - repair.deleteChars)
+                            }
+                        }
+                    }
+                } else {
+                    retroactive.recordCommittedWord(prefixBefore, committedWord, retroCandidates)
                 }
             }
-        )
-        bottom.addView(letterKey(".", 0.9f) { commitPunctuation(".") })
-        bottom.addView(spaceKey(4.4f))
-        bottom.addView(letterKey(",", 0.9f) { commitPunctuation(",") })
-        bottom.addView(actionKey("↵", active = true, weight = 1.5f) { onEnterPressed() })
-        keysContainer.addView(bottom)
+        } else {
+            retroactive.clear()
+        }
+
+        updateAutoShiftFromBuffer()
+        scheduleSuggestions()
     }
 
-    private fun updateLetterKeyCase() {
-        if (keyboardMode != KeyboardMode.LETTERS || letterKeyViews.isEmpty()) return
-        val upper = shiftState != ShiftState.OFF
-        for ((baseChar, tv) in letterKeyViews) {
-            val wanted = if (upper && baseChar != "ß") baseChar.uppercase() else baseChar
-            if (tv.text.toString() != wanted) {
-                tv.text = wanted
+    override fun onCursorMove(steps: Int) {
+        val ic = currentInputConnection ?: return
+        val keyCode = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+        repeat(abs(steps)) {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        }
+        // Resync buffer lazily after cursor slide.
+        val before = ic.getTextBeforeCursor(LocalTextBuffer.MAX_LEN, 0)?.toString()
+        localBuffer.syncFromEditor(before)
+        retroactive.clear()
+    }
+
+    override fun onBackspaceChar() {
+        if (emojiSearchActive) {
+            if (emojiSearchQuery.isNotEmpty()) {
+                emojiSearchQuery = emojiSearchQuery.dropLast(1)
+                renderPanelMode()
+            } else {
+                emojiSearchActive = false
+                renderPanelMode()
+            }
+            return
+        }
+        val ic = currentInputConnection ?: return
+        retroJob?.cancel()
+
+        // 1. Undo an immediate Space-triggered autocorrection in one tap.
+        val forwardUndo = localBuffer.consumeAutoCorrectionUndo()
+        if (forwardUndo != null) {
+            val delLen = forwardUndo.replacementWithSpace.length
+            ic.deleteSurroundingText(delLen, 0)
+            ic.commitText(forwardUndo.original, 1)
+            localBuffer.replaceTrailing(delLen, forwardUndo.original)
+            autocorrect.rememberOwnWord(forwardUndo.original)
+            prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
+            if (lastSelectionEnd >= 0) lastSelectionEnd += (forwardUndo.original.length - delLen)
+            updateAutoShiftFromBuffer()
+            scheduleSuggestions()
+            return
+        }
+
+        // 2. Undo a retroactive t-1 repair in one tap.
+        val retroUndo = retroactive.consumeUndoIfApplicable(localBuffer.text)
+        if (retroUndo != null) {
+            ic.deleteSurroundingText(retroUndo.deleteCountOnUndo, 0)
+            ic.commitText(retroUndo.restoreText, 1)
+            localBuffer.replaceTrailing(retroUndo.deleteCountOnUndo, retroUndo.restoreText)
+            if (lastSelectionEnd >= 0) {
+                lastSelectionEnd += (retroUndo.restoreText.length - retroUndo.deleteCountOnUndo)
+            }
+            scheduleSuggestions()
+            return
+        }
+
+        // 3. Grapheme-safe single delete (handles multi-codepoint emojis cleanly).
+        if (localBuffer.text.isEmpty()) {
+            // Buffer empty (e.g. text existed before initial window): sync once or send DEL.
+            val before = ic.getTextBeforeCursor(32, 0)?.toString().orEmpty()
+            if (before.isEmpty()) {
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+                return
+            }
+            localBuffer.syncFromEditor(before)
+        }
+        val deleteCount = EmojiCatalog.lastGraphemeLength(localBuffer.text)
+        ic.deleteSurroundingText(deleteCount, 0)
+        localBuffer.deleteLast(deleteCount)
+        if (lastSelectionEnd >= 0) lastSelectionEnd = max(0, lastSelectionEnd - deleteCount)
+        updateAutoShiftFromBuffer()
+        scheduleSuggestions()
+    }
+
+    override fun onBackspaceWord() {
+        if (emojiSearchActive) {
+            emojiSearchQuery = ""
+            renderPanelMode()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        retroJob?.cancel()
+        localBuffer.clearAutoCorrectionUndo()
+        retroactive.clear()
+
+        if (localBuffer.text.isEmpty()) {
+            val before = ic.getTextBeforeCursor(80, 0)?.toString().orEmpty()
+            localBuffer.syncFromEditor(before)
+        }
+        val count = localBuffer.charsToDeletePreviousWord()
+        if (count > 0) {
+            ic.deleteSurroundingText(count, 0)
+            localBuffer.deleteLast(count)
+            if (lastSelectionEnd >= 0) lastSelectionEnd = max(0, lastSelectionEnd - count)
+            updateAutoShiftFromBuffer()
+            scheduleSuggestions()
+        }
+    }
+
+    override fun onShift() {
+        if (keyboardPlane.isSymbolsMode) {
+            keyboardPlane.isSymbolsMode = false
+            syncShiftVisual()
+            return
+        }
+        val now = System.currentTimeMillis()
+        shiftState = when (shiftState) {
+            ShiftState.OFF -> ShiftState.ONCE
+            ShiftState.ONCE -> if (now - lastShiftTapMs < 350L) ShiftState.CAPS else ShiftState.OFF
+            ShiftState.CAPS -> ShiftState.OFF
+        }
+        lastShiftTapMs = now
+        syncShiftVisual()
+    }
+
+    override fun onModeSwitch() {
+        keyboardPlane.isSymbolsMode = !keyboardPlane.isSymbolsMode
+        syncShiftVisual()
+    }
+
+    override fun onEmojiTap() {
+        selectedEmojiTab = if (emojiRecents.isNotEmpty()) 0 else 1
+        emojiSearchActive = false
+        emojiSearchQuery = ""
+        panelMode = PanelMode.EMOJI
+        renderPanelMode()
+    }
+
+    override fun onEmojiLongPress() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showInputMethodPicker()
+    }
+
+    override fun onEnter() {
+        if (emojiSearchActive) {
+            emojiSearchActive = false
+            renderPanelMode()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        retroJob?.cancel()
+        retroactive.clear()
+        val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+        val multiLine = (currentInputEditorInfo?.inputType?.and(InputType.TYPE_TEXT_FLAG_MULTI_LINE) ?: 0) != 0
+        if (!multiLine && action in ACTION_ENTER_CODES) {
+            ic.performEditorAction(action)
+            localBuffer.clear()
+        } else {
+            ic.commitText("\n", 1)
+            localBuffer.append("\n")
+            if (lastSelectionEnd >= 0) lastSelectionEnd += 1
+        }
+        updateAutoShiftFromBuffer()
+        scheduleSuggestions()
+    }
+
+    override fun onSwipeCompleted(points: List<SwipeDecoder.TracePoint>) {
+        if (!allowAutocorrectForField || !prefs.swipeTypingEnabled) return
+        val ic = currentInputConnection ?: return
+        val before = localBuffer.text
+        val prevWord = AutocorrectEngine.previousWordBefore(before)
+            ?: AutocorrectEngine.currentWordBefore(before).takeIf { it.isNotEmpty() }
+
+        scope.launch(Dispatchers.Default) {
+            val decoded = swipeDecoder.decode(points, previousWord = prevWord, maxResults = 3)
+            val top = decoded.firstOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                val liveIc = currentInputConnection ?: return@withContext
+                val cased = if (shiftState != ShiftState.OFF && top.first().isLowerCase()) {
+                    top.first().uppercaseChar() + top.substring(1)
+                } else {
+                    top
+                }
+                val needsLeadingSpace = localBuffer.text.isNotEmpty() &&
+                    !localBuffer.text.endsWith(" ") &&
+                    !localBuffer.text.endsWith("\n") &&
+                    !localBuffer.text.endsWith("(") &&
+                    !localBuffer.text.endsWith("\"")
+                val insertion = if (needsLeadingSpace) " $cased" else cased
+                liveIc.commitText(insertion, 1)
+                localBuffer.append(insertion)
+                if (lastSelectionEnd >= 0) lastSelectionEnd += insertion.length
+                if (shiftState == ShiftState.ONCE) {
+                    shiftState = ShiftState.OFF
+                    syncShiftVisual()
+                }
+                currentSuggestions = Suggestions(
+                    typed = cased,
+                    best = decoded.getOrNull(1),
+                    second = decoded.getOrNull(2),
+                    replacesOnSpace = false
+                )
+                renderSuggestionChips(currentSuggestions)
             }
         }
-        shiftKeyView?.let { sv ->
-            sv.text = if (shiftState == ShiftState.CAPS) "⇪" else "⇧"
-            val active = shiftState != ShiftState.OFF
-            sv.setTextColor(ContextCompat.getColor(this, if (active) R.color.od_on_signal else R.color.od_ink))
-            sv.background = pillDrawable(
-                ContextCompat.getColor(this, if (active) R.color.od_signal else R.color.od_line),
-                dp(6).toFloat()
-            )
+    }
+
+    override fun onOneHandedChange(mode: KeyboardPreferences.OneHandedMode) {
+        prefs.oneHandedMode = mode
+        keyboardPlane.oneHandedMode = mode
+    }
+
+    override fun onPopupStateChanged(popup: KeyboardPlaneView.PopupState?) {
+        if (::popupOverlay.isInitialized) {
+            popupOverlay.planeTopOffsetY = bodySlot.top.toFloat()
+            popupOverlay.popupState = popup
         }
     }
 
-    private fun buildEmojiPanel() {
-        val emojis = if (selectedEmojiTab == 0) {
-            emojiRecents
+    // MARK: Suggestions (100% off UI main thread)
+
+    private fun scheduleSuggestions() {
+        suggestionJob?.cancel()
+        val before = localBuffer.text
+        val word = AutocorrectEngine.currentWordBefore(before)
+        val prev = AutocorrectEngine.previousWordBefore(before)
+        val leftContext = before.dropLast(word.length)
+        val allow = allowAutocorrectForField
+
+        // If user just copied text and isn't typing a word, surface a 1-tap paste chip cleanly.
+        val recentClip = if (prefs.clipboardStripEnabled && word.isEmpty()) clipboardStore.justCopied() else null
+
+        suggestionJob = scope.launch(Dispatchers.Default) {
+            val fast = autocorrect.suggestions(
+                word = word,
+                previousWord = prev,
+                leftContext = leftContext,
+                allowAutocorrect = allow,
+                useNeuralLm = false
+            )
+            withContext(Dispatchers.Main) {
+                if (localBuffer.text != before) return@withContext
+                currentSuggestions = fast
+                renderSuggestionChips(fast, recentClip)
+            }
+
+            // Debounced top-3 neural LM refinement on background worker once typing pauses briefly.
+            if (allow && !fast.isNextWordPrediction && typingLm?.isReady == true &&
+                word.length >= 2 && leftContext.isNotBlank() && fast.best != null
+            ) {
+                delay(LM_DEBOUNCE_MS)
+                val refined = autocorrect.suggestions(
+                    word = word,
+                    previousWord = prev,
+                    leftContext = leftContext,
+                    allowAutocorrect = true,
+                    useNeuralLm = true
+                )
+                withContext(Dispatchers.Main) {
+                    if (AutocorrectEngine.currentWordBefore(localBuffer.text) == word) {
+                        currentSuggestions = refined
+                        renderSuggestionChips(refined, recentClip = null)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderSuggestionChips(
+        suggestions: Suggestions,
+        recentClip: LocalClipboardStore.ClipEntry? = null
+    ) {
+        if (recentClip != null && suggestions.typed.isEmpty()) {
+            val preview = recentClip.text.replace('\n', ' ').take(24)
+            slotTyped.text = ""
+            slotBest.text = "📋 $preview"
+            slotBest.tag = recentClip.text
+            slotSecond.text = ""
+            return
+        }
+        slotBest.tag = null
+        if (suggestions.isNextWordPrediction) {
+            slotTyped.text = suggestions.typed
+            slotBest.text = suggestions.best.orEmpty()
+            slotSecond.text = suggestions.second.orEmpty()
         } else {
-            emojiCategories.getOrElse(selectedEmojiTab - 1) { emptyList() }
+            slotTyped.text = if (suggestions.typed.isNotEmpty()) "„${suggestions.typed}“" else ""
+            slotBest.text = suggestions.best.orEmpty()
+            slotSecond.text = suggestions.second.orEmpty()
+        }
+    }
+
+    private fun onSuggestionSlotClicked(slotIndex: Int) {
+        // Check 1-tap recent clipboard chip first.
+        if (slotIndex == 1 && slotBest.tag is String) {
+            val clipText = slotBest.tag as String
+            pasteText(clipText)
+            slotBest.tag = null
+            return
+        }
+        val chosen = when (slotIndex) {
+            0 -> currentSuggestions.typed
+            1 -> currentSuggestions.best
+            else -> currentSuggestions.second
+        }?.takeIf { it.isNotEmpty() } ?: return
+
+        applySuggestion(
+            chosen = chosen,
+            rememberOwn = (slotIndex == 0 && !currentSuggestions.isNextWordPrediction),
+            isNextWord = currentSuggestions.isNextWordPrediction
+        )
+    }
+
+    private fun onSuggestionSlotLongClicked(slotIndex: Int): Boolean {
+        if (slotIndex == 0 && !currentSuggestions.isNextWordPrediction) return false
+        val target = when (slotIndex) {
+            0 -> currentSuggestions.typed
+            1 -> currentSuggestions.best
+            else -> currentSuggestions.second
+        }?.takeIf { it.length >= 2 } ?: return false
+        if (slotBest.tag is String) return false
+
+        autocorrect.blockWord(target)
+        prefs.saveBlockedWords(autocorrect.blockedWordsSnapshot())
+        rootFrame.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        showTransientStatus("„$target“ wird nicht mehr vorgeschlagen.")
+        scheduleSuggestions()
+        return true
+    }
+
+    private fun applySuggestion(chosen: String, rememberOwn: Boolean = false, isNextWord: Boolean = false) {
+        val ic = currentInputConnection ?: return
+        retroJob?.cancel()
+        clearInlineAutofill()
+
+        if (isNextWord) {
+            ic.commitText("$chosen ", 1)
+            localBuffer.append("$chosen ")
+            localBuffer.markSpaceInsertedBySuggestion()
+            if (lastSelectionEnd >= 0) lastSelectionEnd += chosen.length + 1
+        } else {
+            val word = AutocorrectEngine.currentWordBefore(localBuffer.text)
+            if (word.isEmpty()) return
+            if (rememberOwn) {
+                autocorrect.rememberOwnWord(chosen)
+                prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
+            }
+            ic.deleteSurroundingText(word.length, 0)
+            ic.commitText("$chosen ", 1)
+            localBuffer.replaceTrailing(word.length, "$chosen ")
+            localBuffer.markSpaceInsertedBySuggestion()
+            if (lastSelectionEnd >= 0) lastSelectionEnd += (chosen.length - word.length + 1)
+        }
+        retroactive.clear()
+        updateAutoShiftFromBuffer()
+        scheduleSuggestions()
+    }
+
+    // MARK: Panels (Keyboard / Emoji with search / Local Clipboard Drawer)
+
+    private fun renderPanelMode() {
+        bodySlot.removeAllViews()
+        when (panelMode) {
+            PanelMode.KEYBOARD -> {
+                bodySlot.addView(keyboardPlane)
+            }
+            PanelMode.EMOJI -> {
+                bodySlot.addView(buildEmojiDrawer())
+            }
+            PanelMode.CLIPBOARD -> {
+                bodySlot.addView(buildClipboardDrawer())
+            }
+        }
+    }
+
+    private fun buildEmojiDrawer(): View {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // Top search bar inside emoji drawer (German & English keywords).
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(4), dp(6), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(36)
+            )
+        }
+        val searchDisplay = TextView(this).apply {
+            text = when {
+                emojiSearchQuery.isNotEmpty() -> "🔍 $emojiSearchQuery"
+                emojiSearchActive -> "🔍 Tippe Stichwort (z. B. feuer, danke, kaffee) …"
+                else -> "🔍 Emoji suchen (z. B. feuer, herz, kaffee)"
+            }
+            setTextColor(
+                ContextCompat.getColor(
+                    this@OpenDictateImeService,
+                    if (emojiSearchQuery.isNotEmpty()) R.color.od_ink else R.color.od_ink_muted
+                )
+            )
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, dp(10), 0)
+            background = pillDrawable(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_surface), dp(8).toFloat())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener {
+                emojiSearchActive = !emojiSearchActive
+                if (!emojiSearchActive) emojiSearchQuery = ""
+                renderPanelMode()
+            }
+        }
+        searchRow.addView(searchDisplay)
+
+        // Quick German search filter chips when search is toggled open.
+        if (emojiSearchQuery.isNotEmpty()) {
+            searchRow.addView(
+                TextView(this).apply {
+                    text = "✕"
+                    setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(dp(34), LinearLayout.LayoutParams.MATCH_PARENT)
+                    setOnClickListener {
+                        emojiSearchQuery = ""
+                        renderPanelMode()
+                    }
+                }
+            )
+        }
+        container.addView(searchRow)
+
+        val emojis = when {
+            emojiSearchQuery.isNotEmpty() -> EmojiCatalog.search(emojiSearchQuery, limit = 32)
+            selectedEmojiTab == 0 -> emojiRecents
+            else -> emojiCategories.getOrElse(selectedEmojiTab - 1) { emptyList() }
+        }
+
+        // If searching via keyboard, show compact matching emoji strip + QWERTZ keyboard right underneath!
+        if (emojiSearchActive) {
+            val resultStrip = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
+            }
+            val resultRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), 0, dp(6), 0)
+            }
+            val list = if (emojis.isEmpty()) listOf("😀", "😂", "❤️", "👍", "🔥", "🙏", "🎉", "☕️") else emojis
+            for (emoji in list) {
+                resultRow.addView(
+                    TextView(this).apply {
+                        text = emoji
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                        gravity = Gravity.CENTER
+                        layoutParams = LinearLayout.LayoutParams(dp(44), dp(40))
+                        setOnClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            commitEmoji(emoji)
+                        }
+                    }
+                )
+            }
+            resultStrip.addView(resultRow)
+            container.addView(resultStrip)
+            container.addView(keyboardPlane)
+            return container
         }
 
         val gridContent = LinearLayout(this).apply {
@@ -384,7 +1193,7 @@ class OpenDictateImeService : InputMethodService() {
                     setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink_muted))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                     gravity = Gravity.CENTER
-                    setPadding(dp(12), dp(40), dp(12), dp(12))
+                    setPadding(dp(12), dp(36), dp(12), dp(12))
                 }
             )
         } else {
@@ -393,31 +1202,27 @@ class OpenDictateImeService : InputMethodService() {
                 val rowLayout = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        dp(42)
-                    )
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
                 }
                 for (emoji in chunk) {
                     rowLayout.addView(
                         TextView(this).apply {
                             text = emoji
                             contentDescription = emoji
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
                             gravity = Gravity.CENTER
                             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-                            attachTapHaptic(this)
-                            setOnClickListener { commitEmoji(emoji) }
+                            setOnClickListener {
+                                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                commitEmoji(emoji)
+                            }
                         }
                     )
                 }
-                // Fill partial last row so cells stay aligned on the left.
                 repeat(cols - chunk.size) {
-                    rowLayout.addView(
-                        View(this).apply {
-                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-                        }
-                    )
+                    rowLayout.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                    })
                 }
                 gridContent.addView(rowLayout)
             }
@@ -425,22 +1230,15 @@ class OpenDictateImeService : InputMethodService() {
 
         val scroller = ScrollView(this).apply {
             isVerticalScrollBarEnabled = true
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(122)
-            ).apply { topMargin = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(120))
             addView(gridContent)
         }
-        keysContainer.addView(scroller)
+        container.addView(scroller)
 
-        // Category selector bar matching iOS EmojiPanel: Recents + 8 Unicode categories.
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(34)
-            ).apply { topMargin = dp(2) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32))
         }
         val activeBg = ContextCompat.getColor(this, R.color.od_signal)
         EmojiCatalog.TAB_ICONS.forEachIndexed { idx, icon ->
@@ -449,254 +1247,178 @@ class OpenDictateImeService : InputMethodService() {
                 TextView(this).apply {
                     text = icon
                     contentDescription = EmojiCatalog.TAB_LABELS_DE[idx]
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                     gravity = Gravity.CENTER
                     background = if (isActive) pillDrawable(activeBg, dp(6).toFloat()) else null
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                        setMargins(dp(1), 0, dp(1), 0)
-                    }
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
                     setOnClickListener {
                         if (selectedEmojiTab != idx) {
                             selectedEmojiTab = idx
-                            rebuildKeys()
+                            renderPanelMode()
                         }
                     }
                 }
             )
         }
-        keysContainer.addView(tabBar)
+        container.addView(tabBar)
 
-        // Bottom row in Emoji mode: ABC, Space, Backspace (grapheme-safe), Enter.
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(48)
-            ).apply { topMargin = dp(4) }
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50))
         }
-        bottom.addView(actionKey("ABC", false, 1.4f) {
-            keyboardMode = KeyboardMode.LETTERS
-            rebuildKeys()
+        bottom.addView(drawerActionKey("ABC", false, 1.5f) {
+            panelMode = PanelMode.KEYBOARD
+            renderPanelMode()
         })
-        bottom.addView(spaceKey(4.8f))
-        bottom.addView(actionKey("⌫", false, 1.5f) { onBackspace() })
-        bottom.addView(actionKey("↵", active = true, weight = 1.5f) { onEnterPressed() })
-        keysContainer.addView(bottom)
+        bottom.addView(drawerActionKey("Leerzeichen", false, 4.2f) { onSpace() })
+        bottom.addView(drawerActionKey("⌫", false, 1.5f) { onBackspaceChar() })
+        bottom.addView(drawerActionKey(keyboardPlane.enterLabel, true, 1.6f) { onEnter() })
+        container.addView(bottom)
+        return container
+    }
+
+    private fun buildClipboardDrawer(): View {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
+        }
+        header.addView(
+            TextView(this).apply {
+                text = "Lokale Zwischenablage (löscht nach 60 Min.)"
+                setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink_muted))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        header.addView(
+            TextView(this).apply {
+                text = "Leeren"
+                setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_signal))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    clipboardStore.clear()
+                    renderPanelMode()
+                }
+            }
+        )
+        container.addView(header)
+
+        val items = clipboardStore.listValid()
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        if (items.isEmpty()) {
+            listLayout.addView(
+                TextView(this).apply {
+                    text = "Noch nichts kopiert. Kopierte Texte erscheinen hier rein lokal."
+                    setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink_muted))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(42), dp(12), dp(42))
+                }
+            )
+        } else {
+            val surface = ContextCompat.getColor(this, R.color.od_surface)
+            val ink = ContextCompat.getColor(this, R.color.od_ink)
+            for (entry in items) {
+                listLayout.addView(
+                    TextView(this).apply {
+                        text = entry.text.replace('\n', ' ').take(120)
+                        setTextColor(ink)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        maxLines = 2
+                        background = pillDrawable(surface, dp(8).toFloat())
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
+                        setOnClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            pasteText(entry.text)
+                            panelMode = PanelMode.KEYBOARD
+                            renderPanelMode()
+                        }
+                    }
+                )
+            }
+        }
+        val scroller = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(148))
+            addView(listLayout)
+        }
+        container.addView(scroller)
+
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
+        }
+        bottom.addView(drawerActionKey("Zurück zu ABC", true, 1f) {
+            panelMode = PanelMode.KEYBOARD
+            renderPanelMode()
+        })
+        container.addView(bottom)
+        return container
     }
 
     private fun commitEmoji(emoji: String) {
         val ic = currentInputConnection ?: return
         retroactive.clearUndo()
         ic.commitText(emoji, 1)
+        localBuffer.append(emoji)
+        if (lastSelectionEnd >= 0) lastSelectionEnd += emoji.length
         emojiRecents = EmojiCatalog.recordRecent(emojiRecents, emoji)
         getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE)
             .edit()
             .putString(KEY_EMOJI_RECENTS, EmojiCatalog.serializeRecents(emojiRecents))
             .apply()
-        refreshSuggestions()
     }
 
-    private fun onShiftPressed() {
-        if (keyboardMode == KeyboardMode.SYMBOLS) {
-            keyboardMode = KeyboardMode.LETTERS
-            rebuildKeys()
-            return
-        }
-        val now = System.currentTimeMillis()
-        shiftState = when (shiftState) {
-            ShiftState.OFF -> ShiftState.ONCE
-            ShiftState.ONCE -> if (now - lastShiftTapMs < 350L) ShiftState.CAPS else ShiftState.OFF
-            ShiftState.CAPS -> ShiftState.OFF
-        }
-        lastShiftTapMs = now
-        updateLetterKeyCase()
-    }
-
-    private fun commitCharacter(ch: String) {
+    private fun pasteText(text: String) {
         val ic = currentInputConnection ?: return
-        retroJob?.cancel()
-        retroactive.clearUndo()
-        ic.commitText(ch, 1)
-        if (shiftState == ShiftState.ONCE) {
-            shiftState = ShiftState.OFF
-            updateLetterKeyCase()
-        }
-        refreshSuggestions()
+        retroactive.clear()
+        ic.commitText(text, 1)
+        localBuffer.append(text)
+        if (lastSelectionEnd >= 0) lastSelectionEnd += text.length
+        updateAutoShiftFromBuffer()
+        scheduleSuggestions()
     }
 
-    private fun commitSpace() {
-        val ic = currentInputConnection ?: return
-        suggestionJob?.cancel()
-        retroJob?.cancel()
-        val before = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
-        val word = AutocorrectEngine.currentWordBefore(before)
-
-        var committedWord = word
-        val retroCandidates = currentSuggestions.candidatesForRetroactive
-
-        if (allowAutocorrectForField && word.isNotEmpty() && currentSuggestions.replacesOnSpace) {
-            val replacement = currentSuggestions.best
-            if (replacement != null && replacement != word) {
-                ic.deleteSurroundingText(word.length, 0)
-                ic.commitText("$replacement ", 1)
-                committedWord = replacement
+    private fun captureClipboardItem() {
+        if (!prefs.clipboardStripEnabled) return
+        val cm = clipboardManager ?: return
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
+        if (clip.itemCount <= 0) return
+        val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
+        } else {
+            false
+        }
+        val text = clip.getItemAt(0)?.coerceToText(this)?.toString()
+        clipboardStore.record(text, isSensitive = isSensitive)
+        if (::bodySlot.isInitialized) {
+            if (panelMode == PanelMode.CLIPBOARD) {
+                renderPanelMode()
             } else {
-                ic.commitText(" ", 1)
-            }
-        } else {
-            ic.commitText(" ", 1)
-        }
-
-        // Run retroactive t-1 repair off the UI main thread so Space never lags.
-        if (allowAutocorrectForField && committedWord.isNotEmpty()) {
-            val afterCommit = ic.getTextBeforeCursor(180, 0)?.toString().orEmpty()
-            val prefixBefore = before.dropLast(word.length)
-            retroJob = scope.launch(Dispatchers.Default) {
-                val repair = retroactive.evaluate(afterCommit, committedWord, trailingSeparator = " ")
-                if (repair != null) {
-                    withContext(Dispatchers.Main) {
-                        val liveIc = currentInputConnection ?: return@withContext
-                        val liveBefore = liveIc.getTextBeforeCursor(180, 0)?.toString().orEmpty()
-                        if (liveBefore.endsWith(repair.undo.restoreText)) {
-                            liveIc.deleteSurroundingText(repair.deleteChars, 0)
-                            liveIc.commitText(repair.replacement, 1)
-                        }
-                    }
-                } else {
-                    retroactive.recordCommittedWord(prefixBefore, committedWord, retroCandidates)
-                }
-            }
-        } else {
-            retroactive.clear()
-        }
-
-        updateAutoShift()
-        updateLetterKeyCase()
-        refreshSuggestions()
-    }
-
-    private fun commitPunctuation(mark: String) {
-        val ic = currentInputConnection ?: return
-        retroJob?.cancel()
-        retroactive.clearUndo()
-        ic.commitText(mark, 1)
-        if (mark == ".") {
-            updateAutoShift()
-            updateLetterKeyCase()
-        }
-        refreshSuggestions()
-    }
-
-    private fun onBackspace() {
-        val ic = currentInputConnection ?: return
-        retroJob?.cancel()
-        val before = ic.getTextBeforeCursor(180, 0)?.toString().orEmpty()
-        val undo = retroactive.consumeUndoIfApplicable(before)
-        if (undo != null) {
-            ic.deleteSurroundingText(undo.deleteCountOnUndo, 0)
-            ic.commitText(undo.restoreText, 1)
-            refreshSuggestions()
-            return
-        }
-        val deleteCount = EmojiCatalog.lastGraphemeLength(before)
-        ic.deleteSurroundingText(deleteCount, 0)
-        updateAutoShift()
-        updateLetterKeyCase()
-        refreshSuggestions()
-    }
-
-    private fun onEnterPressed() {
-        val ic = currentInputConnection ?: return
-        retroJob?.cancel()
-        retroactive.clear()
-        val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
-        val multiLine = (currentInputEditorInfo?.inputType?.and(InputType.TYPE_TEXT_FLAG_MULTI_LINE) ?: 0) != 0
-        if (!multiLine && action in listOf(
-                EditorInfo.IME_ACTION_SEND,
-                EditorInfo.IME_ACTION_SEARCH,
-                EditorInfo.IME_ACTION_GO,
-                EditorInfo.IME_ACTION_DONE,
-                EditorInfo.IME_ACTION_NEXT
-            )
-        ) {
-            ic.performEditorAction(action)
-        } else {
-            ic.commitText("\n", 1)
-        }
-        updateAutoShift()
-        updateLetterKeyCase()
-        refreshSuggestions()
-    }
-
-    private fun applySuggestion(chosen: String, rememberOwn: Boolean = false) {
-        val ic = currentInputConnection ?: return
-        retroJob?.cancel()
-        val before = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
-        val word = AutocorrectEngine.currentWordBefore(before)
-        if (word.isEmpty()) return
-        if (rememberOwn) autocorrect.rememberOwnWord(chosen)
-        ic.deleteSurroundingText(word.length, 0)
-        ic.commitText("$chosen ", 1)
-        retroactive.clear()
-        updateAutoShift()
-        updateLetterKeyCase()
-        refreshSuggestions()
-    }
-
-    private fun refreshSuggestions() {
-        suggestionJob?.cancel()
-        val before = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
-        val word = AutocorrectEngine.currentWordBefore(before)
-        val prev = AutocorrectEngine.previousWordBefore(before)
-        val leftContext = before.dropLast(word.length)
-
-        // Instant (< 1 ms) Wortschatz + QWERTZ ranking on the UI thread — never blocks touch/haptics.
-        currentSuggestions = autocorrect.suggestions(
-            word = word,
-            previousWord = prev,
-            leftContext = leftContext,
-            allowAutocorrect = allowAutocorrectForField,
-            useNeuralLm = false
-        )
-        renderSuggestionChips(currentSuggestions)
-
-        // Debounced top-3 neural LM refinement on a background worker once typing pauses briefly.
-        if (allowAutocorrectForField && typingLm?.isReady == true &&
-            word.length >= 2 && leftContext.isNotBlank() && currentSuggestions.best != null
-        ) {
-            suggestionJob = scope.launch(Dispatchers.Default) {
-                delay(LM_DEBOUNCE_MS)
-                val refined = autocorrect.suggestions(
-                    word = word,
-                    previousWord = prev,
-                    leftContext = leftContext,
-                    allowAutocorrect = true,
-                    useNeuralLm = true
-                )
-                withContext(Dispatchers.Main) {
-                    val liveBefore = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
-                    if (AutocorrectEngine.currentWordBefore(liveBefore) == word) {
-                        currentSuggestions = refined
-                        renderSuggestionChips(refined)
-                    }
-                }
+                scheduleSuggestions()
             }
         }
-    }
-
-    private fun renderSuggestionChips(suggestions: Suggestions) {
-        slotTyped.text = if (suggestions.typed.isNotEmpty()) "„${suggestions.typed}“" else ""
-        slotBest.text = suggestions.best.orEmpty()
-        slotSecond.text = suggestions.second.orEmpty()
-    }
-
-    private fun updateAutoShift() {
-        if (shiftState == ShiftState.CAPS) return
-        val before = currentInputConnection?.getTextBeforeCursor(4, 0)?.toString().orEmpty()
-        val atStart = before.isEmpty() || before.endsWith("\n") ||
-            before.endsWith(". ") || before.endsWith("! ") || before.endsWith("? ")
-        shiftState = if (atStart) ShiftState.ONCE else ShiftState.OFF
     }
 
     // MARK: Local Parakeet Dictation
@@ -739,24 +1461,33 @@ class OpenDictateImeService : InputMethodService() {
         showStatus("Schreibe lokal …")
 
         val tempWav = File(cacheDir, "dictation_${System.currentTimeMillis()}.wav")
+        val applySpokenPunct = prefs.spokenPunctuationEnabled
+        val applyFillerCleanup = prefs.fillerCleanupEnabled
         scope.launch(Dispatchers.IO) {
             var keepForRecovery = false
             try {
                 val samples = recorder.stopToWav(tempWav)
                 if (samples < 4_000) {
                     keepForRecovery = samples > 0
-                    withContext(Dispatchers.Main) { showStatus("Aufnahme zu kurz.") }
+                    withContext(Dispatchers.Main) { showTransientStatus("Aufnahme zu kurz.") }
                 } else {
                     val engine = parakeet ?: ParakeetOnnxEngine.load(modelManager.speechDir).also { parakeet = it }
-                    val transcript = engine.transcribeWav(tempWav)
-                    if (transcript.isBlank()) {
+                    val rawTranscript = engine.transcribeWav(tempWav)
+                    val formatted = SpokenTextFormatter.format(
+                        raw = rawTranscript,
+                        spokenPunctuation = applySpokenPunct,
+                        removeFillers = applyFillerCleanup
+                    )
+                    if (formatted.isBlank()) {
                         keepForRecovery = true
-                        withContext(Dispatchers.Main) { showStatus("Kein Text erkannt – Aufnahme gesichert.") }
+                        withContext(Dispatchers.Main) { showTransientStatus("Kein Text erkannt – Aufnahme gesichert.") }
                     } else {
                         val delivered = withContext(Dispatchers.Main) {
                             val ic = currentInputConnection
                             if (ic != null) {
-                                ic.commitText("$transcript ", 1)
+                                ic.commitText("$formatted ", 1)
+                                localBuffer.append("$formatted ")
+                                if (lastSelectionEnd >= 0) lastSelectionEnd += formatted.length + 1
                                 true
                             } else {
                                 false
@@ -764,7 +1495,7 @@ class OpenDictateImeService : InputMethodService() {
                         }
                         if (!delivered) {
                             keepForRecovery = true
-                            withContext(Dispatchers.Main) { showStatus("Kein Textfeld aktiv – Aufnahme gesichert.") }
+                            withContext(Dispatchers.Main) { showTransientStatus("Kein Textfeld aktiv – Aufnahme gesichert.") }
                         } else {
                             withContext(Dispatchers.Main) { clearStatus() }
                         }
@@ -772,7 +1503,7 @@ class OpenDictateImeService : InputMethodService() {
                 }
             } catch (_: Exception) {
                 keepForRecovery = tempWav.isFile && tempWav.length() > 44
-                withContext(Dispatchers.Main) { showStatus("Erkennung fehlgeschlagen – Aufnahme gesichert.") }
+                withContext(Dispatchers.Main) { showTransientStatus("Erkennung fehlgeschlagen – Aufnahme gesichert.") }
             } finally {
                 if (keepForRecovery && tempWav.isFile) {
                     val saved = runCatching { recoveryStore.saveCopy(tempWav) }.isSuccess
@@ -788,9 +1519,80 @@ class OpenDictateImeService : InputMethodService() {
                         ContextCompat.getColor(this@OpenDictateImeService, R.color.od_signal),
                         dp(10).toFloat()
                     )
-                    refreshSuggestions()
+                    updateAutoShiftFromBuffer()
+                    scheduleSuggestions()
                 }
             }
+        }
+    }
+
+    // MARK: Helpers
+
+    private fun applyPreferencesToPlane() {
+        if (!::keyboardPlane.isInitialized) return
+        keyboardPlane.showNumberRow = prefs.showNumberRow
+        keyboardPlane.heightScale = prefs.heightPreset.scale
+        keyboardPlane.oneHandedMode = prefs.oneHandedMode
+        keyboardPlane.swipeTypingEnabled = prefs.swipeTypingEnabled
+        if (::clipButton.isInitialized) {
+            clipButton.visibility = if (prefs.clipboardStripEnabled) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun updateAutoShiftFromBuffer() {
+        if (shiftState == ShiftState.CAPS) return
+        shiftState = if (localBuffer.shouldAutoCapitalize()) ShiftState.ONCE else ShiftState.OFF
+        syncShiftVisual()
+    }
+
+    private fun syncShiftVisual() {
+        if (!::keyboardPlane.isInitialized) return
+        keyboardPlane.shiftVisual = when (shiftState) {
+            ShiftState.OFF -> KeyboardPlaneView.ShiftVisual.OFF
+            ShiftState.ONCE -> KeyboardPlaneView.ShiftVisual.ONCE
+            ShiftState.CAPS -> KeyboardPlaneView.ShiftVisual.CAPS
+        }
+    }
+
+    private fun resolveEnterLabel(info: EditorInfo?): String {
+        if (info == null) return "↵"
+        val multiLine = (info.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        if (multiLine) return "↵"
+        return when (info.imeOptions and EditorInfo.IME_MASK_ACTION) {
+            EditorInfo.IME_ACTION_SEND -> "Senden"
+            EditorInfo.IME_ACTION_SEARCH -> "Suchen"
+            EditorInfo.IME_ACTION_GO -> "Los"
+            EditorInfo.IME_ACTION_NEXT -> "Weiter"
+            EditorInfo.IME_ACTION_DONE -> "Fertig"
+            else -> "↵"
+        }
+    }
+
+    private fun isAutocorrectAllowed(info: EditorInfo?): Boolean {
+        if (info == null) return true
+        val inputType = info.inputType
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val flags = inputType and InputType.TYPE_MASK_FLAGS
+        if (cls != InputType.TYPE_CLASS_TEXT) return false
+        if ((flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0) return false
+        return when (variation) {
+            InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS -> false
+            else -> true
+        }
+    }
+
+    private fun clearInlineAutofill() {
+        if (!inlineAutofillActive) return
+        inlineAutofillActive = false
+        inlineAutofillScroll.visibility = View.GONE
+        if (statusView.visibility != View.VISIBLE) {
+            suggestionsGroup.visibility = View.VISIBLE
         }
     }
 
@@ -802,119 +1604,70 @@ class OpenDictateImeService : InputMethodService() {
     }
 
     private fun showStatus(msg: String) {
-        slotTyped.visibility = View.GONE
-        slotBest.visibility = View.GONE
-        slotSecond.visibility = View.GONE
+        statusClearJob?.cancel()
+        suggestionsGroup.visibility = View.GONE
+        inlineAutofillScroll.visibility = View.GONE
         statusView.text = msg
         statusView.visibility = View.VISIBLE
     }
 
-    private fun clearStatus() {
-        statusView.visibility = View.GONE
-        slotTyped.visibility = View.VISIBLE
-        slotBest.visibility = View.VISIBLE
-        slotSecond.visibility = View.VISIBLE
+    private fun showTransientStatus(msg: String) {
+        showStatus(msg)
+        statusClearJob = scope.launch {
+            delay(2_400L)
+            clearStatus()
+        }
     }
 
-    // MARK: View helpers
-
-    private fun stripChip(color: Int, bold: Boolean = false, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            setTextColor(color)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            if (bold) typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            maxLines = 1
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-            setOnClickListener { onClick() }
+    private fun clearStatus() {
+        statusClearJob?.cancel()
+        statusView.visibility = View.GONE
+        if (inlineAutofillActive) {
+            inlineAutofillScroll.visibility = View.VISIBLE
+        } else {
+            suggestionsGroup.visibility = View.VISIBLE
         }
+    }
 
-    private fun letterKey(label: String, weight: Float = 1f, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = label
-            setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            gravity = Gravity.CENTER
-            background = pillDrawable(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_surface), dp(6).toFloat())
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
-                setMargins(dp(2), 0, dp(2), 0)
-            }
-            attachTapHaptic(this)
-            setOnClickListener { onClick() }
+    private fun stripChip(
+        color: Int,
+        bold: Boolean,
+        onClick: () -> Unit,
+        onLongClick: () -> Boolean
+    ): TextView = TextView(this).apply {
+        setTextColor(color)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        maxLines = 1
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            onClick()
         }
+        setOnLongClickListener { onLongClick() }
+    }
 
-    private fun actionKey(label: String, active: Boolean, weight: Float, onClick: () -> Unit): TextView {
-        val bgColor = ContextCompat.getColor(this, if (active) R.color.od_signal else R.color.od_line)
-        val fgColor = ContextCompat.getColor(this, if (active) R.color.od_on_signal else R.color.od_ink)
+    private fun drawerActionKey(label: String, signalStyle: Boolean, weight: Float, onClick: () -> Unit): TextView {
+        val bg = ContextCompat.getColor(this, if (signalStyle) R.color.od_signal else R.color.od_line)
+        val fg = ContextCompat.getColor(this, if (signalStyle) R.color.od_on_signal else R.color.od_ink)
         return TextView(this).apply {
             text = label
-            setTextColor(fgColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(fg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            background = pillDrawable(bgColor, dp(6).toFloat())
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
-                setMargins(dp(2), 0, dp(2), 0)
-            }
-            attachTapHaptic(this)
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun attachTapHaptic(view: View) {
-        view.setOnTouchListener { v, event ->
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            }
-            false
-        }
-    }
-
-    private fun spaceKey(weight: Float): TextView {
-        var downX = 0f
-        var dragged = false
-        val stepPx = dp(16).toFloat()
-        return TextView(this).apply {
-            text = "Deutsch · OpenDictate"
-            setTextColor(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_ink_muted))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-            background = pillDrawable(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_surface), dp(6).toFloat())
+            background = pillDrawable(bg, dp(6).toFloat())
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
             setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        downX = event.x
-                        dragged = false
-                        true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        val dx = event.x - downX
-                        if (abs(dx) >= stepPx) {
-                            dragged = true
-                            val ic = currentInputConnection
-                            if (ic != null) {
-                                val steps = (dx / stepPx).toInt()
-                                val keyCode = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-                                repeat(abs(steps)) {
-                                    ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-                                    ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-                                }
-                            }
-                            downX = event.x
-                        }
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        if (!dragged) commitSpace()
-                        true
-                    }
-                    else -> false
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
+                false
             }
+            setOnClickListener { onClick() }
         }
     }
 
@@ -933,15 +1686,12 @@ class OpenDictateImeService : InputMethodService() {
         private const val EMOJI_COLUMNS = 8
         private const val LM_DEBOUNCE_MS = 90L
 
-        private val QWERTZ_ROWS = listOf(
-            listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p", "ü"),
-            listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "ö", "ä"),
-            listOf("y", "x", "c", "v", "b", "n", "m", "ß")
-        )
-        private val SYMBOL_ROWS = listOf(
-            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
-            listOf("-", "/", ":", ";", "(", ")", "€", "&", "@", "\""),
-            listOf("?", "!", "'", "+", "=", "_", "#", "%")
+        private val ACTION_ENTER_CODES = setOf(
+            EditorInfo.IME_ACTION_SEND,
+            EditorInfo.IME_ACTION_SEARCH,
+            EditorInfo.IME_ACTION_GO,
+            EditorInfo.IME_ACTION_DONE,
+            EditorInfo.IME_ACTION_NEXT
         )
     }
 }
