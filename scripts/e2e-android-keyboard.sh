@@ -12,6 +12,22 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/.e2e-android-artifacts}"
 mkdir -p "$OUT_DIR"
 
+# Auto-detect ANDROID_HOME on macOS & Linux when not explicitly exported.
+if [[ -z "${ANDROID_HOME:-}" || ! -d "${ANDROID_HOME:-}/platforms" ]]; then
+  for d in \
+    "${ANDROID_HOME:-}" \
+    "${ANDROID_SDK_ROOT:-}" \
+    "$HOME/Library/Android/sdk" \
+    "/opt/homebrew/share/android-commandlinetools" \
+    "/opt/android-sdk" \
+    "$HOME/Android/Sdk"; do
+    if [[ -n "$d" && -d "$d/platforms" ]]; then
+      export ANDROID_HOME="$d"
+      break
+    fi
+  done
+fi
+
 echo "==> [1/6] Running JVM unit tests + 50-case DACH replay benchmark + latency guard"
 gradle -p "$ROOT_DIR/android" testDebugUnitTest assembleDebug assembleDebugAndroidTest --no-daemon
 
@@ -24,6 +40,17 @@ DEVICE_COUNT="$(adb devices | awk 'NR>1 && $2=="device" {c++} END {print c+0}')"
 if [[ "$DEVICE_COUNT" -lt 1 ]]; then
   echo "ERROR: No unlocked Android device connected via USB (adb devices shows 0)." >&2
   exit 1
+fi
+
+# Prefer the first USB serial when multiple adb transports (USB + Wi-Fi/emulator) are attached.
+if [[ -z "${ANDROID_SERIAL:-}" && "$DEVICE_COUNT" -gt 1 ]]; then
+  USB_SERIAL="$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')"
+  if [[ -n "$USB_SERIAL" ]]; then
+    export ANDROID_SERIAL="$USB_SERIAL"
+  else
+    export ANDROID_SERIAL="$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
+  fi
+  echo "    Selected adb device: $ANDROID_SERIAL"
 fi
 
 echo "==> [2/6] Installing debug APK + AndroidTest APK on connected device"

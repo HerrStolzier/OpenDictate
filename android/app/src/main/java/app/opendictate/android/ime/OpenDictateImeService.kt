@@ -198,10 +198,12 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 retroactive = RetroactiveRepair(frequency = freq, typingLM = lm)
                 swipeDecoder = SwipeDecoder(freq)
                 emojiCategories = loadedEmojis
-                if (::bodySlot.isInitialized && panelMode == PanelMode.EMOJI) {
-                    renderPanelMode()
+                if (::rootFrame.isInitialized) {
+                    if (panelMode == PanelMode.EMOJI) {
+                        renderPanelMode()
+                    }
+                    scheduleSuggestions()
                 }
-                scheduleSuggestions()
             }
         }
     }
@@ -486,6 +488,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        if (!::rootFrame.isInitialized) return false
         val suggestions = response.inlineSuggestions
         if (suggestions.isEmpty()) {
             inlineAutofillActive = false
@@ -925,6 +928,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     // MARK: Suggestions (100% off UI main thread)
 
     private fun scheduleSuggestions() {
+        if (!::slotBest.isInitialized) return
         suggestionJob?.cancel()
         val before = localBuffer.text
         val word = AutocorrectEngine.currentWordBefore(before)
@@ -944,7 +948,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 useNeuralLm = false
             )
             withContext(Dispatchers.Main) {
-                if (localBuffer.text != before) return@withContext
+                if (!::slotBest.isInitialized || localBuffer.text != before) return@withContext
                 currentSuggestions = fast
                 renderSuggestionChips(fast, recentClip)
             }
@@ -962,7 +966,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     useNeuralLm = true
                 )
                 withContext(Dispatchers.Main) {
-                    if (AutocorrectEngine.currentWordBefore(localBuffer.text) == word) {
+                    if (::slotBest.isInitialized && AutocorrectEngine.currentWordBefore(localBuffer.text) == word) {
                         currentSuggestions = refined
                         renderSuggestionChips(refined, recentClip = null)
                     }
@@ -975,6 +979,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         suggestions: Suggestions,
         recentClip: LocalClipboardStore.ClipEntry? = null
     ) {
+        if (!::slotBest.isInitialized) return
         if (recentClip != null && suggestions.typed.isEmpty()) {
             val preview = recentClip.text.replace('\n', ' ').take(24)
             slotTyped.text = ""
@@ -1604,6 +1609,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     }
 
     private fun showStatus(msg: String) {
+        if (!::statusView.isInitialized) return
         statusClearJob?.cancel()
         suggestionsGroup.visibility = View.GONE
         inlineAutofillScroll.visibility = View.GONE
@@ -1620,6 +1626,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     }
 
     private fun clearStatus() {
+        if (!::statusView.isInitialized) return
         statusClearJob?.cancel()
         statusView.visibility = View.GONE
         if (inlineAutofillActive) {
