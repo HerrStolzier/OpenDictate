@@ -39,6 +39,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import app.opendictate.android.R
 import app.opendictate.android.core.AdaptiveTouchModel
 import app.opendictate.android.core.AutocorrectEngine
+import app.opendictate.android.core.DictationPostProcessor
 import app.opendictate.android.core.EmojiCatalog
 import app.opendictate.android.core.KeyboardPreferences
 import app.opendictate.android.core.LocalClipboardStore
@@ -95,6 +96,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private var wordFrequency = WordFrequency()
     private var autocorrect = AutocorrectEngine()
     private var retroactive = RetroactiveRepair()
+    private var dictationPostProcessor = DictationPostProcessor()
     private var swipeDecoder = SwipeDecoder()
     private var parakeet: ParakeetOnnxEngine? = null
     private var typingLm: OnnxTypingLanguageModel? = null
@@ -196,6 +198,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     typingLM = lm
                 )
                 retroactive = RetroactiveRepair(frequency = freq, typingLM = lm)
+                dictationPostProcessor = DictationPostProcessor(frequency = freq, typingLM = lm)
                 swipeDecoder = SwipeDecoder(freq)
                 emojiCategories = loadedEmojis
                 if (::rootFrame.isInitialized) {
@@ -1470,6 +1473,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val tempWav = File(cacheDir, "dictation_${System.currentTimeMillis()}.wav")
         val applySpokenPunct = prefs.spokenPunctuationEnabled
         val applyFillerCleanup = prefs.fillerCleanupEnabled
+        val allowPostProcessLm = allowAutocorrectForField
+        val personalWordsSnapshot = prefs.loadPersonalWords()
         scope.launch(Dispatchers.IO) {
             var keepForRecovery = false
             try {
@@ -1485,16 +1490,21 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                         spokenPunctuation = applySpokenPunct,
                         removeFillers = applyFillerCleanup
                     )
-                    if (formatted.isBlank()) {
+                    val refined = dictationPostProcessor.refine(
+                        text = formatted,
+                        personalWords = personalWordsSnapshot,
+                        allowLm = allowPostProcessLm
+                    ).text
+                    if (refined.isBlank()) {
                         keepForRecovery = true
                         withContext(Dispatchers.Main) { showTransientStatus("Kein Text erkannt – Aufnahme gesichert.") }
                     } else {
                         val delivered = withContext(Dispatchers.Main) {
                             val ic = currentInputConnection
                             if (ic != null) {
-                                ic.commitText("$formatted ", 1)
-                                localBuffer.append("$formatted ")
-                                if (lastSelectionEnd >= 0) lastSelectionEnd += formatted.length + 1
+                                ic.commitText("$refined ", 1)
+                                localBuffer.append("$refined ")
+                                if (lastSelectionEnd >= 0) lastSelectionEnd += refined.length + 1
                                 true
                             } else {
                                 false

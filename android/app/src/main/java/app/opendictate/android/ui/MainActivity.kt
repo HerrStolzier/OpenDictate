@@ -191,6 +191,43 @@ class MainActivity : AppCompatActivity() {
             refreshState()
         }
         learnedStatus = statusLabel().apply { setPadding(0, dp(6), 0, 0) }
+        val customWordRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val customWordInput = EditText(this).apply {
+            contentDescription = "personal_word_input"
+            hint = "Eigenes Wort (z. B. OpenDictate)"
+            isSingleLine = true
+            setTextColor(ink)
+            setHintTextColor(muted)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val addWordBtn = secondaryButton("Merken") {
+            val raw = customWordInput.text?.toString()?.trim().orEmpty()
+            if (raw.length >= 2) {
+                val words = prefs.loadPersonalWords()
+                words.add(raw)
+                prefs.savePersonalWords(words)
+                customWordInput.setText("")
+                refreshState()
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        customWordRow.addView(customWordInput)
+        customWordRow.addView(addWordBtn)
+
         val resetLearnedBtn = secondaryButton("Gelerntes & eigene Wörter zurücksetzen") {
             prefs.resetAllLearned()
             refreshState()
@@ -199,7 +236,7 @@ class MainActivity : AppCompatActivity() {
             card(
                 "Tastatur-Einstellungen",
                 settingsGroup,
-                listOf(heightBtn, oneHandBtn, learnedStatus, resetLearnedBtn)
+                listOf(heightBtn, oneHandBtn, learnedStatus, customWordRow, resetLearnedBtn)
             )
         )
 
