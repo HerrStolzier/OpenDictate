@@ -580,6 +580,21 @@ class ParakeetDachPrepTests(unittest.TestCase):
         self.assertIn("CUDA_CACHE_PATH=/work/.cuda-cache", run_dry.stdout)
         self.assertIn("--use-lhotse --batch-duration 180", run_dry.stdout)
 
+        # Stratified val caps allocate slots to every v2 source (never 100% first source).
+        val_caps = ASR_PREP.compute_source_val_caps(v2, max_val_utts=600)
+        self.assertEqual(set(val_caps.keys()), set(ids))
+        for cid, cap in val_caps.items():
+            self.assertGreater(cap, 0, f"source {cid} must get held-out val slots")
+            self.assertLess(cap, 600, f"source {cid} must not consume all val slots")
+
+        # Global deterministic rank shuffle breaks sequential per-source blocks.
+        blocked = [[{"source": "a", "i": i} for i in range(50)] + [{"source": "b", "i": i} for i in range(50)]]
+        shuffled = ASR_PREP.shuffle_rank_entries(blocked, seed=42)
+        self.assertEqual(len(shuffled[0]), 100)
+        first_20_sources = {item["source"] for item in shuffled[0][:20]}
+        self.assertEqual(first_20_sources, {"a", "b"})
+        self.assertEqual(shuffled, ASR_PREP.shuffle_rank_entries(blocked, seed=42))
+
 
 if __name__ == "__main__":
     unittest.main()

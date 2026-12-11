@@ -20,6 +20,7 @@ import argparse
 import csv
 import hashlib
 import json
+import random
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -36,6 +37,30 @@ from config import (
     normalize_for_leakage,
     sanitize_for_parakeet_vocab,
 )
+
+
+def compute_source_val_caps(
+    sources: list[AudioCorpusSpec],
+    max_val_utts: int,
+) -> dict[str, int]:
+    """Allocate held-out validation slots proportionally across all sources."""
+    total_share = sum(s.target_share for s in sources)
+    if total_share <= 0 or max_val_utts <= 0:
+        return {s.corpus_id: 0 for s in sources}
+    return {
+        s.corpus_id: max(1, round(max_val_utts * s.target_share / total_share))
+        for s in sources
+    }
+
+
+def shuffle_rank_entries(equalized: list[list[dict]], seed: int = 42) -> list[list[dict]]:
+    """Deterministically shuffle each rank's manifest so Lhotse streaming mixes all sources."""
+    out: list[list[dict]] = []
+    for rank, entries in enumerate(equalized):
+        shuffled = list(entries)
+        random.Random(seed + rank).shuffle(shuffled)
+        out.append(shuffled)
+    return out
 
 
 def extract_orthographic_text(row: dict, text_fields: tuple[str, ...]) -> str:
@@ -356,8 +381,11 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
     global_train_idx = 0
     global_val_idx = 0
 
+    val_cap_by_id = compute_source_val_caps(sources, args.max_val_utts)
+
     for spec in sources:
         target_seconds = budget_by_id[spec.corpus_id] * 3600.0
+        source_val_cap = val_cap_by_id[spec.corpus_id]
         kept_train_s = 0.0
         kept_train_n = 0
         kept_val_n = 0
@@ -434,7 +462,7 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
                 continue
 
             split = assign_split(norm_key, args.val_fraction)
-            if split == "val" and len(val_entries) < args.max_val_utts:
+            if split == "val" and kept_val_n < source_val_cap and len(val_entries) < args.max_val_utts:
                 rel_path = f"audio/val/{slug}_{global_val_idx:06d}.flac"
                 sf.write(str(out_dir / rel_path), wav, sr, subtype="PCM_16", format="FLAC")
                 val_entries.append(
@@ -498,8 +526,11 @@ def prepare_all(args: argparse.Namespace, cfg: ParakeetFineTuneConfig) -> dict:
     if not equalized or not equalized[0]:
         raise RuntimeError("no training utterances remained after filtering")
 
-    for rank, entries in enumerate(equalized):
-        _write_jsonl(out_dir / f"train_rank{rank}.jsonl", entries)
+    # Globally shuffle each rank manifest before writing so Lhotse's streaming
+    # shuffle buffer always mixes all corpora (CV22, Swiss, TUDA, VoxPopuli, EN)
+    # rather than training in sequential per-source blocks.
+    for rank, shuffled in enumerate(shuffle_rank_entries(equalized, seed=42)):
+        _write_jsonl(out_dir / f"train_rank{rank}.jsonl", shuffled)
     _write_jsonl(out_dir / "val.jsonl", val_entries)
 
     min_rank_train_s = round(
