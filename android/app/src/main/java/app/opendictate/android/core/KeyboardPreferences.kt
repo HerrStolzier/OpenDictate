@@ -69,6 +69,10 @@ class KeyboardPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_FILLER_CLEANUP, true)
         set(value) = prefs.edit().putBoolean(KEY_FILLER_CLEANUP, value).apply()
 
+    var hapticFeedbackEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true)
+        set(value) = prefs.edit().putBoolean(KEY_HAPTIC_FEEDBACK, value).apply()
+
     fun loadPersonalWords(): MutableSet<String> =
         prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet()).orEmpty().toMutableSet()
 
@@ -109,6 +113,7 @@ class KeyboardPreferences(context: Context) {
         private const val KEY_CLIPBOARD_STRIP = "clipboard_strip"
         private const val KEY_SPOKEN_PUNCT = "spoken_punctuation"
         private const val KEY_FILLER_CLEANUP = "filler_cleanup"
+        private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback"
         private const val KEY_PERSONAL_WORDS = "personal_words"
         private const val KEY_BLOCKED_WORDS = "blocked_words"
         private const val KEY_ADAPTIVE_DATA = "adaptive_touch_data"

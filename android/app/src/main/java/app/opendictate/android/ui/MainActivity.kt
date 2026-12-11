@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recoveryStore: RecoveryStore
 
     private lateinit var micStatus: TextView
+    private lateinit var micBtn: Button
     private lateinit var imeStatus: TextView
     private lateinit var speechModelStatus: TextView
     private lateinit var typingLmStatus: TextView
@@ -118,11 +119,10 @@ class MainActivity : AppCompatActivity() {
 
         // Card 1: Microphone
         micStatus = statusLabel()
-        container.addView(card("1. Mikrofon erlauben", micStatus, listOf(
-            primaryButton("Mikrofon freigeben") {
-                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        )))
+        micBtn = primaryButton("Mikrofon freigeben") {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        container.addView(card("1. Mikrofon erlauben", micStatus, listOf(micBtn)))
 
         // Card 2: Enable & select keyboard
         imeStatus = statusLabel()
@@ -153,6 +153,9 @@ class MainActivity : AppCompatActivity() {
         val settingsGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
+        settingsGroup.addView(settingToggle("Haptik beim Tippen (Vibration)", prefs.hapticFeedbackEnabled) {
+            prefs.hapticFeedbackEnabled = it
+        })
         settingsGroup.addView(settingToggle("Eigene Zahlenreihe oben", prefs.showNumberRow) {
             prefs.showNumberRow = it
         })
@@ -265,6 +268,7 @@ class MainActivity : AppCompatActivity() {
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         micStatus.text = if (hasMic) "Bereit: Mikrofon erlaubt." else "Noch offen: Bitte Mikrofon erlauben."
+        updateMicButton(granted = hasMic)
 
         val imm = getSystemService(InputMethodManager::class.java)
         val imeEnabled = imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
@@ -300,6 +304,22 @@ class MainActivity : AppCompatActivity() {
             "Keine fehlgeschlagenen Aufnahmen gespeichert."
         } else {
             "${saved.size} Aufnahme(n) gesichert (werden nach 24 Std. automatisch gelöscht)."
+        }
+    }
+
+    private fun updateMicButton(granted: Boolean) {
+        if (granted) {
+            micBtn.text = "Mikrofon freigegeben ✓"
+            micBtn.isEnabled = false
+            micBtn.setTextColor(ContextCompat.getColor(this, R.color.od_ink_muted))
+            micBtn.background = cardDrawable(ContextCompat.getColor(this, R.color.od_surface_sunken))
+            micBtn.alpha = 0.85f
+        } else {
+            micBtn.text = "Mikrofon freigeben"
+            micBtn.isEnabled = true
+            micBtn.setTextColor(ContextCompat.getColor(this, R.color.od_on_signal))
+            micBtn.background = cardDrawable(ContextCompat.getColor(this, R.color.od_signal))
+            micBtn.alpha = 1.0f
         }
     }
 

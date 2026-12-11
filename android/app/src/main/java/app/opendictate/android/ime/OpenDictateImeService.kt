@@ -314,7 +314,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             background = pillDrawable(ContextCompat.getColor(this@OpenDictateImeService, R.color.od_line), dp(8).toFloat())
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginStart = dp(4) }
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                triggerHaptic(it)
                 panelMode = if (panelMode == PanelMode.CLIPBOARD) PanelMode.KEYBOARD else PanelMode.CLIPBOARD
                 renderPanelMode()
             }
@@ -334,7 +334,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 dp(32)
             ).apply { marginStart = dp(5) }
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                triggerHaptic(it)
                 toggleDictation()
             }
         }
@@ -1034,7 +1034,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
         autocorrect.blockWord(target)
         prefs.saveBlockedWords(autocorrect.blockedWordsSnapshot())
-        rootFrame.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        triggerHaptic(rootFrame, HapticFeedbackConstants.LONG_PRESS)
         showTransientStatus("„$target“ wird nicht mehr vorgeschlagen.")
         scheduleSuggestions()
         return true
@@ -1173,7 +1173,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                         gravity = Gravity.CENTER
                         layoutParams = LinearLayout.LayoutParams(dp(44), dp(40))
                         setOnClickListener {
-                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            triggerHaptic(it)
                             commitEmoji(emoji)
                         }
                     }
@@ -1220,7 +1220,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                             gravity = Gravity.CENTER
                             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
                             setOnClickListener {
-                                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                triggerHaptic(it)
                                 commitEmoji(emoji)
                             }
                         }
@@ -1355,7 +1355,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                             LinearLayout.LayoutParams.WRAP_CONTENT
                         ).apply { bottomMargin = dp(6) }
                         setOnClickListener {
-                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            triggerHaptic(it)
                             pasteText(entry.text)
                             panelMode = PanelMode.KEYBOARD
                             renderPanelMode()
@@ -1541,6 +1541,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         keyboardPlane.heightScale = prefs.heightPreset.scale
         keyboardPlane.oneHandedMode = prefs.oneHandedMode
         keyboardPlane.swipeTypingEnabled = prefs.swipeTypingEnabled
+        keyboardPlane.isHapticFeedbackEnabled = prefs.hapticFeedbackEnabled
         if (::clipButton.isInitialized) {
             clipButton.visibility = if (prefs.clipboardStripEnabled) View.VISIBLE else View.GONE
         }
@@ -1651,7 +1652,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         maxLines = 1
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         setOnClickListener {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            triggerHaptic(it)
             onClick()
         }
         setOnLongClickListener { onLongClick() }
@@ -1672,11 +1673,17 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             }
             setOnTouchListener { v, event ->
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    triggerHaptic(v)
                 }
                 false
             }
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun triggerHaptic(view: View, feedbackConstant: Int = HapticFeedbackConstants.KEYBOARD_TAP) {
+        if (::prefs.isInitialized && prefs.hapticFeedbackEnabled) {
+            view.performHapticFeedback(feedbackConstant)
         }
     }
 

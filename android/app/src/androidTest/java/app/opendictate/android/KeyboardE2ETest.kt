@@ -180,7 +180,27 @@ class KeyboardE2ETest {
     fun mainActivityLaunchesCleanlyWithSettingsAndTestFields() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                assertNotNull(activity.window.decorView)
+                val root = activity.window.decorView
+                assertNotNull(root)
+                val views = ArrayList<View>()
+                root.findViewsWithText(views, "Haptik beim Tippen (Vibration)", View.FIND_VIEWS_WITH_TEXT)
+                assertTrue("Expected haptic feedback toggle in MainActivity", views.isNotEmpty())
+
+                val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                    activity,
+                    android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val expectedMicLabel = if (hasMic) "Mikrofon freigegeben ✓" else "Mikrofon freigeben"
+                val micViews = ArrayList<View>()
+                root.findViewsWithText(micViews, expectedMicLabel, View.FIND_VIEWS_WITH_TEXT)
+                assertTrue("Expected mic button '$expectedMicLabel'", micViews.isNotEmpty())
+
+                val plane = KeyboardPlaneView(activity)
+                plane.isHapticFeedbackEnabled = false
+                assertTrue(
+                    "Disabled isHapticFeedbackEnabled must suppress performHapticFeedback",
+                    !plane.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                )
             }
         }
     }
