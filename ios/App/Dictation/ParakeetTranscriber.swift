@@ -42,9 +42,10 @@ enum ParakeetTranscriber {
             try audio.write(to: file, options: [.completeFileProtectionUntilFirstUserAuthentication])
             let manager = try await LoadedModel.shared.manager()
             var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-            // Only a hint for the script; Parakeet finds the language itself.
-            let language = Locale.current.language.languageCode.flatMap { Language(rawValue: $0.identifier) }
-            let result = try await manager.transcribe(file, decoderState: &state, language: language)
+            // Keep `language: nil`: Parakeet v3 detects the language itself, while passing
+            // `.german` activates FluidAudio's English blocklist and degrades both Denglisch
+            // and English dictation on German iPhones.
+            let result = try await manager.transcribe(file, decoderState: &state, language: nil)
             return TranscriptText.sanitize(result.text)
         } catch let failure as DictationFailure {
             throw failure

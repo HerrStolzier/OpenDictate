@@ -153,11 +153,12 @@ final class KeyboardUITests: XCTestCase {
         try switchToOpenDictate(in: settings)
         let period = settings.buttons["openDictate.key.period"]
         XCTAssertTrue(period.waitForExistence(timeout: 5), "No period key")
+        let bubble = settings.staticTexts["openDictate.keyBubble"]
         period.tap()
         // The bubble over the key shows the period while down and the comma when held; it goes on release.
-        let periodBubbleLeft = settings.staticTexts["."].exists
+        let periodBubbleLeft = bubble.exists
         period.press(forDuration: 0.8)
-        let commaBubbleLeft = settings.staticTexts[","].exists
+        let commaBubbleLeft = bubble.exists
         snapshot("Punkt und Komma", of: settings)
         let typed = search.value as? String ?? ""
         settings.terminate()
