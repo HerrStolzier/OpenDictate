@@ -293,6 +293,8 @@ final class KeyboardDictation {
         var text = try await ParakeetTranscriber.transcribe(audio)
         guard !text.isEmpty else { throw DictationFailure.nothingRecognized }
         text = SpokenNumbers.written(text)
+        text = await DictationPostCheckEngine.shared.check(
+            text, vocabularyPrompt: AppSettings.string(AppSettings.vocabularyPromptKey))
         let target = AppSettings.string(AppSettings.translationTargetKey)
         if !target.isEmpty, AppSettings.translationEngine == .onDevice {
             text = try await OnDeviceTranslator.translate(text, into: target)

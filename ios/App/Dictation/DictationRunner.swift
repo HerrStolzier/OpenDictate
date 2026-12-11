@@ -329,6 +329,8 @@ final class DictationRunner {
         }
         guard !text.isEmpty else { throw DictationFailure.nothingRecognized }
         text = SpokenNumbers.written(text)
+        text = await DictationPostCheckEngine.shared.check(
+            text, vocabularyPrompt: AppSettings.string(AppSettings.vocabularyPromptKey))
         if let target = configuration.translationTarget {
             switch configuration.translationEngine {
             // Parakeet does not translate; `AppSettings.translationEngine` never picks it.
