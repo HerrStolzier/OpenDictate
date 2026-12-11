@@ -45,9 +45,11 @@ lokale Apple-Übersetzung (ab macOS 26) und deutsche Uhrzeiten/Zahlen ab 13 als 
 1. Build 13 bauen, notarisieren und die neuen Punkte (Dienst-Auswahl, lokale
    Übersetzung, Zahlen als Ziffern) einmal live am Mac abnehmen; Veröffentlichung nur
    mit Bastis Go.
-2. Ein-Klick-Lokalmodell in der App (Stufe 2, z. B. Parakeet/WhisperKit ohne
-   Terminal-Server und ohne API-Schlüssel) bewerten und umsetzen, sobald Basti das Go
-   gibt.
+2. Ein-Klick-Lokalmodell in der App (Stufe 2, ohne Terminal-Server und ohne
+   API-Schlüssel): unser eigenes `Parakeet-DACH` (Apple Core ML / FluidAudio,
+   identisch zum iPhone-Paket) plus `OpenDictate-DE-38M` als stiller
+   Homophon-Prüfer (*das/dass*, *seid/seit*, ohne Umformulieren) und lokales
+   Nutzer-Wörterbuch nach dem „Tippen lernen“-Prinzip.
 3. Offen für spätere Runden: „Fehler melden …“ ins Menü/Fehlerfenster, lokale
    Verbrauchsanzeige, Schalter zum Glätten, Bereinigung verwaister Audiooriginale.
 
@@ -107,11 +109,13 @@ bereits im Kern (`OpenDictate.Core`), aber noch ohne UI-Anbindung.
 
 **Nächste Schritte:**
 
-1. Ein-Klick-Lokalmodell (Spracherkennung + lokale Übersetzung) einbauen und als
-   Standardweg ohne API-Schlüssel setzen.
-2. Vokabular und „Fehler melden …“ in der Windows-App-Oberfläche anbinden;
-   reproduzierbares `win-x64`-Paket (MSIX für den Microsoft Store; Konto/Wahl mit
-   Bastis Go).
+1. Ein-Klick-Lokalmodell ohne API-Schlüssel als Standardweg einbauen: unser
+   eigenes `Parakeet-DACH` (4-Datei-ONNX, identisch zu Linux/Android) + lokale
+   Übersetzung + `OpenDictate-DE-38M` als stiller Homophon-Prüfer (*das/dass*,
+   *seid/seit*) + deutsche Zahlen/Uhrzeiten als Ziffern.
+2. Vokabular (inkl. lokalem Nutzer-Wörterbuch) und „Fehler melden …“ in der
+   Windows-App-Oberfläche anbinden; reproduzierbares `win-x64`-Paket (MSIX für
+   den Microsoft Store; Konto/Wahl mit Bastis Go).
 3. Windows-Beta nach iOS; Spielchat im Vollbild bleibt optionaler Live-Test, blockiert
    Paket und Signatur nicht.
 
@@ -136,6 +140,9 @@ Vokabular-Ersetzungen), Dienst-Auswahl mit OpenAI/eigenem Server unter
 1. Einmal live auf omarchy am echten Mikrofon prüfen (`opendictate setup`,
    lokales Diktat + lokale Übersetzung) und Linux-Beta 2 als Pre-Release
    veröffentlichen, sobald Basti Go gibt.
+2. Auf unser eigenes `Parakeet-DACH` (Drop-in-4-Datei-ONNX) umstellen und
+   `OpenDictate-DE-38M` als stillen Homophon-Prüfer (*das/dass*, *seid/seit*)
+   in den lokalen Kern einklinken.
 
 **Bekannte Grenzen (Beta):** Nur Hyprland auf Arch/omarchy; Chromium-/Electron-/Discord-Fenster
 und gemischtes Deutsch/Englisch den Beta-Nutzern überlassen.
@@ -145,7 +152,7 @@ und gemischtes Deutsch/Englisch den Beta-Nutzern überlassen.
 | Thema | Stand | Nächster Schritt |
 | --- | --- | --- |
 | Beta-Feedback vor Verkauf | Am 2. Dezember 2026 entschieden ([PROJECT](PROJECT.md#preismodell)): erst Beta-Rückmeldungen, dann neuer Name, Markenanwalt, Firma, Bezahlweg. | Wenn Basti bereit ist: erste öffentliche Beta-Runde (Go je Ort). |
-| Lokale Modelle in der App (Stufe 2, Standardweg) | DACH-Referenzset und Modell-Lizenzen geprüft ([fixtures/dach/](fixtures/dach/README.md), [fixtures/local-models/](fixtures/local-models/README.md): Parakeet CC BY 4.0, Firefox Translations MPL 2.0; Non-Commercial-Audio wie `STT4SG-350`/`Emilia` ausgeschlossen). Auf Linux (`main`) und iOS (Parakeet + Apple-Übersetzung) umgesetzt; eigenes `OpenDictate-DE-38M v1`-Tippmodell trainiert auf den 4× DGX Sparks. | Nach v1-Auswertung & Export: (1) DE-38M v2 (Stolperstellen + Chat-Feinschliff), (2) Parakeet-DACH Benchmark & eigenes NeMo-Fine-Tune (Core ML + Per-Channel-INT8 ONNX), (3) Offline-Homophon-Zweitmeinung + lokales Wörterbuch. |
+| Lokale Modelle in der App (Stufe 2, Standardweg) | DACH-Referenzset und Modell-Lizenzen geprüft ([fixtures/dach/](fixtures/dach/README.md), [fixtures/local-models/](fixtures/local-models/README.md): Parakeet CC BY 4.0, Firefox Translations MPL 2.0; Non-Commercial-Audio wie `STT4SG-350`/`Emilia` ausgeschlossen). `OpenDictate-DE-38M v2` ist trainiert (`95,5 %` auf dem DACH-Testset, Core ML + ONNX); Schritt 4 (`Parakeet-DACH` direkt auf `v3`) startet auf den 4× DGX Sparks. | Alle 5 Plattformen (macOS, iOS, Windows, Linux, Android) auf dasselbe DACH-Fundament ziehen: `Parakeet-DACH` (Core ML / 4-Datei-ONNX) + `OpenDictate-DE-38M` als stiller Homophon-Prüfer + Ein-Klick-Start + lokales Nutzer-Wörterbuch. |
 | Vokabular & Lernen | Mac hat explizites Vokabular; Linux wendet Einträge und `alt -> Neu`-Ersetzungen lokal an (#164); Windows-Kern hat die Liste (#166). Mac-Machbarkeit für Textfeld-Mitlesen belegt ([Bericht](docs/machbarkeit-textfeld-lesen-mac-2026-11-26.md)). | Windows-UI und iOS nachziehen; vor Bau von „Lernen aus Korrekturen“ Schalter und `PRIVACY.md` festlegen. |
 | Zahlen als Ziffern | Auf iOS, Mac und Linux (`main`, inkl. Zeilenumbruch-Fix) umgesetzt (Deutsch, Uhrzeiten und Zahlen ab 13). | Mac und Linux live prüfen; Zeilenumbruch-Randfall im Swift-Kern und Windows nachziehen. |
 | Glätten auf Wunsch | Beschlossen (16. Oktober), Standard bleibt treue Abschrift ([PROJECT](PROJECT.md#grenzen-und-offene-entscheidungen)); nicht gebaut. | Zuerst auf macOS, vorher klären ob lokal oder über den gewählten Dienst. |
