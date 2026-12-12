@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.OpenDictate" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/od_bg</item>
+        <item name="android:statusBarColor">@color/od_bg</item>
+        <item name="android:navigationBarColor">@color/od_bg</item>
+        <item name="colorPrimary">@color/od_signal</item>
+        <item name="colorAccent">@color/od_signal</item>
+    </style>
+</resources>
