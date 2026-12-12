@@ -297,6 +297,7 @@ pub enum ActiveProvider {
 }
 
 impl ActiveProvider {
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
@@ -447,6 +448,7 @@ impl Runtime {
         })
     }
 
+    #[allow(dead_code)]
     pub fn load_session(&self, model_path: &Path, threads: usize) -> Result<Session, String> {
         self.load_session_with_ep(model_path, threads, ExecutionProviderPreference::from_env())
     }
@@ -778,6 +780,7 @@ pub struct Session {
     ptr: *mut OrtSession,
     inputs: Vec<(CString, Vec<i64>)>,
     outputs: Vec<CString>,
+    #[allow(dead_code)]
     provider: ActiveProvider,
 }
 
@@ -835,6 +838,7 @@ impl Drop for OrtValueGuard {
 }
 
 impl Session {
+    #[allow(dead_code)]
     pub fn provider(&self) -> ActiveProvider {
         self.provider
     }
