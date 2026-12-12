@@ -44,6 +44,12 @@ def load_export_model(checkpoint_path: Path, seq_len: int) -> tuple[OpenDictateT
     return model, cfg
 
 
+ONNX_DYNAMIC_AXES: dict[str, dict[int, str]] = {
+    "input_ids": {0: "batch"},
+    "logits": {0: "batch"},
+}
+
+
 def export_onnx_int8(model: OpenDictateTypingLM, cfg: ModelConfig, out_dir: Path) -> dict:
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
@@ -57,6 +63,7 @@ def export_onnx_int8(model: OpenDictateTypingLM, cfg: ModelConfig, out_dir: Path
         str(fp32_path),
         input_names=["input_ids"],
         output_names=["logits"],
+        dynamic_axes=ONNX_DYNAMIC_AXES,
         opset_version=17,
         do_constant_folding=True,
     )
