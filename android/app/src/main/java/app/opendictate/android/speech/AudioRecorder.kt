@@ -24,7 +24,10 @@ class AudioRecorder {
     val isRecording: Boolean get() = recording.get()
 
     @SuppressLint("MissingPermission")
-    fun start(onAutoStop: (() -> Unit)? = null) {
+    fun start(
+        onAutoStop: (() -> Unit)? = null,
+        onPcmChunk: ((ByteArray, Int) -> Unit)? = null
+    ) {
         if (!recording.compareAndSet(false, true)) return
         error = null
         val minBuf = AudioRecord.getMinBufferSize(
@@ -58,6 +61,9 @@ class AudioRecorder {
                     val read = record.read(buf, 0, buf.size)
                     if (read > 0) {
                         out.write(buf, 0, read)
+                        if (onPcmChunk != null) {
+                            runCatching { onPcmChunk.invoke(buf, read) }
+                        }
                     } else if (read < 0) {
                         break
                     }

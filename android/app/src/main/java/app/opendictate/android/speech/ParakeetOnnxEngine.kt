@@ -5,6 +5,7 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import app.opendictate.android.core.GermanNumberNormalizer
+import app.opendictate.android.core.StreamingChunkPlanner
 import java.io.File
 import java.io.IOException
 import java.nio.FloatBuffer
@@ -27,6 +28,8 @@ class ParakeetOnnxEngine private constructor(
     private val state2Shape: LongArray
 ) : AutoCloseable {
 
+    private val inferenceLock = Any()
+
     fun transcribeWav(wavFile: File): String {
         val pcm = AudioRecorder.readWavAsFloatPcm16k(wavFile)
         if (pcm.size < MIN_SAMPLES) {
@@ -36,7 +39,37 @@ class ParakeetOnnxEngine private constructor(
         return GermanNumberNormalizer.normalize(rawText.trim())
     }
 
+    /**
+     * Transcribes a single in-memory live chunk (<= 14.5 s) without file I/O.
+     * Returns raw trimmed text; caller joins chunks and runs [GermanNumberNormalizer] once.
+     */
+    fun transcribeChunkPcm16k(pcm: FloatArray): String {
+        if (pcm.size < MIN_SAMPLES) return ""
+        return synchronized(inferenceLock) {
+            transcribeSinglePassLocked(pcm).trim()
+        }
+    }
+
     fun transcribePcm16k(pcm: FloatArray): String {
+        if (pcm.size < MIN_SAMPLES) return ""
+        val chunks = StreamingChunkPlanner.splitIntoChunks(pcm)
+        if (chunks.size <= 1) {
+            return synchronized(inferenceLock) {
+                transcribeSinglePassLocked(pcm)
+            }
+        }
+        val parts = ArrayList<String>(chunks.size)
+        synchronized(inferenceLock) {
+            for (chunk in chunks) {
+                if (chunk.size >= MIN_SAMPLES) {
+                    parts.add(transcribeSinglePassLocked(chunk))
+                }
+            }
+        }
+        return StreamingChunkPlanner.joinChunks(parts)
+    }
+
+    private fun transcribeSinglePassLocked(pcm: FloatArray): String {
         val waveShape = longArrayOf(1L, pcm.size.toLong())
         val lenShape = longArrayOf(1L)
         val waveLen = longArrayOf(pcm.size.toLong())
@@ -182,13 +215,17 @@ class ParakeetOnnxEngine private constructor(
 
         fun load(speechDir: File): ParakeetOnnxEngine {
             val env = OrtEnvironment.getEnvironment()
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(4)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            val (pre, enc, dec) = OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(4)
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                opts.setMemoryPatternOptimization(true)
+                opts.setCPUArenaAllocator(true)
+                Triple(
+                    env.createSession(File(speechDir, "nemo128.onnx").absolutePath, opts),
+                    env.createSession(File(speechDir, "encoder-model.int8.onnx").absolutePath, opts),
+                    env.createSession(File(speechDir, "decoder_joint-model.int8.onnx").absolutePath, opts)
+                )
             }
-            val pre = env.createSession(File(speechDir, "nemo128.onnx").absolutePath, opts)
-            val enc = env.createSession(File(speechDir, "encoder-model.int8.onnx").absolutePath, opts)
-            val dec = env.createSession(File(speechDir, "decoder_joint-model.int8.onnx").absolutePath, opts)
 
             val vocabFile = File(speechDir, "vocab.txt")
             val entries = ArrayList<Pair<Int, String>>()

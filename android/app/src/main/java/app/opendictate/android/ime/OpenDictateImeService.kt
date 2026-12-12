@@ -41,6 +41,7 @@ import app.opendictate.android.core.AdaptiveTouchModel
 import app.opendictate.android.core.AutocorrectEngine
 import app.opendictate.android.core.DictationPostProcessor
 import app.opendictate.android.core.EmojiCatalog
+import app.opendictate.android.core.GermanNumberNormalizer
 import app.opendictate.android.core.KeyboardPreferences
 import app.opendictate.android.core.LocalClipboardStore
 import app.opendictate.android.core.LocalTextBuffer
@@ -54,6 +55,7 @@ import app.opendictate.android.core.SwipeDecoder
 import app.opendictate.android.core.TokenPolicy
 import app.opendictate.android.core.WordFrequency
 import app.opendictate.android.speech.AudioRecorder
+import app.opendictate.android.speech.LiveChunkSession
 import app.opendictate.android.speech.ModelManager
 import app.opendictate.android.speech.ParakeetOnnxEngine
 import app.opendictate.android.ui.MainActivity
@@ -99,7 +101,10 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private var retroactive = RetroactiveRepair()
     private var dictationPostProcessor = DictationPostProcessor()
     private var swipeDecoder = SwipeDecoder()
+    private val parakeetLock = Any()
+    @Volatile
     private var parakeet: ParakeetOnnxEngine? = null
+    private var liveChunkSession: LiveChunkSession? = null
     private var typingLm: OnnxTypingLanguageModel? = null
     private var dictatingBusy = false
 
@@ -224,8 +229,13 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         if (adaptiveSaveCounter > 0) {
             prefs.saveAdaptiveTouchData(adaptiveTouch.serialize())
         }
+        liveChunkSession?.close()
+        liveChunkSession = null
         scope.cancel()
-        parakeet?.close()
+        synchronized(parakeetLock) {
+            parakeet?.close()
+            parakeet = null
+        }
         typingLm?.close()
     }
 
@@ -1459,6 +1469,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     // MARK: Local Parakeet Dictation
 
+    private fun getOrLoadParakeet(): ParakeetOnnxEngine {
+        parakeet?.let { return it }
+        synchronized(parakeetLock) {
+            parakeet?.let { return it }
+            return ParakeetOnnxEngine.load(modelManager.speechDir).also { parakeet = it }
+        }
+    }
+
     private fun toggleDictation() {
         if (dictatingBusy) return
         if (recorder.isRecording) {
@@ -1478,12 +1496,34 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             return
         }
         try {
-            recorder.start(onAutoStop = { scope.launch { stopAndTranscribe() } })
+            liveChunkSession?.close()
+            val session = LiveChunkSession(
+                transcribeChunk = { pcm -> getOrLoadParakeet().transcribeChunkPcm16k(pcm) },
+                onChunkCompleted = { count ->
+                    scope.launch(Dispatchers.Main) {
+                        if (recorder.isRecording && !dictatingBusy) {
+                            val label = if (count == 1) "1 Abschnitt bereit" else "$count Abschnitte bereit"
+                            showStatus("Ich höre zu … ($label)")
+                        }
+                    }
+                }
+            )
+            liveChunkSession = session
+            // Pre-warm Parakeet in the background so the first pause chunk runs without cold-start delay.
+            if (parakeet == null) {
+                scope.launch(Dispatchers.IO) { runCatching { getOrLoadParakeet() } }
+            }
+            recorder.start(
+                onAutoStop = { scope.launch { stopAndTranscribe() } },
+                onPcmChunk = { bytes, len -> session.appendPcm16Le(bytes, len) }
+            )
             micButton.text = "Stopp"
             micButton.setTextColor(Color.WHITE)
             micButton.background = pillDrawable(ContextCompat.getColor(this, R.color.od_rec), dp(10).toFloat())
             showStatus("Ich höre zu … tippe Stopp zum Einfügen")
         } catch (_: Exception) {
+            liveChunkSession?.close()
+            liveChunkSession = null
             showStatus("Mikrofon konnte nicht gestartet werden.")
         }
     }
@@ -1496,6 +1536,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         micButton.background = pillDrawable(ContextCompat.getColor(this, R.color.od_line), dp(10).toFloat())
         showStatus("Schreibe lokal …")
 
+        val activeLiveSession = liveChunkSession
+        liveChunkSession = null
         val tempWav = File(cacheDir, "dictation_${System.currentTimeMillis()}.wav")
         val applySpokenPunct = prefs.spokenPunctuationEnabled
         val applyFillerCleanup = prefs.fillerCleanupEnabled
@@ -1504,13 +1546,19 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         scope.launch(Dispatchers.IO) {
             var keepForRecovery = false
             try {
+                // Always write the complete original WAV first so 5-recording / 24h recovery is preserved.
                 val samples = recorder.stopToWav(tempWav)
                 if (samples < 4_000) {
+                    activeLiveSession?.close()
                     keepForRecovery = samples > 0
                     withContext(Dispatchers.Main) { showTransientStatus("Aufnahme zu kurz.") }
                 } else {
-                    val engine = parakeet ?: ParakeetOnnxEngine.load(modelManager.speechDir).also { parakeet = it }
-                    val rawTranscript = engine.transcribeWav(tempWav)
+                    val liveJoined = activeLiveSession?.finish()
+                    val rawTranscript = if (liveJoined != null) {
+                        GermanNumberNormalizer.normalize(liveJoined.trim())
+                    } else {
+                        getOrLoadParakeet().transcribeWav(tempWav)
+                    }
                     val formatted = SpokenTextFormatter.format(
                         raw = rawTranscript,
                         spokenPunctuation = applySpokenPunct,
@@ -1545,6 +1593,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     }
                 }
             } catch (_: Exception) {
+                activeLiveSession?.close()
                 keepForRecovery = tempWav.isFile && tempWav.length() > 44
                 withContext(Dispatchers.Main) { showTransientStatus("Erkennung fehlgeschlagen – Aufnahme gesichert.") }
             } finally {
