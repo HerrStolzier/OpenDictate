@@ -94,6 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         attempt?.failedOnThisMac = true
                         throw error
                     }
+                },
+                postCheck: { text in
+                    await DictationPostCheckEngine.shared.check(text, vocabularyPrompt: Config.settings.prompt)
                 }
             ))
     }
