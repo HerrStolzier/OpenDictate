@@ -46,6 +46,7 @@ final class KeyboardDictation {
     @ObservationIgnored private var handledCommand: String?
     /// The recording behind the text the keyboard has not confirmed yet.
     @ObservationIgnored private var unconfirmed: (resultID: String, url: URL)?
+    @ObservationIgnored private var liveChunks: LiveChunkSession?
     @ObservationIgnored private var duration = WarmDuration.standard
     private static let log = Logger(subsystem: "app.opendictate.ios", category: "keyboard")
 
@@ -224,12 +225,17 @@ final class KeyboardDictation {
         snapshot.message = nil
         snapshot.text = nil
         snapshot.resultID = nil
+        let session = LiveChunkSession()
         do {
-            try microphone.beginCapture(into: store.newRecordingURL())
+            try microphone.beginCapture(into: store.newRecordingURL()) { samples16k, db in
+                session.feed(samples16k: samples16k, db: db)
+            }
         } catch {
+            session.cancel()
             report(DictationFailure(error))
             return
         }
+        liveChunks = session
         phase = .recording
         snapshot.recordingSince = Date().timeIntervalSince1970
         publish()
@@ -242,7 +248,10 @@ final class KeyboardDictation {
         guard phase == .recording else { return }
         limitTimer?.invalidate()
         limitTimer = nil
+        let chunks = liveChunks
+        liveChunks = nil
         guard let capture = microphone.endCapture() else {
+            chunks?.cancel()
             phase = .ready
             publish()
             return
@@ -263,19 +272,36 @@ final class KeyboardDictation {
         let tooShort = capture.duration < DictationRunner.minimumDuration
         let kept = store.keep(capture.url, retryable: !tooShort)
         do {
-            guard !tooShort else { throw DictationFailure.tooShort }
+            guard !tooShort else {
+                chunks?.cancel()
+                throw DictationFailure.tooShort
+            }
             let heardSpeech = await Task.detached { SpeechCheck.heardSpeech(at: kept) }.value
-            guard heardSpeech else { throw DictationFailure.tooQuiet }
-            guard let audio = try? Data(contentsOf: kept) else { throw DictationFailure.recordingUnreadable }
-            let text = try await Self.write(audio)
+            guard heardSpeech else {
+                chunks?.cancel()
+                throw DictationFailure.tooQuiet
+            }
+            let text: String
+            let usedChunkCount: Int
+            if let streamed = await chunks?.finish(), !streamed.text.isEmpty {
+                text = try await Self.finalizeTranscript(streamed.text)
+                usedChunkCount = streamed.chunkCount
+            } else {
+                guard let audio = try? Data(contentsOf: kept) else { throw DictationFailure.recordingUnreadable }
+                text = try await Self.write(audio)
+                usedChunkCount = 0
+            }
             let resultID = UUID().uuidString
             unconfirmed = (resultID, kept)
             snapshot.resultID = resultID
             snapshot.text = text
             snapshot.resultAt = Date().timeIntervalSince1970
             let elapsed = Int(Date().timeIntervalSince(stoppedAt) * 1000)
-            Self.log.info("keyboard text ready \(elapsed) ms after stop, \(Int(capture.duration)) s audio")
+            Self.log.info(
+                "keyboard text ready \(elapsed) ms after stop, \(Int(capture.duration)) s audio, chunks=\(usedChunkCount)"
+            )
         } catch {
+            chunks?.cancel()
             report(DictationFailure(error))
         }
         DictationRunner.shared.refreshRetryable()
@@ -290,7 +316,12 @@ final class KeyboardDictation {
 
     /// The same text handling as the app's own dictation, but always on this iPhone.
     private static func write(_ audio: Data) async throws -> String {
-        var text = try await ParakeetTranscriber.transcribe(audio)
+        let raw = try await ParakeetTranscriber.transcribe(audio)
+        return try await finalizeTranscript(raw)
+    }
+
+    private static func finalizeTranscript(_ raw: String) async throws -> String {
+        var text = raw
         guard !text.isEmpty else { throw DictationFailure.nothingRecognized }
         text = SpokenNumbers.written(text)
         let target = AppSettings.string(AppSettings.translationTargetKey)

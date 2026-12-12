@@ -42,9 +42,26 @@ enum ParakeetTranscriber {
             try audio.write(to: file, options: [.completeFileProtectionUntilFirstUserAuthentication])
             let manager = try await LoadedModel.shared.manager()
             var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-            // Only a hint for the script; Parakeet finds the language itself.
-            let language = Locale.current.language.languageCode.flatMap { Language(rawValue: $0.identifier) }
-            let result = try await manager.transcribe(file, decoderState: &state, language: language)
+            // Keep language nil so FluidAudio does not apply its English blocklist.
+            let result = try await manager.transcribe(file, decoderState: &state, language: nil)
+            return TranscriptText.sanitize(result.text)
+        } catch let failure as DictationFailure {
+            throw failure
+        } catch {
+            let error = error as NSError
+            throw DictationFailure.localModelFailed("\(error.domain) \(error.code)")
+        }
+    }
+
+    /// Transcribes in-memory 16 kHz mono PCM samples without writing a temporary
+    /// audio file, used for live pause-based chunking during recording.
+    static func transcribe(samples: [Float]) async throws -> String {
+        guard !samples.isEmpty else { return "" }
+        guard isInstalled else { throw DictationFailure.localModelMissing }
+        do {
+            let manager = try await LoadedModel.shared.manager()
+            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            let result = try await manager.transcribe(samples, decoderState: &state, language: nil)
             return TranscriptText.sanitize(result.text)
         } catch let failure as DictationFailure {
             throw failure
