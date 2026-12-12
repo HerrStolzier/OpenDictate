@@ -25,7 +25,7 @@ class ColloquialAndSlangAutocorrectTest {
         fun loadRealDictionaries() {
             val words = locateFile("ios/Keyboard/wortschatz-de.txt")
             val pairs = locateFile("ios/Keyboard/wortschatz-de-pairs.txt")
-            val alltag = locateFile("android/app/src/main/assets/dach-alltag.txt")
+            val alltag = locateFile("ios/Keyboard/dach-alltag.txt")
             words.inputStream().use { w ->
                 pairs.inputStream().use { p ->
                     alltag.inputStream().use { e ->

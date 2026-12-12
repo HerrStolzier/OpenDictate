@@ -633,4 +633,50 @@ final class AutocorrectTests: XCTestCase {
         XCTAssertTrue(suggestions.replacesOnSpace)
         XCTAssertFalse(autocorrect.suggestions(for: "Haus").replacesOnSpace)
     }
+
+    /// Everyday DACH chat words, slang, regional terms, and uncensored profanity from
+    /// `dach-alltag.txt` stay known even when Apple's UITextChecker omits or censors them,
+    /// and single-key typos near them resolve cleanly.
+    func testColloquialSlangAndProfanityFromDachAlltagStayUncensored() throws {
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Keyboard")
+        let read = { (name: String) in
+            try String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
+        }
+        var autocorrect = engine(FakeChecker())
+        autocorrect.frequency = WordFrequency(
+            words: try read("wortschatz-de.txt"),
+            pairs: try read("wortschatz-de-pairs.txt"),
+            extraWords: try read("dach-alltag.txt"))
+        for word in ["scheiße", "ficken", "digga", "geil", "hab", "nix", "oida", "leiwand", "geht's", "don't"] {
+            let result = autocorrect.suggestions(for: word)
+            XCTAssertFalse(
+                result.replacesOnSpace,
+                "Space should keep everyday word “\(word)” instead of “\(result.best ?? "")”")
+        }
+        XCTAssertEqual(autocorrect.suggestions(for: "geol").best, "geil")
+        XCTAssertEqual(autocorrect.suggestions(for: "diggs").best, "digga")
+        XCTAssertEqual(autocorrect.suggestions(for: "scgeiße").best, "scheiße")
+        XCTAssertEqual(autocorrect.suggestions(for: "alwissend").best, "allwissend")
+    }
+
+    /// Apostrophe contractions stay intact as a single word and expand on Space.
+    func testApostropheContractionsExpandOnSpaceAndKeepWordIntact() {
+        XCTAssertEqual(Autocorrect.currentWord(before: "wie geht's"), "geht's")
+        XCTAssertEqual(Autocorrect.currentWord(before: "ich hab’s"), "hab’s")
+        XCTAssertEqual(Autocorrect.previousWord(before: "geht's dir"), "geht's")
+
+        let autocorrect = engine(FakeChecker())
+        let gehts = autocorrect.suggestions(for: "gehts")
+        XCTAssertEqual(gehts.best, "geht's")
+        XCTAssertTrue(gehts.replacesOnSpace)
+
+        let cap = autocorrect.suggestions(for: "Gehts")
+        XCTAssertEqual(cap.best, "Geht's")
+        XCTAssertTrue(cap.replacesOnSpace)
+
+        let dont = autocorrect.suggestions(for: "dont")
+        XCTAssertEqual(dont.best, "don't")
+        XCTAssertTrue(dont.replacesOnSpace)
+    }
 }
