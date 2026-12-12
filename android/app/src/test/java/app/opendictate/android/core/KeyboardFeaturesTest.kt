@@ -59,6 +59,57 @@ class KeyboardFeaturesTest {
     }
 
     @Test
+    fun localTextBufferPreservesUndoAcrossImeReplaceAndSupportsReturningToWord() {
+        val buf = LocalTextBuffer()
+        buf.syncFromEditor("Ich ")
+        buf.resetSelection(4, 4)
+
+        // Simulate typing "fop" then Space -> autocorrected to "Top ".
+        for (ch in "fop") {
+            buf.append(ch.toString())
+            buf.noteImeSelectionDelta(1)
+        }
+        buf.replaceTrailing(3, "Top ")
+        buf.recordAutoCorrection("fop", "Top")
+        buf.noteImeReplace(deleteBefore = 3, insertLen = 4) // 7 -> 4 -> 8
+
+        // Even if the host editor fires an intermediate selection callback (4) AND the final one (8),
+        // neither must be treated as an external jump that wipes immediate Backspace undo.
+        assertFalse(buf.onEditorSelectionUpdate(4, 4))
+        assertFalse(buf.onEditorSelectionUpdate(8, 8))
+
+        val undo = buf.consumeAutoCorrectionUndo()
+        assertEquals("fop", undo?.original)
+        assertEquals("Top ", undo?.replacementWithSpace)
+
+        // After Backspace undo, suppressing re-autocorrect keeps Space from re-mangling "fop".
+        buf.replaceTrailing(4, "fop")
+        buf.suppressAutoCorrectFor("fop")
+        assertTrue(buf.isAutoCorrectSuppressed("fop"))
+        buf.deleteLast(1) // User edits "fop" -> "fo": suppression clears automatically.
+        assertFalse(buf.isAutoCorrectSuppressed("fo"))
+
+        // Even a 1-char external tap back into the previous word must trigger resync.
+        buf.syncFromEditor("Ich Top gesagt ")
+        buf.resetSelection(15, 15)
+        assertTrue(buf.onEditorSelectionUpdate(14, 14))
+
+        // Navigating back mid-word ("Ich To|p gesagt ") surfaces the full word & ↩ original chip,
+        // without duplicating the trailing space.
+        buf.syncFromEditor("Ich To", "p gesagt ")
+        assertEquals("Top", buf.fullWordAtCursor())
+        assertEquals("p", buf.afterWordFragment)
+        assertEquals("fop", buf.originalForReplacement("Top"))
+        assertFalse(buf.shouldAppendSpaceAfterWordReplace())
+
+        // Restoring clears it from history; a selection range is detected cleanly.
+        buf.consumeRecentAutoCorrection("Top")
+        assertNull(buf.originalForReplacement("Top"))
+        assertTrue(buf.onEditorSelectionUpdate(4, 7))
+        assertTrue(buf.hasSelectionRange)
+    }
+
+    @Test
     fun swipeDecoderRecognizesGermanWordsOnQwertzGrid() {
         val wordsFile = listOf(
             File("../../ios/Keyboard/wortschatz-de.txt"),

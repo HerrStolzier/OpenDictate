@@ -24,6 +24,7 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -127,7 +128,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private var currentSuggestions = Suggestions.NONE
     private var lastAppliedBottomInsetPx = 0
     private var inlineAutofillActive = false
-    private var lastSelectionEnd = -1
+    private var activeRevertOriginal: String? = null
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var mainColumn: LinearLayout
@@ -444,9 +445,11 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         renderPanelMode()
 
         // Single IPC sync per editor start — typing thereafter runs purely against LocalTextBuffer.
-        val before = currentInputConnection?.getTextBeforeCursor(LocalTextBuffer.MAX_LEN, 0)?.toString()
-        localBuffer.syncFromEditor(before)
-        lastSelectionEnd = info?.initialSelEnd ?: -1
+        if (!restarting) {
+            localBuffer.clearRecentAutoCorrections()
+        }
+        syncBufferFromEditor()
+        localBuffer.resetSelection(info?.initialSelStart ?: -1, info?.initialSelEnd ?: -1)
         retroactive.clear()
 
         updateAutoShiftFromBuffer()
@@ -466,15 +469,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        // Resync shadow buffer only when the cursor jumped externally (e.g. user tapped inside text).
-        if (lastSelectionEnd >= 0 && abs(newSelEnd - lastSelectionEnd) > 2) {
-            val before = currentInputConnection?.getTextBeforeCursor(LocalTextBuffer.MAX_LEN, 0)?.toString()
-            localBuffer.syncFromEditor(before)
+        // Resync shadow buffer whenever the cursor moved externally (even 1 char back into an
+        // autocorrected word), while ignoring our own batched/delayed IME edits so immediate undo survives.
+        if (localBuffer.onEditorSelectionUpdate(newSelStart, newSelEnd)) {
+            syncBufferFromEditor()
             retroactive.clear()
             updateAutoShiftFromBuffer()
             scheduleSuggestions()
         }
-        lastSelectionEnd = newSelEnd
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -610,7 +612,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
         ic.commitText(text, 1)
         localBuffer.append(text)
-        if (lastSelectionEnd >= 0) lastSelectionEnd += text.length
+        localBuffer.noteImeSelectionDelta(text.length)
 
         if (allowAutocorrectForField && prefs.adaptiveTouchEnabled && keyChar != null) {
             adaptiveTouch.record(keyChar, offsetDx, offsetDy)
@@ -640,14 +642,12 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         clearInlineAutofill()
 
         if (localBuffer.shouldAttachPunctuation(mark)) {
-            ic.deleteSurroundingText(1, 0)
-            ic.commitText("$mark ", 1)
+            replaceInEditor(ic, deleteBefore = 1, deleteAfter = 0, replacement = "$mark ")
             localBuffer.replaceTrailing(1, "$mark ")
-            if (lastSelectionEnd >= 0) lastSelectionEnd += mark.length
         } else {
             ic.commitText(mark, 1)
             localBuffer.append(mark)
-            if (lastSelectionEnd >= 0) lastSelectionEnd += mark.length
+            localBuffer.noteImeSelectionDelta(mark.length)
         }
 
         if (mark in setOf(".", "!", "?")) {
@@ -669,10 +669,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
         // Double-space -> ". " (Gboard / Apple iOS / Hex standard).
         if (localBuffer.checkDoubleSpacePeriod(System.currentTimeMillis(), prefs.doubleSpacePeriod)) {
-            ic.deleteSurroundingText(1, 0)
-            ic.commitText(". ", 1)
+            replaceInEditor(ic, deleteBefore = 1, deleteAfter = 0, replacement = ". ")
             localBuffer.replaceTrailing(1, ". ")
-            if (lastSelectionEnd >= 0) lastSelectionEnd += 1
             retroactive.clear()
             updateAutoShiftFromBuffer()
             scheduleSuggestions()
@@ -681,40 +679,49 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
         val before = localBuffer.text
         val word = AutocorrectEngine.currentWordBefore(before)
+        val isMidWord = localBuffer.afterWordFragment.isNotEmpty()
+        val wasSuppressed = localBuffer.isAutoCorrectSuppressed(word)
         var committedWord = word
         val retroCandidates = currentSuggestions.candidatesForRetroactive
 
         if (allowAutocorrectForField &&
+            !isMidWord &&
+            !wasSuppressed &&
             !currentSuggestions.isNextWordPrediction &&
             word.isNotEmpty() &&
             currentSuggestions.replacesOnSpace
         ) {
             val replacement = currentSuggestions.best
             if (replacement != null && replacement != word) {
-                ic.deleteSurroundingText(word.length, 0)
-                ic.commitText("$replacement ", 1)
+                replaceInEditor(ic, deleteBefore = word.length, deleteAfter = 0, replacement = "$replacement ")
                 localBuffer.replaceTrailing(word.length, "$replacement ")
                 localBuffer.recordAutoCorrection(word, replacement)
-                if (lastSelectionEnd >= 0) lastSelectionEnd += (replacement.length - word.length + 1)
                 committedWord = replacement
             } else {
                 ic.commitText(" ", 1)
                 localBuffer.append(" ")
-                if (lastSelectionEnd >= 0) lastSelectionEnd += 1
+                localBuffer.noteImeSelectionDelta(1)
             }
         } else {
             ic.commitText(" ", 1)
             localBuffer.append(" ")
-            if (lastSelectionEnd >= 0) lastSelectionEnd += 1
-            // Privacy-safe 2-use local learning: if the user types an unknown slang/name twice
-            // in non-password fields without accepting a replacement, learn it locally.
-            if (allowAutocorrectForField &&
+            localBuffer.noteImeSelectionDelta(1)
+            localBuffer.clearSuppressedAutoCorrect()
+            // If user undid an autocorrection and explicitly committed the original word with Space,
+            // remember it now so autocorrect never fights them on that word again.
+            if (wasSuppressed && allowAutocorrectForField && word.length in 2..24) {
+                autocorrect.rememberOwnWord(word)
+                prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
+            } else if (allowAutocorrectForField &&
+                !isMidWord &&
                 word.length in 2..24 &&
                 word.all { it.isLetter() || it == '\'' || it == '\u2019' || it == '-' } &&
                 !wordFrequency.isKnown(word) &&
                 !autocorrect.isBlocked(word) &&
                 !TokenPolicy.shouldSkipAutocorrect(word)
             ) {
+                // Privacy-safe 2-use local learning: if the user types an unknown slang/name twice
+                // in non-password fields without accepting a replacement, learn it locally.
                 val key = word.lowercase()
                 val seenCount = (sessionUnseenWordCounts[key] ?: 0) + 1
                 if (seenCount >= 2) {
@@ -728,7 +735,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
 
         // Background retroactive t-1 repair (never blocks UI thread!).
-        if (allowAutocorrectForField && committedWord.isNotEmpty()) {
+        if (allowAutocorrectForField && !isMidWord && committedWord.isNotEmpty()) {
             val afterCommitSnapshot = localBuffer.text
             val prefixBefore = before.dropLast(word.length)
             retroJob = scope.launch(Dispatchers.Default) {
@@ -737,12 +744,9 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     withContext(Dispatchers.Main) {
                         val liveIc = currentInputConnection ?: return@withContext
                         if (localBuffer.text.endsWith(repair.undo.restoreText)) {
-                            liveIc.deleteSurroundingText(repair.deleteChars, 0)
-                            liveIc.commitText(repair.replacement, 1)
+                            replaceInEditor(liveIc, deleteBefore = repair.deleteChars, deleteAfter = 0, replacement = repair.replacement)
                             localBuffer.replaceTrailing(repair.deleteChars, repair.replacement)
-                            if (lastSelectionEnd >= 0) {
-                                lastSelectionEnd += (repair.replacement.length - repair.deleteChars)
-                            }
+                            localBuffer.recordRecentReplacement(repair.undo.wrongWord, repair.undo.fixedWord)
                         }
                     }
                 } else {
@@ -764,10 +768,12 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
         }
-        // Resync buffer lazily after cursor slide.
-        val before = ic.getTextBeforeCursor(LocalTextBuffer.MAX_LEN, 0)?.toString()
-        localBuffer.syncFromEditor(before)
+        // Resync both sides of cursor and immediately surface suggestions / ↩ undo chip for the target word.
+        syncBufferFromEditor(ic)
+        localBuffer.resetSelection(-1, -1)
         retroactive.clear()
+        updateAutoShiftFromBuffer()
+        scheduleSuggestions()
     }
 
     override fun onBackspaceChar() {
@@ -784,16 +790,26 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val ic = currentInputConnection ?: return
         retroJob?.cancel()
 
-        // 1. Undo an immediate Space-triggered autocorrection in one tap.
+        // 0. If user selected a text range, delete the selection cleanly via KEYCODE_DEL.
+        if (localBuffer.hasSelectionRange) {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+            syncBufferFromEditor(ic)
+            localBuffer.resetSelection(-1, -1)
+            retroactive.clear()
+            updateAutoShiftFromBuffer()
+            scheduleSuggestions()
+            return
+        }
+
+        // 1. Undo an immediate Space-triggered autocorrection in one tap (without polluting personal words
+        //    unless the user confirms it with Space; Space won't immediately re-mangle it).
         val forwardUndo = localBuffer.consumeAutoCorrectionUndo()
         if (forwardUndo != null) {
             val delLen = forwardUndo.replacementWithSpace.length
-            ic.deleteSurroundingText(delLen, 0)
-            ic.commitText(forwardUndo.original, 1)
+            replaceInEditor(ic, deleteBefore = delLen, deleteAfter = 0, replacement = forwardUndo.original)
             localBuffer.replaceTrailing(delLen, forwardUndo.original)
-            autocorrect.rememberOwnWord(forwardUndo.original)
-            prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
-            if (lastSelectionEnd >= 0) lastSelectionEnd += (forwardUndo.original.length - delLen)
+            localBuffer.suppressAutoCorrectFor(forwardUndo.original)
             updateAutoShiftFromBuffer()
             scheduleSuggestions()
             return
@@ -802,12 +818,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         // 2. Undo a retroactive t-1 repair in one tap.
         val retroUndo = retroactive.consumeUndoIfApplicable(localBuffer.text)
         if (retroUndo != null) {
-            ic.deleteSurroundingText(retroUndo.deleteCountOnUndo, 0)
-            ic.commitText(retroUndo.restoreText, 1)
+            replaceInEditor(ic, deleteBefore = retroUndo.deleteCountOnUndo, deleteAfter = 0, replacement = retroUndo.restoreText)
             localBuffer.replaceTrailing(retroUndo.deleteCountOnUndo, retroUndo.restoreText)
-            if (lastSelectionEnd >= 0) {
-                lastSelectionEnd += (retroUndo.restoreText.length - retroUndo.deleteCountOnUndo)
-            }
             scheduleSuggestions()
             return
         }
@@ -821,12 +833,13 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
                 return
             }
-            localBuffer.syncFromEditor(before)
+            val after = ic.getTextAfterCursor(32, 0)?.toString()
+            localBuffer.syncFromEditor(before, after)
         }
         val deleteCount = EmojiCatalog.lastGraphemeLength(localBuffer.text)
         ic.deleteSurroundingText(deleteCount, 0)
         localBuffer.deleteLast(deleteCount)
-        if (lastSelectionEnd >= 0) lastSelectionEnd = max(0, lastSelectionEnd - deleteCount)
+        localBuffer.noteImeSelectionDelta(-deleteCount)
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
     }
@@ -842,15 +855,26 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         localBuffer.clearAutoCorrectionUndo()
         retroactive.clear()
 
+        if (localBuffer.hasSelectionRange) {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+            syncBufferFromEditor(ic)
+            localBuffer.resetSelection(-1, -1)
+            updateAutoShiftFromBuffer()
+            scheduleSuggestions()
+            return
+        }
+
         if (localBuffer.text.isEmpty()) {
             val before = ic.getTextBeforeCursor(80, 0)?.toString().orEmpty()
-            localBuffer.syncFromEditor(before)
+            val after = ic.getTextAfterCursor(32, 0)?.toString()
+            localBuffer.syncFromEditor(before, after)
         }
         val count = localBuffer.charsToDeletePreviousWord()
         if (count > 0) {
             ic.deleteSurroundingText(count, 0)
             localBuffer.deleteLast(count)
-            if (lastSelectionEnd >= 0) lastSelectionEnd = max(0, lastSelectionEnd - count)
+            localBuffer.noteImeSelectionDelta(-count)
             updateAutoShiftFromBuffer()
             scheduleSuggestions()
         }
@@ -907,7 +931,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         } else {
             ic.commitText("\n", 1)
             localBuffer.append("\n")
-            if (lastSelectionEnd >= 0) lastSelectionEnd += 1
+            localBuffer.noteImeSelectionDelta(1)
         }
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
@@ -938,7 +962,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 val insertion = if (needsLeadingSpace) " $cased" else cased
                 liveIc.commitText(insertion, 1)
                 localBuffer.append(insertion)
-                if (lastSelectionEnd >= 0) lastSelectionEnd += insertion.length
+                localBuffer.noteImeSelectionDelta(insertion.length)
                 if (shiftState == ShiftState.ONCE) {
                     shiftState = ShiftState.OFF
                     syncShiftVisual()
@@ -949,6 +973,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     second = decoded.getOrNull(2),
                     replacesOnSpace = false
                 )
+                activeRevertOriginal = null
                 renderSuggestionChips(currentSuggestions)
             }
         }
@@ -972,10 +997,13 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         if (!::slotBest.isInitialized) return
         suggestionJob?.cancel()
         val before = localBuffer.text
-        val word = AutocorrectEngine.currentWordBefore(before)
+        val beforeWord = AutocorrectEngine.currentWordBefore(before)
+        val afterWord = localBuffer.afterWordFragment
+        val word = beforeWord + afterWord
         val prev = AutocorrectEngine.previousWordBefore(before)
-        val leftContext = before.dropLast(word.length)
+        val leftContext = before.dropLast(beforeWord.length)
         val allow = allowAutocorrectForField
+        val revertOrig = if (word.isNotEmpty()) localBuffer.originalForReplacement(word) else null
 
         // If user just copied text and isn't typing a word, surface a 1-tap paste chip cleanly.
         val recentClip = if (prefs.clipboardStripEnabled && word.isEmpty()) clipboardStore.justCopied() else null
@@ -989,12 +1017,15 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 useNeuralLm = false
             )
             withContext(Dispatchers.Main) {
-                if (!::slotBest.isInitialized || localBuffer.text != before) return@withContext
+                if (!::slotBest.isInitialized || localBuffer.text != before || localBuffer.afterWordFragment != afterWord) {
+                    return@withContext
+                }
                 currentSuggestions = fast
-                renderSuggestionChips(fast, recentClip)
+                activeRevertOriginal = revertOrig
+                renderSuggestionChips(fast, recentClip, revertOrig)
             }
 
-            // Debounced top-3 neural LM refinement on background worker once typing pauses briefly.
+            // Debounced top-5 neural LM refinement on background worker once typing pauses briefly.
             if (allow && !fast.isNextWordPrediction && typingLm?.isReady == true &&
                 word.length >= 2 && leftContext.isNotBlank() && fast.best != null
             ) {
@@ -1007,9 +1038,10 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     useNeuralLm = true
                 )
                 withContext(Dispatchers.Main) {
-                    if (::slotBest.isInitialized && AutocorrectEngine.currentWordBefore(localBuffer.text) == word) {
+                    if (::slotBest.isInitialized && localBuffer.fullWordAtCursor() == word) {
                         currentSuggestions = refined
-                        renderSuggestionChips(refined, recentClip = null)
+                        activeRevertOriginal = revertOrig
+                        renderSuggestionChips(refined, recentClip = null, revertOriginal = revertOrig)
                     }
                 }
             }
@@ -1018,7 +1050,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     private fun renderSuggestionChips(
         suggestions: Suggestions,
-        recentClip: LocalClipboardStore.ClipEntry? = null
+        recentClip: LocalClipboardStore.ClipEntry? = null,
+        revertOriginal: String? = null
     ) {
         if (!::slotBest.isInitialized) return
         if (recentClip != null && suggestions.typed.isEmpty()) {
@@ -1035,7 +1068,11 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             slotBest.text = suggestions.best.orEmpty()
             slotSecond.text = suggestions.second.orEmpty()
         } else {
-            slotTyped.text = if (suggestions.typed.isNotEmpty()) "„${suggestions.typed}“" else ""
+            slotTyped.text = when {
+                !revertOriginal.isNullOrEmpty() -> "↩ $revertOriginal"
+                suggestions.typed.isNotEmpty() -> "„${suggestions.typed}“"
+                else -> ""
+            }
             slotBest.text = suggestions.best.orEmpty()
             slotSecond.text = suggestions.second.orEmpty()
         }
@@ -1047,6 +1084,15 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             val clipText = slotBest.tag as String
             pasteText(clipText)
             slotBest.tag = null
+            return
+        }
+        // Check 1-tap revert chip when returning to a previously autocorrected word.
+        if (slotIndex == 0 && !currentSuggestions.isNextWordPrediction && !activeRevertOriginal.isNullOrEmpty()) {
+            val original = activeRevertOriginal!!
+            val replaced = localBuffer.fullWordAtCursor()
+            localBuffer.consumeRecentAutoCorrection(replaced)
+            activeRevertOriginal = null
+            applySuggestion(chosen = original, rememberOwn = true, isNextWord = false)
             return
         }
         val chosen = when (slotIndex) {
@@ -1087,21 +1133,26 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         if (isNextWord) {
             ic.commitText("$chosen ", 1)
             localBuffer.append("$chosen ")
+            localBuffer.noteImeSelectionDelta(chosen.length + 1)
             localBuffer.markSpaceInsertedBySuggestion()
-            if (lastSelectionEnd >= 0) lastSelectionEnd += chosen.length + 1
         } else {
-            val word = AutocorrectEngine.currentWordBefore(localBuffer.text)
-            if (word.isEmpty()) return
+            val beforeWord = AutocorrectEngine.currentWordBefore(localBuffer.text)
+            val afterWord = localBuffer.afterWordFragment
+            if (beforeWord.isEmpty() && afterWord.isEmpty()) return
             if (rememberOwn) {
                 autocorrect.rememberOwnWord(chosen)
                 prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
             }
-            ic.deleteSurroundingText(word.length, 0)
-            ic.commitText("$chosen ", 1)
-            localBuffer.replaceTrailing(word.length, "$chosen ")
-            localBuffer.markSpaceInsertedBySuggestion()
-            if (lastSelectionEnd >= 0) lastSelectionEnd += (chosen.length - word.length + 1)
+            val addSpace = localBuffer.shouldAppendSpaceAfterWordReplace()
+            val insertText = if (addSpace) "$chosen " else chosen
+            replaceInEditor(ic, deleteBefore = beforeWord.length, deleteAfter = afterWord.length, replacement = insertText)
+            localBuffer.replaceTrailing(beforeWord.length, insertText)
+            localBuffer.clearAfterWord()
+            if (addSpace) {
+                localBuffer.markSpaceInsertedBySuggestion()
+            }
         }
+        activeRevertOriginal = null
         retroactive.clear()
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
@@ -1428,7 +1479,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         retroactive.clearUndo()
         ic.commitText(emoji, 1)
         localBuffer.append(emoji)
-        if (lastSelectionEnd >= 0) lastSelectionEnd += emoji.length
+        localBuffer.noteImeSelectionDelta(emoji.length)
         emojiRecents = EmojiCatalog.recordRecent(emojiRecents, emoji)
         getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE)
             .edit()
@@ -1441,7 +1492,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         retroactive.clear()
         ic.commitText(text, 1)
         localBuffer.append(text)
-        if (lastSelectionEnd >= 0) lastSelectionEnd += text.length
+        localBuffer.noteImeSelectionDelta(text.length)
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
     }
@@ -1578,7 +1629,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                             if (ic != null) {
                                 ic.commitText("$refined ", 1)
                                 localBuffer.append("$refined ")
-                                if (lastSelectionEnd >= 0) lastSelectionEnd += refined.length + 1
+                                localBuffer.noteImeSelectionDelta(refined.length + 1)
                                 true
                             } else {
                                 false
@@ -1619,6 +1670,32 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     }
 
     // MARK: Helpers
+
+    private fun replaceInEditor(
+        ic: InputConnection,
+        deleteBefore: Int,
+        deleteAfter: Int,
+        replacement: String
+    ) {
+        ic.beginBatchEdit()
+        try {
+            if (deleteBefore > 0 || deleteAfter > 0) {
+                ic.deleteSurroundingText(deleteBefore, deleteAfter)
+            }
+            if (replacement.isNotEmpty()) {
+                ic.commitText(replacement, 1)
+            }
+        } finally {
+            ic.endBatchEdit()
+        }
+        localBuffer.noteImeReplace(deleteBefore, replacement.length)
+    }
+
+    private fun syncBufferFromEditor(ic: InputConnection? = currentInputConnection) {
+        val before = ic?.getTextBeforeCursor(LocalTextBuffer.MAX_LEN, 0)?.toString()
+        val after = ic?.getTextAfterCursor(32, 0)?.toString()
+        localBuffer.syncFromEditor(before, after)
+    }
 
     private fun applyPreferencesToPlane() {
         if (!::keyboardPlane.isInitialized) return
