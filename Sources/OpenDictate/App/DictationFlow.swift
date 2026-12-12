@@ -22,6 +22,8 @@ final class DictationFlow {
         /// Target language captured for this dictation; nil skips translation.
         var translationTarget: @MainActor () -> String? = { nil }
         var translate: @MainActor (String, String) async throws -> String = { text, _ in text }
+        /// Optional local post-dictation check (homophones, capitalization, personal vocabulary).
+        var postCheck: @MainActor (String) async -> String = { $0 }
     }
 
     private let operations: Operations
@@ -196,7 +198,8 @@ final class DictationFlow {
     /// failed or empty translation throws instead of falling back to the
     /// original text, so the caller keeps the audio for retry.
     private func translateIfRequested(_ transcript: String) async throws -> String {
-        let transcript = SpokenNumbers.written(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
+        let written = SpokenNumbers.written(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
+        let transcript = await operations.postCheck(written)
         guard !transcript.isEmpty, let target = operations.translationTarget() else { return transcript }
         onStatus?("Wird übersetzt …")
         let translation = try await operations.translate(transcript, target)
