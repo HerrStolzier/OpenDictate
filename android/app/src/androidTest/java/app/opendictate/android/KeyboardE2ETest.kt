@@ -1,0 +1,234 @@
+package app.opendictate.android
+
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.opendictate.android.core.KeyboardPreferences
+import app.opendictate.android.core.SwipeDecoder
+import app.opendictate.android.ime.KeyboardPlaneView
+import app.opendictate.android.ui.MainActivity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Instrumented Android E2E tests running directly on a physical Pixel or emulator:
+ * verifies KeyboardPlaneView geometry, zero clipping, two-thumb rollover, hold-to-repeat
+ * & swipe-left Backspace, Spacebar cursor slide, number row, one-handed mode, and MainActivity.
+ */
+@RunWith(AndroidJUnit4::class)
+class KeyboardE2ETest {
+
+    private fun createMeasuredPlane(
+        widthPx: Int = 1080,
+        showNumberRow: Boolean = false,
+        oneHanded: KeyboardPreferences.OneHandedMode = KeyboardPreferences.OneHandedMode.OFF
+    ): KeyboardPlaneView {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        lateinit var plane: KeyboardPlaneView
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane = KeyboardPlaneView(ctx).apply {
+                this.showNumberRow = showNumberRow
+                this.oneHandedMode = oneHanded
+            }
+            val wSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
+            val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            plane.measure(wSpec, hSpec)
+            plane.layout(0, 0, plane.measuredWidth, plane.measuredHeight)
+        }
+        return plane
+    }
+
+    @Test
+    fun keyboardPlaneGeometryHasZeroClippingAndZeroOverlap() {
+        val plane = createMeasuredPlane(widthPx = 1080, showNumberRow = true)
+        val cells = plane.currentCells()
+        assertTrue("Expected >= 45 cells with number row, got ${cells.size}", cells.size >= 45)
+        for (cell in cells) {
+            assertTrue("Cell ${cell.id} clipped left", cell.rect.left >= 0f)
+            assertTrue("Cell ${cell.id} clipped right", cell.rect.right <= plane.width.toFloat() + 0.5f)
+            assertTrue("Cell ${cell.id} clipped top", cell.rect.top >= 0f)
+            assertTrue("Cell ${cell.id} clipped bottom", cell.rect.bottom <= plane.height.toFloat() + 0.5f)
+            assertTrue("Cell ${cell.id} has positive area", cell.rect.width() > 20f && cell.rect.height() > 20f)
+        }
+    }
+
+    @Test
+    fun holdToRepeatAndSwipeLeftBackspaceWorkOnRealView() {
+        val plane = createMeasuredPlane()
+        var charDeletes = 0
+        var wordDeletes = 0
+        plane.listener = object : StubListener() {
+            override fun onBackspaceChar() { charDeletes++ }
+            override fun onBackspaceWord() { wordDeletes++ }
+        }
+        val bs = plane.findCellById("action_backspace")
+        assertNotNull("Backspace cell missing", bs)
+        val cx = bs!!.rect.centerX()
+        val cy = bs.rect.centerY()
+
+        // 1. Hold Backspace for 700 ms -> initial delete + multiple repeats.
+        val t0 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, cx, cy, 0))
+        }
+        SystemClock.sleep(720)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val t1 = SystemClock.uptimeMillis()
+            plane.onTouchEvent(MotionEvent.obtain(t0, t1, MotionEvent.ACTION_UP, cx, cy, 0))
+        }
+        assertTrue("Expected hold-to-repeat >= 4 char deletes, got $charDeletes", charDeletes >= 4)
+
+        // 2. Swipe left from Backspace -> triggers word deletes.
+        val t2 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2, MotionEvent.ACTION_DOWN, cx, cy, 0))
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2 + 30, MotionEvent.ACTION_MOVE, cx - 120f, cy, 0))
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2 + 60, MotionEvent.ACTION_MOVE, cx - 260f, cy, 0))
+            plane.onTouchEvent(MotionEvent.obtain(t2, t2 + 90, MotionEvent.ACTION_UP, cx - 260f, cy, 0))
+        }
+        assertTrue("Expected swipe-left word deletes >= 2, got $wordDeletes", wordDeletes >= 2)
+    }
+
+    @Test
+    fun spacebarCursorSlideMovesCursorWithoutInsertingSpace() {
+        val plane = createMeasuredPlane()
+        var spaces = 0
+        var cursorSteps = 0
+        plane.listener = object : StubListener() {
+            override fun onSpace() { spaces++ }
+            override fun onCursorMove(steps: Int) { cursorSteps += steps }
+        }
+        val sp = plane.findCellById("action_space")!!
+        val t0 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, sp.rect.centerX(), sp.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0 + 40, MotionEvent.ACTION_MOVE, sp.rect.centerX() + 180f, sp.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0 + 80, MotionEvent.ACTION_UP, sp.rect.centerX() + 180f, sp.rect.centerY(), 0))
+        }
+        assertEquals(0, spaces)
+        assertTrue("Expected positive cursor steps, got $cursorSteps", cursorSteps > 0)
+    }
+
+    @Test
+    fun oneHandedModeExposesExpandAndFlipControls() {
+        val plane = createMeasuredPlane(oneHanded = KeyboardPreferences.OneHandedMode.RIGHT)
+        assertNotNull(plane.findCellById("onehand_expand"))
+        assertNotNull(plane.findCellById("onehand_flip"))
+    }
+
+    @Test
+    fun rootFrameNeverExpandsToFullscreenUnderImeMeasureSpec() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        var rootH = 0
+        var contentH = 0
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val root = app.opendictate.android.ime.KeyboardRootFrame(ctx)
+            val column = android.widget.LinearLayout(ctx).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                addView(
+                    KeyboardPlaneView(ctx),
+                    android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            val overlay = app.opendictate.android.ime.KeyPopupOverlayView(ctx).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            root.addView(column)
+            root.addView(overlay)
+
+            // Simulate Android InputMethodService passing AT_MOST(screenHeight=2992px).
+            val wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+            val hSpec = View.MeasureSpec.makeMeasureSpec(2992, View.MeasureSpec.AT_MOST)
+            root.measure(wSpec, hSpec)
+            rootH = root.measuredHeight
+            contentH = column.measuredHeight
+        }
+        assertEquals("Root frame must strictly match keyboard column height", contentH, rootH)
+        assertTrue("Keyboard height $rootH px must stay compact (< 45% of 2992 px screen)", rootH in 350..1300)
+    }
+
+    @Test
+    fun bundledApkAssetsLoadAllBigramsAndFixPixelRegressions() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val freq = ctx.assets.open("wortschatz-de.txt").use { w ->
+            ctx.assets.open("wortschatz-de-pairs.txt").use { p ->
+                ctx.assets.open("dach-alltag.txt").use { e ->
+                    app.opendictate.android.core.WordFrequency.load(w, p, e)
+                }
+            }
+        }
+        assertTrue("Expected real bigrams loaded from APK assets", freq.pairCount("Problem", "kein") >= 100)
+        val engine = app.opendictate.android.core.AutocorrectEngine(frequency = freq)
+        assertEquals("Verantwortung", engine.suggestions("beranrwortung", previousWord = "die").best)
+        assertEquals("Problem", engine.suggestions("Proben", previousWord = "kein").best)
+        val heiltn = engine.suggestions("heiltn", previousWord = "pala")
+        val offered = listOfNotNull(heiltn.best, heiltn.second).map { it.lowercase() }
+        assertTrue("Expected 'heilt' in $offered", "heilt" in offered)
+
+        // Everyday contractions, slang, uncensored profanity, and umlaut rewrites:
+        assertEquals("geht's", engine.suggestions("gehts", previousWord = "wie").best)
+        assertEquals("don't", engine.suggestions("dont").best)
+        assertTrue("Everyday slang 'hab' must not be autocorrected away", !engine.suggestions("hab").replacesOnSpace)
+        assertTrue("Everyday slang 'digga' must not be autocorrected away", !engine.suggestions("digga").replacesOnSpace)
+        assertTrue("Uncensored 'scheiße' must not be censored", !engine.suggestions("scheiße").replacesOnSpace)
+        assertTrue("Uncensored 'ficken' must not be censored", !engine.suggestions("ficken").replacesOnSpace)
+    }
+
+    @Test
+    fun mainActivityLaunchesCleanlyWithSettingsAndTestFields() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertNotNull(root)
+                val views = ArrayList<View>()
+                root.findViewsWithText(views, "Haptik beim Tippen (Vibration)", View.FIND_VIEWS_WITH_TEXT)
+                assertTrue("Expected haptic feedback toggle in MainActivity", views.isNotEmpty())
+
+                val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                    activity,
+                    android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val expectedMicLabel = if (hasMic) "Mikrofon freigegeben ✓" else "Mikrofon freigeben"
+                val micViews = ArrayList<View>()
+                root.findViewsWithText(micViews, expectedMicLabel, View.FIND_VIEWS_WITH_TEXT)
+                assertTrue("Expected mic button '$expectedMicLabel'", micViews.isNotEmpty())
+
+                val plane = KeyboardPlaneView(activity)
+                plane.isHapticFeedbackEnabled = false
+                assertTrue(
+                    "Disabled isHapticFeedbackEnabled must suppress performHapticFeedback",
+                    !plane.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                )
+            }
+        }
+    }
+
+    private open class StubListener : KeyboardPlaneView.Listener {
+        override fun onCharacter(text: String, keyChar: Char?, offsetDx: Float, offsetDy: Float) = Unit
+        override fun onPunctuation(mark: String) = Unit
+        override fun onSpace() = Unit
+        override fun onCursorMove(steps: Int) = Unit
+        override fun onBackspaceChar() = Unit
+        override fun onBackspaceWord() = Unit
+        override fun onShift() = Unit
+        override fun onModeSwitch() = Unit
+        override fun onEmojiTap() = Unit
+        override fun onEmojiLongPress() = Unit
+        override fun onEnter() = Unit
+        override fun onSwipeCompleted(points: List<SwipeDecoder.TracePoint>) = Unit
+        override fun onOneHandedChange(mode: KeyboardPreferences.OneHandedMode) = Unit
+        override fun onPopupStateChanged(popup: KeyboardPlaneView.PopupState?) = Unit
+    }
+}

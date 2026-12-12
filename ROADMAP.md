@@ -81,21 +81,25 @@ Datenschutz-Dialoge ungeprüfter iOS-Versionen.
 
 ## Track Android
 
-**Stand:** Noch kein App-Code; Bastis Testgerät (**Pixel 11 Pro XL**) ist seit dem
-8. Dezember 2026 da, der Bau startet jetzt. Anders als iOS erlaubt Android eine eigene
-Tastatur (IME) mit direktem Mikrofon-Zugriff ohne App-Umweg. Das Trainings- und
-Eval-Paket für das gemeinsame DACH-Tippmodell liegt unter
+**Stand:** Erster lauffähiger Tastatur-Prototyp (IME + Begleit-App) unter
+[android/](android/README.md) für Bastis **Pixel 11 Pro XL**: deutsche QWERTZ-Tastatur
+mit direkter Mikrofon-Taste (ohne App-Umweg), 100 % lokales Parakeet TDT 0.6B v3 INT8
+über ONNX Runtime (SHA-256-geprüfter Download gegen `fixtures/local-models/manifest.json`),
+Autokorrektur mit Wortschatz-50k + `TokenPolicy` + rückwirkender `t-1`-Reparatur samt
+1-Tap-Undo, begrenzter Audio-Rettung (max. 5 / 24 Std.) und vorbereitetem Hook für
+`opendictate_typing_lm_int8.onnx`. Kein Cloud-/API-Schlüssel-Onboarding. Das Trainings-
+und Eval-Paket für das gemeinsame DACH-Tippmodell liegt unter
 [training/dach-typing-lm/](training/dach-typing-lm/README.md).
 
 **Nächste Schritte:**
 
-1. Eigenes DACH-Tippmodell (~38M Parameter, rein permissive Daten ohne `CC-BY-SA`)
+1. Debug-APK am Pixel 11 Pro XL live testen (Mikrofon, Parakeet-Download, echtes Diktat,
+   QWERTZ-Tippen + `t-1`-Korrektur in Messenger & Notizen).
+2. Eigenes DACH-Tippmodell (~38M Parameter, rein permissive Daten ohne `CC-BY-SA`)
    auf den 4× DGX Spark (`levo-1..4`) trainieren, gegen `HexTypingLM-38M` messen und
-   als ONNX int8 (Android) sowie Core ML fp16 (iOS) exportieren.
-2. Android-Tastatur-Prototyp (IME) für Bastis Pixel 11 Pro XL: QWERTZ + Mikrofon-Taste,
-   lokales Parakeet via ONNX, lokale Offline-Übersetzung, Schutzregeln + DACH-Tippmodell
-   und gleiche Recovery-/Datenschutzregeln ([PRIVACY](PRIVACY.md)). Kein Cloud-/API-Schlüssel-Onboarding.
-3. Android-Beta per APK oder Google-Play-Testgruppe (nur mit Bastis Go).
+   als ONNX int8 (Android) sowie Core ML fp16 (iOS) exportieren und einhängen.
+3. Lokale Offline-Übersetzung ergänzen und Android-Beta per APK oder Google-Play-Testgruppe
+   vorbereiten (Veröffentlichung nur mit Bastis Go).
 
 ## Track Windows
 
