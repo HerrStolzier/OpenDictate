@@ -8,13 +8,22 @@ use std::path::{Path, PathBuf};
 
 use hound::{SampleFormat, WavReader};
 
-use crate::ort_ffi::{InputData, Runtime, Session};
+use crate::ort_ffi::{
+    optimal_infer_threads, ExecutionProviderPreference, InputData, Runtime, Session,
+};
 use crate::{model_store, policy, settings, spoken_numbers, tr};
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 const MAX_TOKENS_PER_FRAME: usize = 10;
 const MAX_TRANSLATION_STEPS: usize = 256;
-const INFER_THREADS: usize = 4;
+const MAX_SINGLE_PASS_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 15;
+const PAUSE_WINDOW_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 20; // 50 ms
+const PAUSE_SILENCE_THRESHOLD_DB: f32 = -42.0;
+const MIN_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 3;
+const PAUSE_SILENCE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 55 / 100; // 0.55 s
+const MAX_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 145 / 10; // 14.5 s
+const TAIL_PADDING_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 15 / 100; // 0.15 s
+const MIN_FINAL_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 35 / 100; // 0.35 s
 
 /// Decodes a WAV buffer (any channel count, 16/24/32-bit PCM or 32-bit float,
 /// any sample rate) into 16 kHz mono float32 samples in `[-1.0, 1.0]`.
@@ -129,11 +138,22 @@ pub struct ParakeetEngine {
 
 impl ParakeetEngine {
     pub fn load(rt: &Runtime, speech_dir: &Path) -> Result<Self, String> {
-        let preprocessor = rt.load_session(&speech_dir.join("nemo128.onnx"), 2)?;
-        let encoder =
-            rt.load_session(&speech_dir.join("encoder-model.int8.onnx"), INFER_THREADS)?;
-        let decoder_joint =
-            rt.load_session(&speech_dir.join("decoder_joint-model.int8.onnx"), 2)?;
+        let encoder_threads = optimal_infer_threads();
+        let preprocessor = rt.load_session_with_ep(
+            &speech_dir.join("nemo128.onnx"),
+            2,
+            ExecutionProviderPreference::Cpu,
+        )?;
+        let encoder = rt.load_session_with_ep(
+            &speech_dir.join("encoder-model.int8.onnx"),
+            encoder_threads,
+            ExecutionProviderPreference::from_env(),
+        )?;
+        let decoder_joint = rt.load_session_with_ep(
+            &speech_dir.join("decoder_joint-model.int8.onnx"),
+            2,
+            ExecutionProviderPreference::Cpu,
+        )?;
 
         let vocab_text = fs::read_to_string(speech_dir.join("vocab.txt")).map_err(|_| {
             tr!(
@@ -197,6 +217,28 @@ impl ParakeetEngine {
     }
 
     pub fn transcribe_pcm16k(&mut self, pcm: &[f32]) -> Result<String, String> {
+        if pcm.len() <= MAX_SINGLE_PASS_SAMPLES {
+            return self.transcribe_pcm16k_single(pcm);
+        }
+        let spans = split_pcm_on_pauses(pcm);
+        if spans.is_empty() {
+            return Ok(String::new());
+        }
+        if spans.len() == 1 {
+            let (start, end) = spans[0];
+            return self.transcribe_pcm16k_single(&pcm[start..end]);
+        }
+        let mut parts = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            let part = self.transcribe_pcm16k_single(&pcm[start..end])?;
+            if !part.is_empty() {
+                parts.push(part);
+            }
+        }
+        Ok(join_chunk_transcripts(&parts))
+    }
+
+    fn transcribe_pcm16k_single(&mut self, pcm: &[f32]) -> Result<String, String> {
         let wave_shape = [1i64, pcm.len() as i64];
         let len_shape = [1i64];
         let wave_len = [pcm.len() as i64];
@@ -312,6 +354,121 @@ impl ParakeetEngine {
         }
         Ok(text.trim_start_matches(' ').to_string())
     }
+}
+
+fn window_db(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return -160.0;
+    }
+    let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+    let rms = (sum_sq / (samples.len() as f32)).sqrt();
+    20.0 * rms.max(1e-7).log10()
+}
+
+/// Splits long 16 kHz mono audio on natural speech pauses (capped at 14.5 s)
+/// so Conformer attention stays fast and peak memory stays flat on 30-90 s dictations.
+pub(crate) fn split_pcm_on_pauses(pcm: &[f32]) -> Vec<(usize, usize)> {
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_has_speech = false;
+    let mut silence_since_speech = 0usize;
+    let mut last_speech = 0usize;
+    let mut pos = 0usize;
+
+    while pos < pcm.len() {
+        let next = (pos + PAUSE_WINDOW_SAMPLES).min(pcm.len());
+        let len = next - pos;
+        let db = window_db(&pcm[pos..next]);
+
+        if db >= PAUSE_SILENCE_THRESHOLD_DB {
+            if !chunk_has_speech {
+                let lead_in = (pos - chunk_start).min(TAIL_PADDING_SAMPLES);
+                chunk_start = pos - lead_in;
+                chunk_has_speech = true;
+            }
+            silence_since_speech = 0;
+            last_speech = next;
+        } else if chunk_has_speech {
+            silence_since_speech += len;
+        } else if next > TAIL_PADDING_SAMPLES {
+            chunk_start = chunk_start.max(next - TAIL_PADDING_SAMPLES);
+        }
+
+        if chunk_has_speech {
+            let span_len = next - chunk_start;
+            if span_len >= MIN_CHUNK_SAMPLES && silence_since_speech >= PAUSE_SILENCE_SAMPLES {
+                let cut = next.min(last_speech + TAIL_PADDING_SAMPLES);
+                if cut > chunk_start {
+                    spans.push((chunk_start, cut));
+                }
+                chunk_start = cut;
+                chunk_has_speech = false;
+                silence_since_speech = 0;
+            } else if span_len >= MAX_CHUNK_SAMPLES {
+                spans.push((chunk_start, next));
+                chunk_start = next;
+                chunk_has_speech = false;
+                silence_since_speech = 0;
+            }
+        }
+
+        pos = next;
+    }
+
+    if chunk_has_speech {
+        let end = pcm.len().min(last_speech + TAIL_PADDING_SAMPLES);
+        let len = end.saturating_sub(chunk_start);
+        if len >= MIN_FINAL_CHUNK_SAMPLES || spans.is_empty() {
+            spans.push((chunk_start, end));
+        }
+    }
+
+    spans
+}
+
+fn normalized_boundary_word(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+pub(crate) fn join_chunk_transcripts(chunks: &[String]) -> String {
+    let mut combined: Vec<String> = Vec::new();
+    let mut ended_with_terminal = false;
+
+    for raw in chunks {
+        let clean = policy::sanitize_transcript(raw);
+        let words: Vec<&str> = clean.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut drop_prefix = 0usize;
+        if !combined.is_empty() && !ended_with_terminal {
+            let max_overlap = 2.min(combined.len()).min(words.len());
+            for overlap in (1..=max_overlap).rev() {
+                let tail_matches = (0..overlap).all(|i| {
+                    let a = normalized_boundary_word(&combined[combined.len() - overlap + i]);
+                    let b = normalized_boundary_word(words[i]);
+                    !a.is_empty() && a == b
+                });
+                if tail_matches {
+                    drop_prefix = overlap;
+                    break;
+                }
+            }
+        }
+        for w in &words[drop_prefix..] {
+            combined.push((*w).to_string());
+        }
+        ended_with_terminal = combined
+            .last()
+            .and_then(|w| w.chars().last())
+            .is_some_and(|c| matches!(c, '.' | '!' | '?' | ':' | ';'));
+    }
+
+    policy::sanitize_transcript(&combined.join(" "))
 }
 
 fn argmax(slice: &[f32]) -> usize {
@@ -503,8 +660,16 @@ pub struct BergamotPair {
 
 impl BergamotPair {
     pub fn load(rt: &Runtime, pair_dir: &Path) -> Result<Self, String> {
-        let encoder = rt.load_session(&pair_dir.join("encoder_model.int8.onnx"), 2)?;
-        let decoder = rt.load_session(&pair_dir.join("decoder_model_merged.int8.onnx"), 2)?;
+        let encoder = rt.load_session_with_ep(
+            &pair_dir.join("encoder_model.int8.onnx"),
+            2,
+            ExecutionProviderPreference::Cpu,
+        )?;
+        let decoder = rt.load_session_with_ep(
+            &pair_dir.join("decoder_model_merged.int8.onnx"),
+            2,
+            ExecutionProviderPreference::Cpu,
+        )?;
         let tokenizer = SpUnigram::load(pair_dir)?;
 
         let past_count = decoder
@@ -1024,6 +1189,43 @@ mod tests {
             "{tr_err}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_chunker_splits_long_audio_under_15s_and_joins_cleanly() {
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let mut pcm = Vec::new();
+        // 0.5 s silence, 11 s speech, 0.7 s pause, 10 s speech, 0.7 s pause, 5 s speech
+        pcm.extend(vec![0.0f32; sr / 2]);
+        pcm.extend(vec![0.25f32; sr * 11]);
+        pcm.extend(vec![0.0f32; sr * 7 / 10]);
+        pcm.extend(vec![0.25f32; sr * 10]);
+        pcm.extend(vec![0.0f32; sr * 7 / 10]);
+        pcm.extend(vec![0.25f32; sr * 5]);
+
+        let spans = split_pcm_on_pauses(&pcm);
+        assert_eq!(spans.len(), 3);
+        for (start, end) in &spans {
+            assert!(end > start);
+            assert!(end - start <= MAX_CHUNK_SAMPLES);
+        }
+
+        // Continuous 32 s speech hard-splits at 14.5 s boundaries.
+        let nonstop = vec![0.2f32; sr * 32];
+        let hard = split_pcm_on_pauses(&nonstop);
+        assert_eq!(hard.len(), 3);
+        assert_eq!(hard[0].1 - hard[0].0, MAX_CHUNK_SAMPLES);
+        assert_eq!(hard[1].1 - hard[1].0, MAX_CHUNK_SAMPLES);
+
+        // Chunk transcript joining deduplicates boundary repeat only without terminal punctuation.
+        assert_eq!(
+            join_chunk_transcripts(&[
+                "Wir fahren heute Nachmittag".to_string(),
+                "heute Nachmittag nach Zürich.".to_string(),
+                "Zürich ist schön.".to_string(),
+            ]),
+            "Wir fahren heute Nachmittag nach Zürich. Zürich ist schön."
+        );
     }
 
     #[test]

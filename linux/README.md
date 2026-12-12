@@ -169,6 +169,13 @@ opendictate model remove all        # delete all local models and stop the worke
 - **German numbers as digits:** spoken German times and numbers from 13 upwards
   are formatted as digits automatically before optional translation (e.g.
   `14:30 Uhr`, `24`, `100 Prozent`, `50 Euro`).
+- **Hardware acceleration and long dictations:** long recordings (>15 s) are
+  split automatically at natural speech pauses to keep transcription fast and
+  memory flat. If your `libonnxruntime.so` includes a GPU or accelerator
+  provider (CUDA, ROCm, MIGraphX, OpenVINO), OpenDictate probes it
+  automatically and falls back silently to CPU; override with
+  `OPENDICTATE_ORT_EP=cpu|cuda|rocm|migraphx|openvino|auto` and
+  `OPENDICTATE_ORT_THREADS=1..16`.
 
 **By hand instead:**
 
