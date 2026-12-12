@@ -109,6 +109,51 @@ enum AudioPreprocessor {
         )
     }
 
+    /// Scans a recorded audio file in 50 ms windows and returns natural
+    /// pause-aligned chunk spans for long recordings. Returns an empty list
+    /// when the file cannot be read or does not need splitting.
+    static func planPauseChunks(
+        audioURL: URL,
+        minimumDurationToSplit: TimeInterval = 18.0
+    ) -> (spans: [AudioChunkSpan], sampleRate: Double)? {
+        guard let file = try? AVAudioFile(forReading: audioURL) else { return nil }
+        let format = file.processingFormat
+        let sampleRate = format.sampleRate
+        guard sampleRate > 0 else { return nil }
+        let totalDuration = Double(file.length) / sampleRate
+        guard totalDuration >= minimumDurationToSplit else { return nil }
+
+        let channelCount = max(1, Int(format.channelCount))
+        let windowFrameCount = AVAudioFrameCount(max(1, Int(sampleRate * 0.05)))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: windowFrameCount) else {
+            return nil
+        }
+
+        let config = StreamingChunkConfig(
+            sampleRate: Int(sampleRate.rounded()),
+            silenceThresholdDb: Config.silenceThresholdDb
+        )
+        var planner = StreamingChunkPlanner(config: config)
+        var spans: [AudioChunkSpan] = []
+
+        while file.framePosition < file.length {
+            let remaining = AVAudioFrameCount(min(Int64(windowFrameCount), file.length - file.framePosition))
+            guard (try? file.read(into: buffer, frameCount: remaining)) != nil else { return nil }
+            let frameLength = Int(buffer.frameLength)
+            guard frameLength > 0 else { break }
+            let window = windowPower(buffer: buffer, channelCount: channelCount, frameLength: frameLength)
+            let db = AudioLevels.decibels(sumSquares: window.sumSquares, count: window.count)
+            if let span = planner.append(sampleCount: frameLength, db: db) {
+                spans.append(span)
+            }
+        }
+        if let tail = planner.finish() {
+            spans.append(tail)
+        }
+        guard spans.count >= 2 else { return nil }
+        return (spans, sampleRate)
+    }
+
     private static func windowPower(
         buffer: AVAudioPCMBuffer,
         channelCount: Int,

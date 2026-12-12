@@ -108,28 +108,28 @@ struct OrtApi {
         *mut *mut OrtValue,
     ) -> OrtStatusPtr, // 9
     create_session_options: unsafe extern "system" fn(*mut *mut OrtSessionOptions) -> OrtStatusPtr, // 10
-    set_optimized_model_file_path: *const c_void,   // 11
-    clone_session_options: *const c_void,           // 12
-    set_session_execution_mode: *const c_void,      // 13
-    enable_profiling: *const c_void,                // 14
-    disable_profiling: *const c_void,               // 15
-    enable_mem_pattern: *const c_void,              // 16
-    disable_mem_pattern: *const c_void,             // 17
-    enable_cpu_mem_arena: *const c_void,            // 18
-    disable_cpu_mem_arena: *const c_void,           // 19
-    set_session_log_id: *const c_void,              // 20
+    set_optimized_model_file_path: *const c_void, // 11
+    clone_session_options: *const c_void,         // 12
+    set_session_execution_mode: *const c_void,    // 13
+    enable_profiling: *const c_void,              // 14
+    disable_profiling: *const c_void,             // 15
+    enable_mem_pattern: unsafe extern "system" fn(*mut OrtSessionOptions) -> OrtStatusPtr, // 16
+    disable_mem_pattern: *const c_void,           // 17
+    enable_cpu_mem_arena: unsafe extern "system" fn(*mut OrtSessionOptions) -> OrtStatusPtr, // 18
+    disable_cpu_mem_arena: *const c_void,         // 19
+    set_session_log_id: *const c_void,            // 20
     set_session_log_verbosity_level: *const c_void, // 21
-    set_session_log_severity_level: *const c_void,  // 22
+    set_session_log_severity_level: *const c_void, // 22
     set_session_graph_optimization_level:
         unsafe extern "system" fn(*mut OrtSessionOptions, i32) -> OrtStatusPtr, // 23
     set_intra_op_num_threads:
         unsafe extern "system" fn(*mut OrtSessionOptions, c_int) -> OrtStatusPtr, // 24
     set_inter_op_num_threads:
         unsafe extern "system" fn(*mut OrtSessionOptions, c_int) -> OrtStatusPtr, // 25
-    create_custom_op_domain: *const c_void,         // 26
-    custom_op_domain_add: *const c_void,            // 27
-    add_custom_op_domain: *const c_void,            // 28
-    register_custom_ops_library: *const c_void,     // 29
+    create_custom_op_domain: *const c_void,       // 26
+    custom_op_domain_add: *const c_void,          // 27
+    add_custom_op_domain: *const c_void,          // 28
+    register_custom_ops_library: *const c_void,   // 29
     session_get_input_count:
         unsafe extern "system" fn(*const OrtSession, *mut usize) -> OrtStatusPtr, // 30
     session_get_output_count:
@@ -249,7 +249,90 @@ pub const SYSTEM_ORT_PATHS: &[&str] = &[
     "/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1",
     "/usr/lib/aarch64-linux-gnu/libonnxruntime.so",
     "/usr/lib/aarch64-linux-gnu/libonnxruntime.so.1",
+    "/usr/local/lib/libonnxruntime.so",
+    "/usr/local/lib/libonnxruntime.so.1",
 ];
+
+/// Requested ONNX Runtime execution provider policy (`OPENDICTATE_ORT_EP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionProviderPreference {
+    Auto,
+    Cpu,
+    Cuda,
+    Rocm,
+    MiGraphX,
+    OpenVino,
+    CoreMl,
+}
+
+impl ExecutionProviderPreference {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Self::Cpu,
+            "cuda" => Self::Cuda,
+            "rocm" => Self::Rocm,
+            "migraphx" => Self::MiGraphX,
+            "openvino" => Self::OpenVino,
+            "coreml" => Self::CoreMl,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("OPENDICTATE_ORT_EP")
+            .map(|v| Self::parse(&v))
+            .unwrap_or(Self::Auto)
+    }
+}
+
+/// Execution provider actually attached to an ONNX Runtime session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveProvider {
+    Cpu,
+    Cuda,
+    Rocm,
+    MiGraphX,
+    OpenVino,
+    CoreMl,
+}
+
+impl ActiveProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
+            Self::MiGraphX => "migraphx",
+            Self::OpenVino => "openvino",
+            Self::CoreMl => "coreml",
+        }
+    }
+}
+
+/// Computes intra-op inference thread count for heavy encoder workloads.
+///
+/// Honors `OPENDICTATE_ORT_THREADS` (clamped to `1..=16`); otherwise picks half
+/// of available logical cores clamped to `2..=8` so INT8 matrix multiplies avoid
+/// hyperthreading contention.
+pub fn optimal_infer_threads() -> usize {
+    if let Ok(raw) = std::env::var("OPENDICTATE_ORT_THREADS") {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            return clamp_infer_threads(parsed);
+        }
+    }
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    default_infer_threads_for_logical_cores(logical)
+}
+
+pub fn clamp_infer_threads(threads: usize) -> usize {
+    threads.clamp(1, 16)
+}
+
+pub fn default_infer_threads_for_logical_cores(logical: usize) -> usize {
+    (logical / 2).clamp(2, 8)
+}
 
 pub fn find_system_ort() -> Option<PathBuf> {
     SYSTEM_ORT_PATHS
@@ -365,32 +448,62 @@ impl Runtime {
     }
 
     pub fn load_session(&self, model_path: &Path, threads: usize) -> Result<Session, String> {
+        self.load_session_with_ep(model_path, threads, ExecutionProviderPreference::from_env())
+    }
+
+    pub fn load_session_with_ep(
+        &self,
+        model_path: &Path,
+        threads: usize,
+        preference: ExecutionProviderPreference,
+    ) -> Result<Session, String> {
         let api = self.inner.api;
         let c_path = CString::new(model_path.as_os_str().as_bytes())
             .map_err(|_| crate::tr!("Ungültiger Modellpfad.", "Invalid model path."))?;
-        let mut opts = ptr::null_mut();
-        // SAFETY: `opts` receives session options on null status.
-        check_status(api, unsafe { ((*api).create_session_options)(&mut opts) })?;
-        let setup_res = (|| {
-            check_status(api, unsafe {
-                ((*api).set_session_graph_optimization_level)(opts, ORT_ENABLE_ALL)
-            })?;
-            check_status(api, unsafe {
-                ((*api).set_intra_op_num_threads)(opts, threads.clamp(1, 8) as c_int)
-            })?;
-            check_status(api, unsafe { ((*api).set_inter_op_num_threads)(opts, 1) })
-        })();
-        if let Err(err) = setup_res {
-            unsafe { ((*api).release_session_options)(opts) };
-            return Err(err);
-        }
 
+        let candidates = candidate_providers(preference);
         let mut session = ptr::null_mut();
-        // SAFETY: `env`, `c_path` and `opts` are valid; `opts` can be released after `create_session`.
-        let status =
-            unsafe { ((*api).create_session)(self.inner.env, c_path.as_ptr(), opts, &mut session) };
-        unsafe { ((*api).release_session_options)(opts) };
-        check_status(api, status)?;
+        let mut active_provider = ActiveProvider::Cpu;
+        let mut last_err: Option<String> = None;
+
+        for candidate in candidates {
+            let mut opts = ptr::null_mut();
+            // SAFETY: `opts` receives session options on null status.
+            check_status(api, unsafe { ((*api).create_session_options)(&mut opts) })?;
+            let setup_res = configure_base_session_options(api, opts, threads);
+            if let Err(err) = setup_res {
+                unsafe { ((*api).release_session_options)(opts) };
+                return Err(err);
+            }
+            if candidate != ActiveProvider::Cpu
+                && !try_append_execution_provider(self.inner._handle, api, opts, candidate)
+            {
+                unsafe { ((*api).release_session_options)(opts) };
+                continue;
+            }
+            let mut created = ptr::null_mut();
+            // SAFETY: `env`, `c_path` and `opts` are valid; `opts` can be released after `create_session`.
+            let status = unsafe {
+                ((*api).create_session)(self.inner.env, c_path.as_ptr(), opts, &mut created)
+            };
+            unsafe { ((*api).release_session_options)(opts) };
+            match check_status(api, status) {
+                Ok(()) => {
+                    session = created;
+                    active_provider = candidate;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    // Fall through to the next candidate (ending with CPU).
+                }
+            }
+        }
+        if session.is_null() {
+            return Err(last_err.unwrap_or_else(|| {
+                "ONNX Runtime: could not create inference session".to_string()
+            }));
+        }
 
         let mut allocator = ptr::null_mut();
         if let Err(err) = check_status(api, unsafe {
@@ -428,6 +541,7 @@ impl Runtime {
                 ptr: session,
                 inputs,
                 outputs,
+                provider: active_provider,
             }),
             Err(err) => {
                 unsafe { ((*api).release_session)(session) };
@@ -435,6 +549,151 @@ impl Runtime {
             }
         }
     }
+}
+
+fn configure_base_session_options(
+    api: *const OrtApi,
+    opts: *mut OrtSessionOptions,
+    threads: usize,
+) -> Result<(), String> {
+    check_status(api, unsafe {
+        ((*api).set_session_graph_optimization_level)(opts, ORT_ENABLE_ALL)
+    })?;
+    // Best-effort memory arena & pattern planning cut per-call allocations.
+    let mem_pat = unsafe { ((*api).enable_mem_pattern)(opts) };
+    if !mem_pat.is_null() {
+        unsafe { ((*api).release_status)(mem_pat) };
+    }
+    let arena = unsafe { ((*api).enable_cpu_mem_arena)(opts) };
+    if !arena.is_null() {
+        unsafe { ((*api).release_status)(arena) };
+    }
+    check_status(api, unsafe {
+        ((*api).set_intra_op_num_threads)(opts, clamp_infer_threads(threads) as c_int)
+    })?;
+    check_status(api, unsafe { ((*api).set_inter_op_num_threads)(opts, 1) })
+}
+
+fn candidate_providers(preference: ExecutionProviderPreference) -> Vec<ActiveProvider> {
+    match preference {
+        ExecutionProviderPreference::Cpu => vec![ActiveProvider::Cpu],
+        ExecutionProviderPreference::Cuda => vec![ActiveProvider::Cuda, ActiveProvider::Cpu],
+        ExecutionProviderPreference::Rocm => vec![ActiveProvider::Rocm, ActiveProvider::Cpu],
+        ExecutionProviderPreference::MiGraphX => {
+            vec![ActiveProvider::MiGraphX, ActiveProvider::Cpu]
+        }
+        ExecutionProviderPreference::OpenVino => {
+            vec![ActiveProvider::OpenVino, ActiveProvider::Cpu]
+        }
+        ExecutionProviderPreference::CoreMl => vec![ActiveProvider::CoreMl, ActiveProvider::Cpu],
+        ExecutionProviderPreference::Auto => {
+            if cfg!(target_os = "macos") {
+                vec![ActiveProvider::CoreMl, ActiveProvider::Cpu]
+            } else {
+                vec![
+                    ActiveProvider::Cuda,
+                    ActiveProvider::Rocm,
+                    ActiveProvider::MiGraphX,
+                    ActiveProvider::OpenVino,
+                    ActiveProvider::Cpu,
+                ]
+            }
+        }
+    }
+}
+
+/// Probes optional hardware Execution Provider symbols in the loaded
+/// `libonnxruntime` shared library via `dlsym`. Returns `false` cleanly on
+/// CPU-only builds or when the accelerator cannot initialize.
+fn try_append_execution_provider(
+    handle: *mut c_void,
+    api: *const OrtApi,
+    opts: *mut OrtSessionOptions,
+    provider: ActiveProvider,
+) -> bool {
+    let status = match provider {
+        ActiveProvider::Cpu => return true,
+        ActiveProvider::Cuda => {
+            let sym = unsafe {
+                libc::dlsym(
+                    handle,
+                    c"OrtSessionOptionsAppendExecutionProvider_CUDA".as_ptr(),
+                )
+            };
+            if sym.is_null() {
+                return false;
+            }
+            // SAFETY: stable C export `OrtStatus* (*)(OrtSessionOptions*, int device_id)`.
+            let append: unsafe extern "C" fn(*mut OrtSessionOptions, c_int) -> OrtStatusPtr =
+                unsafe { std::mem::transmute(sym) };
+            unsafe { append(opts, 0) }
+        }
+        ActiveProvider::Rocm => {
+            let sym = unsafe {
+                libc::dlsym(
+                    handle,
+                    c"OrtSessionOptionsAppendExecutionProvider_ROCM".as_ptr(),
+                )
+            };
+            if sym.is_null() {
+                return false;
+            }
+            let append: unsafe extern "C" fn(*mut OrtSessionOptions, c_int) -> OrtStatusPtr =
+                unsafe { std::mem::transmute(sym) };
+            unsafe { append(opts, 0) }
+        }
+        ActiveProvider::MiGraphX => {
+            let sym = unsafe {
+                libc::dlsym(
+                    handle,
+                    c"OrtSessionOptionsAppendExecutionProvider_MIGraphX".as_ptr(),
+                )
+            };
+            if sym.is_null() {
+                return false;
+            }
+            let append: unsafe extern "C" fn(*mut OrtSessionOptions, c_int) -> OrtStatusPtr =
+                unsafe { std::mem::transmute(sym) };
+            unsafe { append(opts, 0) }
+        }
+        ActiveProvider::OpenVino => {
+            let sym = unsafe {
+                libc::dlsym(
+                    handle,
+                    c"OrtSessionOptionsAppendExecutionProvider_OpenVINO".as_ptr(),
+                )
+            };
+            if sym.is_null() {
+                return false;
+            }
+            // SAFETY: `OrtStatus* (*)(OrtSessionOptions*, const char* device_type)`.
+            let append: unsafe extern "C" fn(
+                *mut OrtSessionOptions,
+                *const c_char,
+            ) -> OrtStatusPtr = unsafe { std::mem::transmute(sym) };
+            unsafe { append(opts, c"".as_ptr()) }
+        }
+        ActiveProvider::CoreMl => {
+            let sym = unsafe {
+                libc::dlsym(
+                    handle,
+                    c"OrtSessionOptionsAppendExecutionProvider_CoreML".as_ptr(),
+                )
+            };
+            if sym.is_null() {
+                return false;
+            }
+            // SAFETY: `OrtStatus* (*)(OrtSessionOptions*, uint32_t coreml_flags)`.
+            let append: unsafe extern "C" fn(*mut OrtSessionOptions, u32) -> OrtStatusPtr =
+                unsafe { std::mem::transmute(sym) };
+            unsafe { append(opts, 0) }
+        }
+    };
+    if status.is_null() {
+        return true;
+    }
+    unsafe { ((*api).release_status)(status) };
+    false
 }
 
 fn check_status(api: *const OrtApi, status: OrtStatusPtr) -> Result<(), String> {
@@ -519,6 +778,7 @@ pub struct Session {
     ptr: *mut OrtSession,
     inputs: Vec<(CString, Vec<i64>)>,
     outputs: Vec<CString>,
+    provider: ActiveProvider,
 }
 
 // SAFETY: `OrtSession::Run` is thread-safe for concurrent/sequential calls; we
@@ -575,6 +835,10 @@ impl Drop for OrtValueGuard {
 }
 
 impl Session {
+    pub fn provider(&self) -> ActiveProvider {
+        self.provider
+    }
+
     pub fn input_names(&self) -> impl Iterator<Item = &str> {
         self.inputs.iter().filter_map(|(n, _)| n.to_str().ok())
     }
@@ -795,4 +1059,72 @@ fn extract_output(api: *const OrtApi, value: *mut OrtValue) -> Result<OutputTens
     })();
     unsafe { ((*api).release_tensor_type_and_shape_info)(info) };
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_provider_preference_parses_known_values_and_defaults_to_auto() {
+        assert_eq!(
+            ExecutionProviderPreference::parse("cpu"),
+            ExecutionProviderPreference::Cpu
+        );
+        assert_eq!(
+            ExecutionProviderPreference::parse("CUDA"),
+            ExecutionProviderPreference::Cuda
+        );
+        assert_eq!(
+            ExecutionProviderPreference::parse(" rocm "),
+            ExecutionProviderPreference::Rocm
+        );
+        assert_eq!(
+            ExecutionProviderPreference::parse("migraphx"),
+            ExecutionProviderPreference::MiGraphX
+        );
+        assert_eq!(
+            ExecutionProviderPreference::parse("openvino"),
+            ExecutionProviderPreference::OpenVino
+        );
+        assert_eq!(
+            ExecutionProviderPreference::parse("coreml"),
+            ExecutionProviderPreference::CoreMl
+        );
+        assert_eq!(
+            ExecutionProviderPreference::parse("auto"),
+            ExecutionProviderPreference::Auto
+        );
+        assert_eq!(
+            ExecutionProviderPreference::parse("unknown"),
+            ExecutionProviderPreference::Auto
+        );
+    }
+
+    #[test]
+    fn candidate_providers_always_end_with_cpu_fallback() {
+        for pref in [
+            ExecutionProviderPreference::Auto,
+            ExecutionProviderPreference::Cpu,
+            ExecutionProviderPreference::Cuda,
+            ExecutionProviderPreference::Rocm,
+            ExecutionProviderPreference::MiGraphX,
+            ExecutionProviderPreference::OpenVino,
+            ExecutionProviderPreference::CoreMl,
+        ] {
+            let list = candidate_providers(pref);
+            assert_eq!(list.last().copied(), Some(ActiveProvider::Cpu));
+        }
+    }
+
+    #[test]
+    fn infer_thread_heuristics_stay_within_safe_bounds() {
+        assert_eq!(default_infer_threads_for_logical_cores(1), 2);
+        assert_eq!(default_infer_threads_for_logical_cores(4), 2);
+        assert_eq!(default_infer_threads_for_logical_cores(8), 4);
+        assert_eq!(default_infer_threads_for_logical_cores(16), 8);
+        assert_eq!(default_infer_threads_for_logical_cores(64), 8);
+        assert_eq!(clamp_infer_threads(0), 1);
+        assert_eq!(clamp_infer_threads(32), 16);
+    }
 }
