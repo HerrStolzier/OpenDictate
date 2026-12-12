@@ -1301,3 +1301,9 @@ yaml	28000
 sql	30000
 html	30000
 css	30000
+allwissend	3000
+allwissende	1500
+allwissender	1500
+Autokorrektur	5000
+Autokorrekturen	1500
+autocorrect	3000

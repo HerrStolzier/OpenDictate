@@ -79,9 +79,36 @@ struct Autocorrect {
     /// the noun its capital after a word that is no article.
     static let backingNoun = 100
 
-    /// The word being typed: the letters right before the cursor.
+    /// Common German and Denglisch contractions typed without an apostrophe ("gehts" → "geht's").
+    static let contractions: [String: String] = [
+        "gehts": "geht's", "gibts": "gibt's", "habs": "hab's", "machs": "mach's", "kanns": "kann's",
+        "wars": "war's", "wärs": "wär's", "wirds": "wird's", "wies": "wie's", "wasn": "was'n",
+        "fürn": "für'n", "aufm": "auf'm", "mitm": "mit'm", "ausm": "aus'm", "vorm": "vor'm",
+        "nachm": "nach'm", "siehts": "sieht's", "läufts": "läuft's", "stimmts": "stimmt's",
+        "klappts": "klappt's", "reichts": "reicht's", "passts": "passt's", "lohnts": "lohnt's",
+        "hats": "hat's", "tuts": "tut's", "bleibts": "bleibt's", "kommts": "kommt's",
+        "ichs": "ich's", "mirs": "mir's", "dirs": "dir's", "ihms": "ihm's", "sone": "so'ne",
+        "sonem": "so'nem", "sonen": "so'nen", "soner": "so'ner", "halts": "halt's",
+        "dont": "don't", "cant": "can't", "wont": "won't", "didnt": "didn't", "doesnt": "doesn't",
+        "isnt": "isn't", "arent": "aren't", "wasnt": "wasn't", "werent": "weren't",
+        "havent": "haven't", "hasnt": "hasn't", "hadnt": "hadn't", "wouldnt": "wouldn't",
+        "couldnt": "couldn't", "shouldnt": "shouldn't", "thats": "that's", "whats": "what's",
+        "whos": "who's", "theres": "there's", "heres": "here's", "youre": "you're",
+        "theyre": "they're", "youve": "you've", "weve": "we've", "theyve": "they've",
+        "youll": "you'll", "youd": "you'd", "yall": "y'all"
+    ]
+
+    private static func isWordCharacter(_ c: Character) -> Bool {
+        c.isLetter || c == "-" || c == "'" || c == "’"
+    }
+
+    private static func trimLeadingApostrophes(_ s: String) -> String {
+        String(s.drop { $0 == "'" || $0 == "’" })
+    }
+
+    /// The word being typed: the letters (and interior hyphens/apostrophes) right before the cursor.
     static func currentWord(before text: String?) -> String {
-        String((text ?? "").reversed().prefix { $0.isLetter || $0 == "-" }.reversed())
+        trimLeadingApostrophes(String((text ?? "").reversed().prefix(while: isWordCharacter).reversed()))
     }
 
     /// The word before the one being typed, when only spaces lie between.
@@ -90,7 +117,7 @@ struct Autocorrect {
         rest = rest.dropLast(currentWord(before: text).count)
         guard rest.last == " " else { return nil }
         while rest.last == " " { rest = rest.dropLast() }
-        let word = String(rest.reversed().prefix { $0.isLetter || $0 == "-" }.reversed())
+        let word = trimLeadingApostrophes(String(rest.reversed().prefix(while: isWordCharacter).reversed()))
         return word.isEmpty ? nil : word
     }
 
@@ -104,9 +131,15 @@ struct Autocorrect {
         }
         let lowered = word.lowercased()
         let own = ownIndex.byLowercase(ownWords)[lowered]
+        if own == nil, let contraction = Self.contractions[lowered] {
+            return Suggestions(
+                typed: word, best: Self.matchingCase(contraction, typed: word), replacesOnSpace: true)
+        }
         // A capital at a sentence start keeps a word known ("Ab" for "ab").
+        // Colloquial, slang, regional, contraction, and uncensored profanity terms
+        // from `dach-alltag.txt` stay known even when Apple's UITextChecker omits or censors them.
         let known =
-            own != nil || checker.isWord(word, language: language)
+            own != nil || frequency.isColloquial(word) || checker.isWord(word, language: language)
             || (word != lowered && checker.isWord(lowered, language: language))
         if known {
             // A short word iOS knows but that is not among the list's 50,000
@@ -252,13 +285,13 @@ struct Autocorrect {
     /// Two known words a lost space glued together ("undwas" → "und was"),
     /// each at least two letters; of several splits the most even one.
     private func spaced(_ word: String) -> (text: String, shortest: Int)? {
-        guard word.count >= 4, !word.contains("-") else { return nil }
+        guard word.count >= 4, !word.contains("-"), !word.contains("'"), !word.contains("’") else { return nil }
         let letters = Array(word)
         let own = ownIndex.byLowercase(ownWords)
         // Each string is asked once: this runs at every key of an unknown word.
         let known = { (part: String) in
             let lowered = part.lowercased()
-            return own[lowered] != nil || checker.isWord(part, language: language)
+            return own[lowered] != nil || frequency.isColloquial(part) || checker.isWord(part, language: language)
                 || (part != lowered && checker.isWord(lowered, language: language))
         }
         let cuts = (2...(letters.count - 2)).sorted { abs(2 * $0 - letters.count) < abs(2 * $1 - letters.count) }
