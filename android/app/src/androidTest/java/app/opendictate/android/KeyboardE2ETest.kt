@@ -164,7 +164,9 @@ class KeyboardE2ETest {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val freq = ctx.assets.open("wortschatz-de.txt").use { w ->
             ctx.assets.open("wortschatz-de-pairs.txt").use { p ->
-                app.opendictate.android.core.WordFrequency.load(w, p)
+                ctx.assets.open("dach-alltag.txt").use { e ->
+                    app.opendictate.android.core.WordFrequency.load(w, p, e)
+                }
             }
         }
         assertTrue("Expected real bigrams loaded from APK assets", freq.pairCount("Problem", "kein") >= 100)
@@ -174,6 +176,14 @@ class KeyboardE2ETest {
         val heiltn = engine.suggestions("heiltn", previousWord = "pala")
         val offered = listOfNotNull(heiltn.best, heiltn.second).map { it.lowercase() }
         assertTrue("Expected 'heilt' in $offered", "heilt" in offered)
+
+        // Everyday contractions, slang, uncensored profanity, and umlaut rewrites:
+        assertEquals("geht's", engine.suggestions("gehts", previousWord = "wie").best)
+        assertEquals("don't", engine.suggestions("dont").best)
+        assertTrue("Everyday slang 'hab' must not be autocorrected away", !engine.suggestions("hab").replacesOnSpace)
+        assertTrue("Everyday slang 'digga' must not be autocorrected away", !engine.suggestions("digga").replacesOnSpace)
+        assertTrue("Uncensored 'scheiße' must not be censored", !engine.suggestions("scheiße").replacesOnSpace)
+        assertTrue("Uncensored 'ficken' must not be censored", !engine.suggestions("ficken").replacesOnSpace)
     }
 
     @Test

@@ -51,6 +51,7 @@ import app.opendictate.android.core.RetroactiveRepair
 import app.opendictate.android.core.SpokenTextFormatter
 import app.opendictate.android.core.Suggestions
 import app.opendictate.android.core.SwipeDecoder
+import app.opendictate.android.core.TokenPolicy
 import app.opendictate.android.core.WordFrequency
 import app.opendictate.android.speech.AudioRecorder
 import app.opendictate.android.speech.ModelManager
@@ -106,6 +107,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private var retroJob: Job? = null
     private var statusClearJob: Job? = null
     private var adaptiveSaveCounter = 0
+    private val sessionUnseenWordCounts = HashMap<String, Int>(64)
 
     private var shiftState = ShiftState.ONCE
     private var lastShiftTapMs = 0L
@@ -165,12 +167,17 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             blockedWords = savedBlocked
         )
 
-        // Load German 50k word + bigram list, Unicode emoji catalog, and optional ONNX LM off UI thread.
+        // Load German 50k word + bigram list + DACH everyday/slang/contractions lexicon, emojis, and ONNX LM off UI thread.
         scope.launch(Dispatchers.IO) {
             val freq = runCatching {
                 assets.open("wortschatz-de.txt").use { w ->
                     assets.open("wortschatz-de-pairs.txt").use { p ->
-                        WordFrequency.load(w, p)
+                        val extra = runCatching { assets.open("dach-alltag.txt") }.getOrNull()
+                        if (extra != null) {
+                            extra.use { e -> WordFrequency.load(w, p, e) }
+                        } else {
+                            WordFrequency.load(w, p)
+                        }
                     }
                 }
             }.getOrDefault(WordFrequency())
@@ -689,6 +696,25 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             ic.commitText(" ", 1)
             localBuffer.append(" ")
             if (lastSelectionEnd >= 0) lastSelectionEnd += 1
+            // Privacy-safe 2-use local learning: if the user types an unknown slang/name twice
+            // in non-password fields without accepting a replacement, learn it locally.
+            if (allowAutocorrectForField &&
+                word.length in 2..24 &&
+                word.all { it.isLetter() || it == '\'' || it == '\u2019' || it == '-' } &&
+                !wordFrequency.isKnown(word) &&
+                !autocorrect.isBlocked(word) &&
+                !TokenPolicy.shouldSkipAutocorrect(word)
+            ) {
+                val key = word.lowercase()
+                val seenCount = (sessionUnseenWordCounts[key] ?: 0) + 1
+                if (seenCount >= 2) {
+                    sessionUnseenWordCounts.remove(key)
+                    autocorrect.rememberOwnWord(word)
+                    prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
+                } else if (sessionUnseenWordCounts.size < 256) {
+                    sessionUnseenWordCounts[key] = seenCount
+                }
+            }
         }
 
         // Background retroactive t-1 repair (never blocks UI thread!).

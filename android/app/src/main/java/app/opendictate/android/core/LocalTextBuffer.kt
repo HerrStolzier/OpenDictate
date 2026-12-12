@@ -138,11 +138,11 @@ class LocalTextBuffer {
         if (i == 0) return sb.length
         if (sb[i - 1] == '\n') return sb.length - (i - 1)
         // If trailing char is punctuation or emoji, delete one cluster plus trailing spaces.
-        if (!sb[i - 1].isLetterOrDigit() && sb[i - 1] != '-') {
+        if (!sb[i - 1].isLetterOrDigit() && sb[i - 1] != '-' && sb[i - 1] != '\'' && sb[i - 1] != '\u2019') {
             val grapheme = EmojiCatalog.lastGraphemeLength(sb.substring(0, i))
             return sb.length - maxOf(0, i - grapheme)
         }
-        while (i > 0 && (sb[i - 1].isLetterOrDigit() || sb[i - 1] == '-')) i--
+        while (i > 0 && (sb[i - 1].isLetterOrDigit() || sb[i - 1] == '-' || sb[i - 1] == '\'' || sb[i - 1] == '\u2019')) i--
         return sb.length - i
     }
 

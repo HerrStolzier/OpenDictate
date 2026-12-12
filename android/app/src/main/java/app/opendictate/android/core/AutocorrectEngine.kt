@@ -102,9 +102,40 @@ class AutocorrectEngine(
         }
 
         val inlineEmoji = EmojiCatalog.suggestForWord(word)
+
+        // Direct apostrophe-contraction expansion (e.g. "gehts" -> "geht's", "dont" -> "don't").
+        val contraction = CONTRACTIONS[word.lowercase()]
+        if (contraction != null && !isBlocked(contraction)) {
+            val cased = matchingCase(contraction, word)
+            return Suggestions(
+                typed = word,
+                best = cased,
+                second = inlineEmoji,
+                replacesOnSpace = true,
+                candidatesForRetroactive = listOf(cased, word)
+            )
+        }
+
         val known = frequency.isKnown(word)
         if (known) {
             return suggestionsForKnownWord(word, previousWord, inlineEmoji)
+        }
+
+        // Productive German compound recognition (e.g. "Parkplatzproblem", "Fahrradkeller"):
+        // never mangle valid compounds absent from the 50k list into unrelated words.
+        val compound = recognizeGermanCompound(word)
+        if (compound != null) {
+            val best = if (compound != word && !isBlocked(compound)) compound else inlineEmoji
+            val second = if (best != null && best != inlineEmoji) inlineEmoji else null
+            val autoCap = best != null && best != inlineEmoji &&
+                previousWord != null && ARTICLES.contains(previousWord.lowercase())
+            return Suggestions(
+                typed = word,
+                best = best,
+                second = second,
+                replacesOnSpace = autoCap,
+                candidatesForRetroactive = listOf(word, compound).distinct()
+            )
         }
 
         return rankCandidates(word, previousWord, leftContext, useNeuralLm, inlineEmoji)
@@ -116,6 +147,23 @@ class AutocorrectEngine(
         inlineEmoji: String?
     ): Suggestions {
         val retroPool = collectRetroPool(word)
+
+        // 0. Prefer strongly dominant German umlaut/ß form over rare ASCII artifact
+        // (e.g. "strasse" -> "Straße" instead of rare "Strasse", "fuer" -> "für").
+        val typedCount = frequency.count(word)
+        if (typedCount < 500) {
+            val digraphBest = findDominantDigraphForm(word, typedCount)
+            if (digraphBest != null && !digraphBest.equals(word, ignoreCase = false)) {
+                val nounFallback = frequency.capitalisedNoun(word)?.takeIf { !it.equals(digraphBest, ignoreCase = false) }
+                return Suggestions(
+                    typed = word,
+                    best = digraphBest,
+                    second = inlineEmoji ?: nounFallback,
+                    replacesOnSpace = typedCount < 80,
+                    candidatesForRetroactive = (listOf(word, digraphBest) + retroPool).distinct().take(6)
+                )
+            }
+        }
 
         // 1. Capitalize German nouns after articles or strong bigram backing ("eine stunde" -> "Stunde").
         val noun = frequency.capitalisedNoun(word)
@@ -175,6 +223,20 @@ class AutocorrectEngine(
         )
     }
 
+    private fun findDominantDigraphForm(word: String, typedCount: Int): String? {
+        var bestDigraph: String? = null
+        var bestDigraphFreq = 0
+        for (rewritten in germanDigraphRewrites(word.lowercase())) {
+            if (isBlocked(rewritten)) continue
+            val candFreq = frequency.count(rewritten)
+            if (candFreq >= max(500, typedCount * 10) && candFreq > bestDigraphFreq) {
+                bestDigraphFreq = candFreq
+                bestDigraph = matchingCase(frequency.preferredCase(rewritten), word)
+            }
+        }
+        return bestDigraph
+    }
+
     /**
      * Checks whether a known word has a strictly more probable nearby alternative
      * given the previous word or massive unigram dominance (e.g. "kein Proben" -> "Problem").
@@ -183,6 +245,11 @@ class AutocorrectEngine(
         if (word.length < 3 || frequency.isEmpty) return null
         val typedCount = frequency.count(word)
         val typedPair = if (previousWord != null) frequency.pairCount(word, previousWord) else 0
+
+        if (typedCount < 500) {
+            findDominantDigraphForm(word, typedCount)?.let { return it }
+        }
+
         var bestAlt: String? = null
         var bestGain = 0.0
 
@@ -234,17 +301,23 @@ class AutocorrectEngine(
         useNeuralLm: Boolean,
         inlineEmoji: String?
     ): Suggestions {
-        // Strict ceiling prevents absurd long-word jumps (e.g. "beranrwortung" -> "Brandstiftung").
-        val farthest = min(MAX_EDIT_COST, max(1.25, word.length * 0.22))
+        // Strict ceiling prevents absurd long-word jumps (e.g. "beranrwortung" -> "Brandstiftung")
+        // and keeps <=7-char words tight (e.g. "heiltn" -> "heilt"), while allowing 2 dropped
+        // letters on 8+ char words (e.g. "vileicht" -> "vielleicht").
+        val farthest = if (word.length >= 8) {
+            min(MAX_EDIT_COST, word.length * 0.26)
+        } else {
+            min(MAX_EDIT_COST, max(1.25, word.length * 0.22))
+        }
         val seen = HashSet<String>(96)
         val scored = ArrayList<ScoredCandidate>(64)
 
-        fun consider(candidate: String, isOwn: Boolean) {
+        fun consider(candidate: String, isOwn: Boolean, overrideCost: Double? = null) {
             if (candidate.equals(word, ignoreCase = true) || isBlocked(candidate)) return
             val cased = matchingCase(candidate, word)
             val key = cased.lowercase()
             if (!seen.add(key)) return
-            val d = cost(word, cased)
+            val d = overrideCost ?: cost(word, cased)
             if (d <= farthest) {
                 val s = scoreCandidateFast(cased, d, isOwn, previousWord)
                 scored.add(ScoredCandidate(cased, d, s, isCompletion = false))
@@ -252,31 +325,91 @@ class AutocorrectEngine(
         }
 
         for (own in ownWords) {
-            if (abs(own.length - word.length) <= 1) consider(own, isOwn = true)
+            if (abs(own.length - word.length) <= 2) consider(own, isOwn = true)
         }
 
-        // O(L) direct single-deletion & adjacent-transposition checks catch even low-frequency valid words
-        // immediately (e.g. "heiltn" -> "heilt", "nciht" -> "nicht") without waiting on bucket quotas.
-        if (word.length >= 3 && !frequency.isEmpty) {
+        // O(L) direct dictionary probes guarantee 100% recall for any single-key QWERTZ slip,
+        // umlaut/digraph rewrite (ae/oe/ue/ss -> ä/ö/ü/ß), missing double letter, deletion, or
+        // transposition across ALL 50,000+ words — never starved by frequency bucket quotas!
+        if (word.length >= 2 && !frequency.isEmpty) {
             val lower = word.lowercase()
-            for (i in lower.indices) {
-                val deleted = lower.removeRange(i, i + 1)
-                if (frequency.isKnown(deleted)) {
-                    consider(frequency.preferredCase(deleted), isOwn = false)
+
+            // 1. Direct German digraph rewrites (fuer -> für, ueber -> über, strasse -> Straße).
+            for (rewritten in germanDigraphRewrites(lower)) {
+                if (frequency.isKnown(rewritten)) {
+                    consider(frequency.preferredCase(rewritten), isOwn = false, overrideCost = 0.35)
                 }
             }
-            val chars = lower.toCharArray()
-            for (i in 0 until chars.lastIndex) {
-                if (chars[i] == chars[i + 1]) continue
-                val tmp = chars[i]
-                chars[i] = chars[i + 1]
-                chars[i + 1] = tmp
-                val transposed = String(chars)
+
+            // 2. Direct single-char QWERTZ neighbor & umlaut substitutions (spazueren -> spazieren, geol -> geil).
+            val subChars = lower.toCharArray()
+            for (i in subChars.indices) {
+                val orig = subChars[i]
+                val alts = DIRECT_SUB_MAP[orig] ?: continue
+                for (alt in alts) {
+                    subChars[i] = alt
+                    val probe = String(subChars)
+                    if (frequency.isKnown(probe)) {
+                        consider(frequency.preferredCase(probe), isOwn = false)
+                    }
+                }
+                subChars[i] = orig
+            }
+
+            // 3. Direct single-char deletions (heiltn -> heilt, kommmt -> kommt).
+            if (lower.length >= 3) {
+                for (i in lower.indices) {
+                    val deleted = lower.removeRange(i, i + 1)
+                    if (frequency.isKnown(deleted)) {
+                        consider(frequency.preferredCase(deleted), isOwn = false)
+                    }
+                }
+            }
+
+            // 4. Direct adjacent transpositions (nciht -> nicht, rcihtig -> richtig).
+            val transChars = lower.toCharArray()
+            for (i in 0 until transChars.lastIndex) {
+                if (transChars[i] == transChars[i + 1]) continue
+                val tmp = transChars[i]
+                transChars[i] = transChars[i + 1]
+                transChars[i + 1] = tmp
+                val transposed = String(transChars)
                 if (frequency.isKnown(transposed)) {
                     consider(frequency.preferredCase(transposed), isOwn = false)
                 }
-                chars[i + 1] = chars[i]
-                chars[i] = tmp
+                transChars[i + 1] = transChars[i]
+                transChars[i] = tmp
+            }
+
+            // 5. Direct missing doubled-letter & common German letter insertions (vileicht -> vielleicht, komen -> kommen, kake -> Kacke).
+            if (lower.length >= 3) {
+                val sb = StringBuilder(lower.length + 1)
+                for (i in lower.indices) {
+                    // Doubling character at position i (e.g. "komen" -> "kommen", "kan" -> "kann").
+                    sb.setLength(0)
+                    sb.append(lower, 0, i + 1).append(lower[i]).append(lower, i + 1, lower.length)
+                    val doubled = sb.toString()
+                    if (frequency.isKnown(doubled)) {
+                        consider(frequency.preferredCase(doubled), isOwn = false)
+                    }
+                    // Missing high-frequency silent/dropped letters (e, n, r, s, t, c, h, l, i).
+                    for (ins in COMMON_INSERT_CHARS) {
+                        if (ins == lower[i]) continue
+                        sb.setLength(0)
+                        sb.append(lower, 0, i).append(ins).append(lower, i, lower.length)
+                        val inserted = sb.toString()
+                        if (frequency.isKnown(inserted)) {
+                            consider(frequency.preferredCase(inserted), isOwn = false)
+                        }
+                    }
+                }
+                // Also try trailing common letter (e.g. "ich" / "vielleic" / "scho" -> "schon").
+                for (ins in COMMON_INSERT_CHARS) {
+                    val trailing = lower + ins
+                    if (frequency.isKnown(trailing)) {
+                        consider(frequency.preferredCase(trailing), isOwn = false)
+                    }
+                }
             }
         }
 
@@ -322,7 +455,7 @@ class AutocorrectEngine(
                 val ll = scores.getOrNull(i)
                 if (ll != null) {
                     val item = scored[i]
-                    scored[i] = item.copy(score = item.score - 0.15 * ll.coerceIn(-12.0, 0.0))
+                    scored[i] = item.copy(score = item.score - 0.30 * ll.coerceIn(-12.0, 0.0))
                 }
             }
             scored.subList(0, limit).sortBy { it.score }
@@ -384,8 +517,38 @@ class AutocorrectEngine(
         for (cut in cuts) {
             val left = word.substring(0, cut)
             val right = word.substring(cut)
-            if (frequency.isKnown(left) && frequency.isKnown(right)) {
+            val leftMin = if (left.length == 2) 5_000 else 200
+            val rightMin = if (right.length == 2) 5_000 else 200
+            if (frequency.count(left) >= leftMin && frequency.count(right) >= rightMin) {
                 return SplitCandidate("$left $right", min(left.length, right.length))
+            }
+        }
+        return null
+    }
+
+    /**
+     * Recognizes productive German compound words (e.g. `Parkplatzproblem`, `Fahrradkeller`,
+     * `Krankenkassenkarte`) by splitting into two known German words with optional Fugenlaut
+     * (`s`, `es`, `n`, `en`, `e`). Returns properly capitalized compound if valid, null otherwise.
+     */
+    private fun recognizeGermanCompound(word: String): String? {
+        if (word.length < 8 || frequency.isEmpty || !word.all { it.isLetter() }) return null
+        val lower = word.lowercase()
+        val fugen = arrayOf("", "s", "n", "en", "es", "e")
+        for (splitAt in 3..lower.length - 3) {
+            val left = lower.substring(0, splitAt)
+            if (frequency.count(left) < 25) continue
+            for (f in fugen) {
+                val rightStart = splitAt + f.length
+                if (lower.length - rightStart < 3) continue
+                val right = lower.substring(rightStart)
+                if (frequency.count(right) < 25) continue
+                val isNoun = frequency.capitalisedNoun(right) != null || word.first().isUpperCase()
+                return if (isNoun) {
+                    word.replaceFirstChar { it.titlecase() }
+                } else {
+                    word
+                }
             }
         }
         return null
@@ -402,8 +565,80 @@ class AutocorrectEngine(
 
     companion object {
         const val BACKING_NOUN = 100
-        const val LM_RERANK_TOP_K = 3
+        const val LM_RERANK_TOP_K = 5
         const val MAX_EDIT_COST = 2.25
+
+        private val COMMON_INSERT_CHARS = charArrayOf('e', 'n', 'r', 's', 't', 'c', 'h', 'l', 'i')
+
+        /**
+         * High-frequency German & English apostrophe contractions auto-expanded when typed without `'`.
+         * Never overrides common valid German words (e.g. `im`, `ins`, `ans`, `ums`, `aufs`, `fürs`, `zum`).
+         */
+        internal val CONTRACTIONS: Map<String, String> = mapOf(
+            "gehts" to "geht's",
+            "gibts" to "gibt's",
+            "habs" to "hab's",
+            "machs" to "mach's",
+            "kanns" to "kann's",
+            "wirds" to "wird's",
+            "wars" to "war's",
+            "wies" to "wie's",
+            "wasn" to "was'n",
+            "fürn" to "für'n",
+            "aufm" to "auf'm",
+            "mitm" to "mit'm",
+            "ausm" to "aus'm",
+            "vorm" to "vor'm",
+            "nachm" to "nach'm",
+            "siehts" to "sieht's",
+            "läufts" to "läuft's",
+            "stimmts" to "stimmt's",
+            "klappts" to "klappt's",
+            "reichts" to "reicht's",
+            "passts" to "passt's",
+            "lohnts" to "lohnt's",
+            "hats" to "hat's",
+            "tuts" to "tut's",
+            "bleibts" to "bleibt's",
+            "kommts" to "kommt's",
+            "ichs" to "ich's",
+            "mirs" to "mir's",
+            "dirs" to "dir's",
+            "ihms" to "ihm's",
+            "sone" to "so'ne",
+            "sonem" to "so'nem",
+            "sonen" to "so'nen",
+            "soner" to "so'ner",
+            "halts" to "halt's",
+            "dont" to "don't",
+            "cant" to "can't",
+            "wont" to "won't",
+            "didnt" to "didn't",
+            "doesnt" to "doesn't",
+            "isnt" to "isn't",
+            "arent" to "aren't",
+            "wasnt" to "wasn't",
+            "werent" to "weren't",
+            "havent" to "haven't",
+            "hasnt" to "hasn't",
+            "hadnt" to "hadn't",
+            "wouldnt" to "wouldn't",
+            "couldnt" to "couldn't",
+            "shouldnt" to "shouldn't",
+            "thats" to "that's",
+            "whats" to "what's",
+            "whos" to "who's",
+            "theres" to "there's",
+            "heres" to "here's",
+            "youre" to "you're",
+            "theyre" to "they're",
+            "youve" to "you've",
+            "weve" to "we've",
+            "theyve" to "they've",
+            "youll" to "you'll",
+            "youd" to "you'd",
+            "yall" to "y'all"
+        )
 
         val ARTICLES = setOf(
             "ein", "eine", "einen", "einem", "einer", "eines",
@@ -438,6 +673,20 @@ class AutocorrectEngine(
                 put(ch, list)
             }
         }
+        private val DIRECT_SUB_MAP: Map<Char, CharArray> = buildMap {
+            val umlautPeers = mapOf(
+                'a' to listOf('ä'), 'ä' to listOf('a'),
+                'o' to listOf('ö'), 'ö' to listOf('o'),
+                'u' to listOf('ü'), 'ü' to listOf('u'),
+                's' to listOf('ß'), 'ß' to listOf('s')
+            )
+            for (ch in KEY_POS_MAP.keys) {
+                val merged = LinkedHashSet<Char>()
+                umlautPeers[ch]?.let { merged.addAll(it) }
+                NEIGHBOUR_MAP[ch]?.let { merged.addAll(it) }
+                put(ch, merged.toCharArray())
+            }
+        }
         private val SUB_COST_TABLE: DoubleArray = DoubleArray(256 * 256) { idx ->
             val a = (idx ushr 8).toChar()
             val b = (idx and 0xFF).toChar()
@@ -449,10 +698,35 @@ class AutocorrectEngine(
             }
         }
 
+        internal fun germanDigraphRewrites(lower: String): List<String> {
+            val out = ArrayList<String>(4)
+            val pairs = arrayOf("ae" to "ä", "oe" to "ö", "ue" to "ü", "ss" to "ß")
+            for ((src, dst) in pairs) {
+                var idx = lower.indexOf(src)
+                while (idx >= 0) {
+                    out.add(lower.substring(0, idx) + dst + lower.substring(idx + 2))
+                    idx = lower.indexOf(src, idx + 1)
+                }
+            }
+            if (out.size >= 2) {
+                var combined = lower
+                for ((src, dst) in pairs) {
+                    if (src != "ss") combined = combined.replace(src, dst)
+                }
+                if (combined != lower && combined !in out) out.add(combined)
+                val withSz = combined.replace("ss", "ß")
+                if (withSz != combined && withSz !in out) out.add(withSz)
+            }
+            return out
+        }
+
+        private fun isWordBoundaryChar(ch: Char): Boolean =
+            ch.isLetter() || ch == '-' || ch == '\'' || ch == '\u2019'
+
         fun currentWordBefore(text: String?): String {
             if (text.isNullOrEmpty()) return ""
             var i = text.length
-            while (i > 0 && (text[i - 1].isLetter() || text[i - 1] == '-' || text[i - 1] == ':')) {
+            while (i > 0 && (isWordBoundaryChar(text[i - 1]) || text[i - 1] == ':')) {
                 val ch = text[i - 1]
                 i--
                 if (ch == ':') break
@@ -467,7 +741,7 @@ class AutocorrectEngine(
             if (end <= 0 || text[end - 1] != ' ') return null
             while (end > 0 && text[end - 1] == ' ') end--
             var start = end
-            while (start > 0 && (text[start - 1].isLetter() || text[start - 1] == '-')) start--
+            while (start > 0 && isWordBoundaryChar(text[start - 1])) start--
             return if (start < end) text.substring(start, end) else null
         }
 

@@ -26,18 +26,26 @@ class WordFrequency(
 ) {
     val isEmpty: Boolean get() = counts.isEmpty()
 
-    fun count(word: String): Int = counts[word] ?: lowerCounts[word.lowercase()] ?: 0
+    private fun normalizeKey(word: String): String =
+        if ('\u2019' in word) word.replace('\u2019', '\'') else word
 
-    fun exactCount(word: String): Int = counts[word] ?: 0
+    fun count(word: String): Int {
+        val norm = normalizeKey(word)
+        return counts[norm] ?: lowerCounts[norm.lowercase()] ?: 0
+    }
 
-    fun isKnown(word: String): Boolean =
-        counts.containsKey(word) || lowerCounts.containsKey(word.lowercase())
+    fun exactCount(word: String): Int = counts[normalizeKey(word)] ?: 0
+
+    fun isKnown(word: String): Boolean {
+        val norm = normalizeKey(word)
+        return counts.containsKey(norm) || lowerCounts.containsKey(norm.lowercase())
+    }
 
     fun pairCount(candidate: String, after: String): Int =
-        pairs[after.lowercase()]?.get(candidate.lowercase()) ?: 0
+        pairs[normalizeKey(after).lowercase()]?.get(normalizeKey(candidate).lowercase()) ?: 0
 
     /** Preferred display capitalization (e.g. "verantwortung" -> "Verantwortung"). */
-    fun preferredCase(word: String): String = preferredForm[word.lowercase()] ?: word
+    fun preferredCase(word: String): String = preferredForm[normalizeKey(word).lowercase()] ?: word
 
     /**
      * Returns the capitalized noun form if the frequency table knows the word
@@ -45,7 +53,7 @@ class WordFrequency(
      */
     fun capitalisedNoun(word: String): String? {
         if (word.isEmpty() || word.first().isUpperCase()) return null
-        return capitalOnly[word.lowercase()]
+        return capitalOnly[normalizeKey(word).lowercase()]
     }
 
     /**
@@ -53,7 +61,7 @@ class WordFrequency(
      */
     fun nextWords(previousWord: String, maxResults: Int = 3): List<String> {
         if (previousWord.isBlank() || topNextWords.isEmpty()) return emptyList()
-        val list = topNextWords[previousWord.lowercase()] ?: return emptyList()
+        val list = topNextWords[normalizeKey(previousWord).lowercase()] ?: return emptyList()
         return list.take(maxResults)
     }
 
@@ -63,7 +71,7 @@ class WordFrequency(
      */
     fun completions(prefix: String, maxResults: Int = 3): List<String> {
         if (prefix.length < 2 || byPrefix.isEmpty()) return emptyList()
-        val lowered = prefix.lowercase()
+        val lowered = normalizeKey(prefix).lowercase()
         val keyLen = minOf(PREFIX_INDEX_MAX_LEN, lowered.length)
         val bucket = byPrefix[lowered.substring(0, keyLen)] ?: return emptyList()
         val out = ArrayList<String>(maxResults)
@@ -78,14 +86,14 @@ class WordFrequency(
 
     /**
      * Fast frequency-sorted candidate lookup for words near `word` (within +/-1 char length,
-     * sharing first or second folded base letter or adjacent QWERTZ key).
+     * or +/-2 for longer words >= 6 chars, sharing first/second folded base letter or adjacent QWERTZ key).
      *
      * Each `(initial, length)` bucket gets its own per-bucket quota so high-density initials
      * (like `'b'`) can never starve neighbor initials (like `'v'` for `beranrwortung -> Verantwortung`).
      */
     fun nearby(word: String, maxResults: Int = 48): List<String> {
         if (word.isEmpty() || byInitialAndLen.isEmpty()) return emptyList()
-        val lowered = word.lowercase()
+        val lowered = normalizeKey(word).lowercase()
         val first = lowered.first()
         val firstBase = AutocorrectEngine.base(first)
         val initials = buildList {
@@ -103,20 +111,25 @@ class WordFrequency(
         val perBucketSameInitial = maxOf(64, maxResults)
         val perBucketNeighbor = maxOf(22, maxResults / 2)
         val out = LinkedHashSet<String>(maxResults * 5)
+        val deltas = if (word.length >= 6) intArrayOf(0, -1, 1, -2, 2) else intArrayOf(0, -1, 1)
 
-        for (lenDelta in intArrayOf(0, -1, 1)) {
+        for (lenDelta in deltas) {
             val targetLen = word.length + lenDelta
             if (targetLen < 2) continue
+            val isFarDelta = abs(lenDelta) == 2
             for (ch in initials) {
+                if (isFarDelta && ch != firstBase) continue
                 val bucket = byInitialAndLen[ch to targetLen] ?: continue
-                val quota = if (ch == firstBase) perBucketSameInitial else perBucketNeighbor
+                val quota = when {
+                    isFarDelta -> 24
+                    ch == firstBase -> perBucketSameInitial
+                    else -> perBucketNeighbor
+                }
                 var taken = 0
                 for (w in bucket) {
-                    if (abs(w.length - word.length) <= 1) {
-                        out.add(w)
-                        taken++
-                        if (taken >= quota) break
-                    }
+                    out.add(w)
+                    taken++
+                    if (taken >= quota) break
                 }
             }
         }
@@ -160,7 +173,11 @@ class WordFrequency(
         private const val PREFIX_INDEX_MAX_LEN = 3
         private const val PREFIX_BUCKET_CAP = 64
 
-        fun load(wordsStream: InputStream, pairsStream: InputStream? = null): WordFrequency {
+        fun load(
+            wordsStream: InputStream,
+            pairsStream: InputStream? = null,
+            extraWordsStream: InputStream? = null
+        ): WordFrequency {
             val counts = HashMap<String, Int>(65_536)
             val lowerCounts = HashMap<String, Int>(65_536)
             val preferredForm = HashMap<String, String>(65_536)
@@ -170,38 +187,45 @@ class WordFrequency(
             val firstLastRaw = HashMap<Pair<Char, Char>, MutableList<String>>(1_024)
             val seenLower = HashSet<String>(65_536)
 
-            BufferedReader(InputStreamReader(wordsStream, Charsets.UTF_8)).use { reader ->
-                reader.forEachLine { line ->
-                    val tab = line.indexOf('\t')
-                    if (tab <= 0) return@forEachLine
-                    val word = line.substring(0, tab)
-                    val freq = line.substring(tab + 1).toIntOrNull() ?: return@forEachLine
-                    if (word.isEmpty() || freq <= 0) return@forEachLine
-                    counts[word] = freq
-                    val lower = word.lowercase()
-                    val prevBest = lowerCounts[lower] ?: 0
-                    if (freq >= prevBest) {
-                        lowerCounts[lower] = freq
-                        preferredForm[lower] = word
-                    }
-                    if (word.first().isUpperCase()) {
-                        val existing = upperForms[lower]
-                        if (existing == null || freq > existing.second) {
-                            upperForms[lower] = word to freq
+            fun ingestStream(stream: InputStream) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                    reader.forEachLine { rawLine ->
+                        if (rawLine.isEmpty() || rawLine.startsWith("#")) return@forEachLine
+                        val tab = rawLine.indexOf('\t')
+                        if (tab <= 0) return@forEachLine
+                        val word = rawLine.substring(0, tab).replace('\u2019', '\'')
+                        val freq = rawLine.substring(tab + 1).trim().toIntOrNull() ?: return@forEachLine
+                        if (word.isEmpty() || freq <= 0) return@forEachLine
+                        val mergedExact = maxOf(counts[word] ?: 0, freq)
+                        counts[word] = mergedExact
+                        val lower = word.lowercase()
+                        val prevBest = lowerCounts[lower] ?: 0
+                        if (mergedExact >= prevBest) {
+                            lowerCounts[lower] = mergedExact
+                            preferredForm[lower] = word
                         }
-                    } else {
-                        lowerForms[lower] = maxOf(lowerForms[lower] ?: 0, freq)
-                    }
-                    if (seenLower.add(lower)) {
-                        val firstBase = AutocorrectEngine.base(lower.first())
-                        bucketsRaw.getOrPut(firstBase to word.length) { ArrayList() }.add(lower)
-                        if (lower.length >= 2) {
-                            val lastBase = AutocorrectEngine.base(lower.last())
-                            firstLastRaw.getOrPut(firstBase to lastBase) { ArrayList() }.add(lower)
+                        if (word.first().isUpperCase()) {
+                            val existing = upperForms[lower]
+                            if (existing == null || mergedExact > existing.second) {
+                                upperForms[lower] = word to mergedExact
+                            }
+                        } else {
+                            lowerForms[lower] = maxOf(lowerForms[lower] ?: 0, mergedExact)
+                        }
+                        if (seenLower.add(lower)) {
+                            val firstBase = AutocorrectEngine.base(lower.first())
+                            bucketsRaw.getOrPut(firstBase to word.length) { ArrayList() }.add(lower)
+                            if (lower.length >= 2) {
+                                val lastBase = AutocorrectEngine.base(lower.last())
+                                firstLastRaw.getOrPut(firstBase to lastBase) { ArrayList() }.add(lower)
+                            }
                         }
                     }
                 }
             }
+
+            ingestStream(wordsStream)
+            extraWordsStream?.let { ingestStream(it) }
 
             val capitalOnly = HashMap<String, String>()
             for ((lower, pair) in upperForms) {
