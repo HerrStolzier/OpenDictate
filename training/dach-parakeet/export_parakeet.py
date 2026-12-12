@@ -101,12 +101,16 @@ def quantize_onnx_bundle(fp32_dir: Path, out_dir: Path, per_channel: bool = True
         str(out_dir / "encoder-model.int8.onnx"),
         weight_type=QuantType.QInt8,
         per_channel=per_channel,
+        op_types_to_quantize=["MatMul", "Gemm"],
+        use_external_data_format=False,
     )
     quantize_dynamic(
         str(decoder_src),
         str(out_dir / "decoder_joint-model.int8.onnx"),
         weight_type=QuantType.QInt8,
         per_channel=per_channel,
+        op_types_to_quantize=["MatMul", "Gemm"],
+        use_external_data_format=False,
     )
     (out_dir / "nemo128.onnx").write_bytes(preproc_src.read_bytes())
     (out_dir / "vocab.txt").write_bytes(vocab_src.read_bytes())

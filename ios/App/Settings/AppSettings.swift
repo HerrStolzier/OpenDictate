@@ -16,6 +16,8 @@ enum AppSettings {
     /// `Engine` raw values; empty is the service.
     static let recognitionKey = "recognition"
     static let translationEngineKey = "translationEngine"
+    /// Optional personal vocabulary terms (comma/newline-separated) protected & aligned after dictation.
+    static let vocabularyPromptKey = "vocabularyPrompt"
 
     static func string(_ key: String) -> String {
         (UserDefaults.standard.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
