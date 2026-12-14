@@ -199,6 +199,19 @@ class AutocorrectEngine(
 
         val chips = LinkedHashSet<String>(3)
         if (contextualAlt != null) chips.add(contextualAlt)
+        if (word.length >= 2 &&
+            word.first().isUpperCase() &&
+            !word.all { !it.isLetter() || it.isUpperCase() } &&
+            !frequency.isEmpty
+        ) {
+            val lower = word.lowercase()
+            if (frequency.capitalisedNoun(lower) == null &&
+                frequency.count(lower) >= 500 &&
+                !isBlocked(lower)
+            ) {
+                chips.add(lower)
+            }
+        }
         for (c in completions) {
             if (chips.size < 2) chips.add(c)
         }

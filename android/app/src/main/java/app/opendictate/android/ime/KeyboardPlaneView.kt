@@ -6,12 +6,14 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import app.opendictate.android.R
 import app.opendictate.android.core.AdaptiveTouchModel
@@ -256,6 +258,13 @@ class KeyboardPlaneView(context: Context) : View(context) {
         activeTouches.clear()
         pressedKeyIds.clear()
         listener?.onPopupStateChanged(null)
+        invalidate()
+    }
+
+    fun refreshLayoutAfterConfigChange() {
+        cancelAllGestures()
+        rebuildCells()
+        requestLayout()
         invalidate()
     }
 
@@ -1089,10 +1098,14 @@ class KeyboardRootFrame(context: Context) : android.widget.FrameLayout(context) 
             return
         }
         val content = getChildAt(0)
-        val wSpec = MeasureSpec.makeMeasureSpec(
-            MeasureSpec.getSize(widthMeasureSpec),
-            MeasureSpec.EXACTLY
-        )
+        val specW = MeasureSpec.getSize(widthMeasureSpec)
+        val maxDisplayW = visibleDisplayWidthPx()
+        val targetW = when {
+            specW <= 0 -> maxDisplayW
+            maxDisplayW > 0 -> min(specW, maxDisplayW)
+            else -> specW
+        }
+        val wSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
         val hSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
         content.measure(wSpec, hSpec)
         val contentW = content.measuredWidth
@@ -1104,5 +1117,16 @@ class KeyboardRootFrame(context: Context) : android.widget.FrameLayout(context) 
             getChildAt(i).measure(exactW, exactH)
         }
         setMeasuredDimension(contentW, contentH)
+    }
+
+    private fun visibleDisplayWidthPx(): Int {
+        val metricsW = resources.displayMetrics.widthPixels
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = context.getSystemService(WindowManager::class.java)
+            val boundsW = runCatching { wm?.currentWindowMetrics?.bounds?.width() ?: 0 }.getOrDefault(0)
+            if (boundsW > 0 && metricsW > 0) return min(boundsW, metricsW)
+            if (boundsW > 0) return boundsW
+        }
+        return metricsW
     }
 }

@@ -156,6 +156,14 @@ class ColloquialAndSlangAutocorrectTest {
             assertFalse("Valid German compound '$compound' was mangled into '${sug.best}'!", sug.replacesOnSpace)
         }
 
+        // Tapping a capitalized non-noun (e.g. dictation wrote "... Vor 7 Uhr") offers lowercase "vor" as 1-tap chip.
+        val vorSug = engine.suggestions("Vor")
+        val vorChips = listOfNotNull(vorSug.best, vorSug.second)
+        assertTrue("Expected lowercase 'vor' in $vorChips", "vor" in vorChips)
+        assertFalse("Lowercase chip must not auto-replace on Space", vorSug.replacesOnSpace)
+        val hundeChips = listOfNotNull(engine.suggestions("Hunde").best, engine.suggestions("Hunde").second)
+        assertFalse("True noun 'Hunde' should not offer lowercase 'hunde'", "hunde" in hundeChips)
+
         // Latency guard across 120 realistic WhatsApp typos & slang lookups (< 5 ms average):
         val probes = listOf(
             "gehts", "dont", "scheise", "geol", "digha", "fuer", "ueber", "strasse",

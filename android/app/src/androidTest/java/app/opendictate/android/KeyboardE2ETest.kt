@@ -211,6 +211,23 @@ class KeyboardE2ETest {
                     "Disabled isHapticFeedbackEnabled must suppress performHapticFeedback",
                     !plane.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
                 )
+
+                // Guard against Screenshot-2 right-edge clipping: even if Android hands an oversized
+                // MeasureSpec after a display/config change, KeyboardRootFrame clamps to display width.
+                val rootFrame = app.opendictate.android.ime.KeyboardRootFrame(activity)
+                val col = android.widget.LinearLayout(activity).apply {
+                    orientation = android.widget.LinearLayout.VERTICAL
+                    addView(KeyboardPlaneView(activity))
+                }
+                rootFrame.addView(col)
+                val displayW = activity.resources.displayMetrics.widthPixels
+                val oversizedSpec = View.MeasureSpec.makeMeasureSpec(displayW + 240, View.MeasureSpec.EXACTLY)
+                val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                rootFrame.measure(oversizedSpec, heightSpec)
+                assertTrue(
+                    "KeyboardRootFrame measuredWidth=${rootFrame.measuredWidth} exceeded displayW=$displayW",
+                    rootFrame.measuredWidth in 1..displayW
+                )
             }
         }
     }

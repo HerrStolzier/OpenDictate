@@ -62,12 +62,12 @@ class LiveChunkSessionTest {
             onChunkCompleted = { count -> completedCounts.add(count) }
         )
 
-        // Chunk 1: 3.5 s speech + 0.65 s pause
-        session.appendPcm16Le(pcm16Tone(3.5))
-        session.appendPcm16Le(pcm16Silence(0.65))
-        // Chunk 2: 3.5 s speech + 0.65 s pause
-        session.appendPcm16Le(pcm16Tone(3.5))
-        session.appendPcm16Le(pcm16Silence(0.65))
+        // Chunk 1: 8.5 s speech + 0.95 s sentence pause
+        session.appendPcm16Le(pcm16Tone(8.5))
+        session.appendPcm16Le(pcm16Silence(0.95))
+        // Chunk 2: 8.5 s speech + 0.95 s sentence pause
+        session.appendPcm16Le(pcm16Tone(8.5))
+        session.appendPcm16Le(pcm16Silence(0.95))
         assertEquals(2, session.submittedChunkCount)
 
         // Tail: 1.5 s speech flushed on finish()
@@ -88,8 +88,8 @@ class LiveChunkSessionTest {
                 "Alles klar."
             }
         )
-        session.appendPcm16Le(pcm16Tone(3.5))
-        session.appendPcm16Le(pcm16Silence(0.8))
+        session.appendPcm16Le(pcm16Tone(8.5))
+        session.appendPcm16Le(pcm16Silence(1.0))
         assertEquals(1, session.submittedChunkCount)
 
         // Pure trailing silence before user taps Stopp -> no tail chunk needed.
@@ -105,8 +105,8 @@ class LiveChunkSessionTest {
                 throw IllegalStateException("Simulierter ONNX-Fehler")
             }
         )
-        session.appendPcm16Le(pcm16Tone(3.6))
-        session.appendPcm16Le(pcm16Silence(0.7))
+        session.appendPcm16Le(pcm16Tone(8.6))
+        session.appendPcm16Le(pcm16Silence(1.0))
         assertTrue(session.submittedChunkCount >= 1)
         assertNull("Chunk error must trigger full-WAV fallback", session.finish())
     }
