@@ -252,8 +252,8 @@ class StreamingChunkPlanner(
 
     companion object {
         const val DEFAULT_SAMPLE_RATE = 16_000
-        const val DEFAULT_MIN_SPEECH_BEFORE_SPLIT_SAMPLES = 48_000 // 3.0 s
-        const val DEFAULT_SILENCE_SPLIT_SAMPLES = 8_800 // 0.55 s
+        const val DEFAULT_MIN_SPEECH_BEFORE_SPLIT_SAMPLES = 128_000 // 8.0 s — keeps normal sentences in one pass
+        const val DEFAULT_SILENCE_SPLIT_SAMPLES = 14_400 // 0.90 s — avoids splitting on brief thinking/breath pauses
         const val DEFAULT_MAX_CHUNK_SAMPLES = 232_000 // 14.5 s
         const val DEFAULT_MIN_TAIL_SAMPLES = 4_000 // 0.25 s
         const val DEFAULT_SILENCE_RMS_THRESHOLD = 0.012f

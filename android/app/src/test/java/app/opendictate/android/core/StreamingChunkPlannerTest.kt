@@ -32,16 +32,16 @@ class StreamingChunkPlannerTest {
     }
 
     @Test
-    fun splitsAtNaturalPauseAfterThreeSecondsOfSpeech() {
+    fun splitsAtNaturalPauseAfterEightSecondsOfSpeech() {
         val planner = StreamingChunkPlanner()
         val emitted = ArrayList<FloatArray>()
 
-        // 3.5 s speech followed by 0.65 s pause -> must emit 1 chunk.
-        emitted.addAll(planner.appendSamples(tone(3.5)))
+        // 8.5 s speech followed by 0.95 s sentence pause -> must emit 1 chunk.
+        emitted.addAll(planner.appendSamples(tone(8.5)))
         assertEquals(0, emitted.size)
-        emitted.addAll(planner.appendSamples(silence(0.65)))
+        emitted.addAll(planner.appendSamples(silence(0.95)))
         assertEquals(1, emitted.size)
-        assertTrue("chunk should be >= 3.5s", emitted[0].size >= 56_000)
+        assertTrue("chunk should be >= 8.5s", emitted[0].size >= 136_000)
         assertTrue("chunk should stay <= 14.5s", emitted[0].size <= StreamingChunkPlanner.DEFAULT_MAX_CHUNK_SAMPLES)
 
         // Second sentence (2.0 s) flushed on stop.
@@ -53,18 +53,19 @@ class StreamingChunkPlannerTest {
     }
 
     @Test
-    fun doesNotSplitOnBriefPauseOrShortUtterance() {
+    fun doesNotSplitMidSentenceOnThinkingOrBreathPauses() {
         val planner = StreamingChunkPlanner()
-        // 2.0 s speech + 0.8 s pause -> too short (< 3.0 s) to split yet.
-        assertTrue(planner.appendSamples(tone(2.0)).isEmpty())
-        assertTrue(planner.appendSamples(silence(0.8)).isEmpty())
-        // Another 2.0 s speech + brief 0.25 s pause -> silence too short (< 0.55 s).
-        assertTrue(planner.appendSamples(tone(2.0)).isEmpty())
-        assertTrue(planner.appendSamples(silence(0.25)).isEmpty())
-        // Flush emits the whole short utterance in one piece.
+        // 4.0 s speech + 0.65 s thinking pause (like "Wie würdest du ... die Werte einschätzen")
+        // must NOT split mid-sentence into separate Parakeet calls.
+        assertTrue(planner.appendSamples(tone(4.0)).isEmpty())
+        assertTrue(planner.appendSamples(silence(0.65)).isEmpty())
+        // Another 4.5 s speech + brief 0.55 s pause -> silence still < 0.90 s.
+        assertTrue(planner.appendSamples(tone(4.5)).isEmpty())
+        assertTrue(planner.appendSamples(silence(0.55)).isEmpty())
+        // Flush emits the whole sentence in one piece.
         val tail = planner.flush()
         assertNotNull(tail)
-        assertTrue(tail!!.size > 64_000)
+        assertTrue(tail!!.size > 136_000)
     }
 
     @Test
@@ -102,7 +103,7 @@ class StreamingChunkPlannerTest {
     @Test
     fun pcm16LeStreamingHandlesOddByteBoundaries() {
         val planner = StreamingChunkPlanner()
-        val rawBytes = toPcm16Le(tone(3.6) + silence(0.7))
+        val rawBytes = toPcm16Le(tone(8.6) + silence(1.0))
         val emitted = ArrayList<FloatArray>()
 
         // Feed in awkward odd-sized 999-byte pieces to exercise the 1-byte carry path.
@@ -114,7 +115,7 @@ class StreamingChunkPlannerTest {
             offset += len
         }
         assertEquals(1, emitted.size)
-        assertTrue(emitted[0].size >= 56_000)
+        assertTrue(emitted[0].size >= 136_000)
     }
 
     @Test
@@ -124,8 +125,8 @@ class StreamingChunkPlannerTest {
         assertEquals(1, shortChunks.size)
         assertEquals(shortClip.size, shortChunks[0].size)
 
-        // 32 s clip: 10s speech + 0.8s pause + 10s speech + 0.8s pause + 10s speech.
-        val longClip = tone(10.0) + silence(0.8) + tone(10.0) + silence(0.8) + tone(10.0)
+        // 32 s clip: 10s speech + 1.0s pause + 10s speech + 1.0s pause + 10s speech.
+        val longClip = tone(10.0) + silence(1.0) + tone(10.0) + silence(1.0) + tone(10.0)
         val longChunks = StreamingChunkPlanner.splitIntoChunks(longClip)
         assertEquals(3, longChunks.size)
         for (chunk in longChunks) {
