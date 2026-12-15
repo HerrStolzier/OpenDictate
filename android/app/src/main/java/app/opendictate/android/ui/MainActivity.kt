@@ -3,14 +3,18 @@ package app.opendictate.android.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -21,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -33,8 +38,10 @@ import app.opendictate.android.core.RecoveryStore
 import app.opendictate.android.speech.ModelManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -56,12 +63,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var speechModelStatus: TextView
     private lateinit var typingLmStatus: TextView
     private lateinit var recoveryStatus: TextView
+    private lateinit var recoveryDeleteBtn: Button
     private lateinit var learnedStatus: TextView
+    private lateinit var learnedFeedback: TextView
+    private lateinit var resetLearnedBtn: Button
     private lateinit var heightBtn: Button
     private lateinit var oneHandBtn: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var downloadBtn: Button
     private lateinit var deleteModelBtn: Button
+    private var resetLabelJob: Job? = null
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -146,6 +157,8 @@ class MainActivity : AppCompatActivity() {
         deleteModelBtn = secondaryButton("Sprachmodell löschen") {
             modelManager.deleteSpeechModel()
             refreshState()
+            speechModelStatus.text = "Sprachmodell gelöscht. Du kannst es jederzeit erneut laden."
+            showToast("Sprachmodell gelöscht.")
         }
         container.addView(card("3. Lokales Sprachmodell (Parakeet)", speechModelStatus, listOf(progressBar, downloadBtn, deleteModelBtn)))
 
@@ -191,6 +204,14 @@ class MainActivity : AppCompatActivity() {
             refreshState()
         }
         learnedStatus = statusLabel().apply { setPadding(0, dp(6), 0, 0) }
+        learnedFeedback = TextView(this).apply {
+            contentDescription = "learned_feedback"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.od_signal))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+        }
         val customWordRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -205,19 +226,31 @@ class MainActivity : AppCompatActivity() {
             setTextColor(ink)
             setHintTextColor(muted)
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken))
+            background = cardDrawable(
+                ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken),
+                strokeColor = ContextCompat.getColor(this@MainActivity, R.color.od_edge)
+            )
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(8)
             }
         }
         val addWordBtn = secondaryButton("Merken") {
             val raw = customWordInput.text?.toString()?.trim().orEmpty()
-            if (raw.length >= 2) {
+            if (raw.length < 2) {
+                showLearnedFeedback("Bitte mindestens 2 Zeichen eingeben.", isWarning = true)
+            } else {
                 val words = prefs.loadPersonalWords()
-                words.add(raw)
+                val added = words.add(raw)
                 prefs.savePersonalWords(words)
                 customWordInput.setText("")
                 refreshState()
+                val msg = if (added) {
+                    "„$raw“ gemerkt — ab sofort in der Tastatur aktiv."
+                } else {
+                    "„$raw“ ist bereits gemerkt."
+                }
+                showLearnedFeedback(msg)
+                showToast(msg)
             }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -228,15 +261,37 @@ class MainActivity : AppCompatActivity() {
         customWordRow.addView(customWordInput)
         customWordRow.addView(addWordBtn)
 
-        val resetLearnedBtn = secondaryButton("Gelerntes & eigene Wörter zurücksetzen") {
+        resetLearnedBtn = secondaryButton(RESET_LEARNED_LABEL) {
+            val ownCount = prefs.loadPersonalWords().size
+            val blockedCount = prefs.loadBlockedWords().size
+            val hadAdaptive = !prefs.loadAdaptiveTouchData().isNullOrBlank()
             prefs.resetAllLearned()
             refreshState()
+
+            val summary = if (ownCount == 0 && blockedCount == 0 && !hadAdaptive) {
+                "Bereits sauber — es waren keine gelernten Daten gespeichert."
+            } else {
+                val parts = buildList {
+                    if (ownCount > 0) add("$ownCount eigene Wörter")
+                    if (blockedCount > 0) add("$blockedCount ausgeblendete Wörter")
+                    if (hadAdaptive) add("Tipp-Anpassung")
+                }
+                "Zurückgesetzt ✓ (${parts.joinToString(", ")} gelöscht)."
+            }
+            showLearnedFeedback(summary)
+            showToast(summary)
+            resetLabelJob?.cancel()
+            resetLearnedBtn.text = "Zurückgesetzt ✓"
+            resetLabelJob = scope.launch {
+                delay(2_200L)
+                resetLearnedBtn.text = RESET_LEARNED_LABEL
+            }
         }
         container.addView(
             card(
                 "Tastatur-Einstellungen",
                 settingsGroup,
-                listOf(heightBtn, oneHandBtn, learnedStatus, customWordRow, resetLearnedBtn)
+                listOf(heightBtn, oneHandBtn, learnedStatus, customWordRow, resetLearnedBtn, learnedFeedback)
             )
         )
 
@@ -246,12 +301,14 @@ class MainActivity : AppCompatActivity() {
 
         // Card 6: Bounded Audio Recovery (max 5 / 24h)
         recoveryStatus = statusLabel()
-        container.addView(card("Gesicherte Aufnahmen (max. 5 / 24 Std.)", recoveryStatus, listOf(
-            secondaryButton("Gesicherte Aufnahmen löschen") {
-                recoveryStore.deleteAll()
-                refreshState()
-            }
-        )))
+        recoveryDeleteBtn = secondaryButton("Gesicherte Aufnahmen löschen") {
+            val count = recoveryStore.listValid().size
+            recoveryStore.deleteAll()
+            refreshState()
+            val msg = if (count > 0) "$count gesicherte Aufnahme(n) gelöscht." else "Keine gesicherten Aufnahmen vorhanden."
+            showToast(msg)
+        }
+        container.addView(card("Gesicherte Aufnahmen (max. 5 / 24 Std.)", recoveryStatus, listOf(recoveryDeleteBtn)))
 
         // Card 7: Direct test input boxes (normal + password for E2E privacy verification)
         val testGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -262,10 +319,19 @@ class MainActivity : AppCompatActivity() {
             setHintTextColor(muted)
             minLines = 3
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken))
-            setOnFocusChangeListener { _, hasFocus ->
+            background = cardDrawable(
+                ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken),
+                strokeColor = ContextCompat.getColor(this@MainActivity, R.color.od_edge)
+            )
+            setOnFocusChangeListener { v, hasFocus ->
                 if (hasFocus) {
-                    scroll.postDelayed({ scroll.fullScroll(ScrollView.FOCUS_DOWN) }, 150L)
+                    scroll.postDelayed({
+                        // Never use ScrollView.fullScroll(FOCUS_DOWN): Android steals focus to
+                        // test_input_password below! smoothScrollTo keeps focus on test_input_normal.
+                        if (v.hasFocus()) {
+                            scroll.smoothScrollTo(0, container.bottom)
+                        }
+                    }, 150L)
                 }
             }
         }
@@ -276,7 +342,10 @@ class MainActivity : AppCompatActivity() {
             setTextColor(ink)
             setHintTextColor(muted)
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken))
+            background = cardDrawable(
+                ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken),
+                strokeColor = ContextCompat.getColor(this@MainActivity, R.color.od_edge)
+            )
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -309,10 +378,14 @@ class MainActivity : AppCompatActivity() {
 
         val imm = getSystemService(InputMethodManager::class.java)
         val imeEnabled = imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
-        imeStatus.text = if (imeEnabled) {
-            "Aktiviert. Wähle OpenDictate als aktive Tastatur."
-        } else {
-            "Noch nicht eingeschaltet: In den Tastatur-Einstellungen aktivieren."
+        val defaultIme = runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+        }.getOrNull().orEmpty()
+        val imeSelected = defaultIme.startsWith("$packageName/")
+        imeStatus.text = when {
+            imeEnabled && imeSelected -> "Aktiv und als Standard-Tastatur gewählt ✓"
+            imeEnabled -> "Eingeschaltet — jetzt noch als aktive Tastatur wählen."
+            else -> "Noch nicht eingeschaltet: In den Tastatur-Einstellungen aktivieren."
         }
 
         val speechReady = modelManager.isSpeechModelReady()
@@ -325,9 +398,19 @@ class MainActivity : AppCompatActivity() {
 
         heightBtn.text = "Tastaturhöhe: ${prefs.heightPreset.labelDe} (tippen zum Wechseln)"
         oneHandBtn.text = "Einhand-Modus: ${prefs.oneHandedMode.labelDe} (tippen zum Wechseln)"
-        val ownCount = prefs.loadPersonalWords().size
+        val ownWords = prefs.loadPersonalWords().sorted()
         val blockedCount = prefs.loadBlockedWords().size
-        learnedStatus.text = "Eigene Wörter: $ownCount · Ausgeblendet: $blockedCount (bleibt 100 % lokal)"
+        val hasAdaptive = !prefs.loadAdaptiveTouchData().isNullOrBlank()
+        val preview = if (ownWords.isNotEmpty()) {
+            val head = ownWords.take(4).joinToString(", ")
+            val suffix = if (ownWords.size > 4) ", …" else ""
+            " ($head$suffix)"
+        } else {
+            ""
+        }
+        learnedStatus.text =
+            "Eigene Wörter: ${ownWords.size}$preview · Ausgeblendet: $blockedCount · " +
+                "Tipp-Anpassung: ${if (hasAdaptive) "aktiv" else "leer"} (100 % lokal)"
 
         typingLmStatus.text = if (modelManager.isTypingLmReady()) {
             "OpenDictate-DE-38M (ONNX int8) aktiv."
@@ -342,6 +425,19 @@ class MainActivity : AppCompatActivity() {
         } else {
             "${saved.size} Aufnahme(n) gesichert (werden nach 24 Std. automatisch gelöscht)."
         }
+        recoveryDeleteBtn.isEnabled = saved.isNotEmpty()
+        recoveryDeleteBtn.alpha = if (saved.isNotEmpty()) 1.0f else 0.45f
+    }
+
+    private fun showLearnedFeedback(message: String, isWarning: Boolean = false) {
+        val colorRes = if (isWarning) R.color.od_rec else R.color.od_signal
+        learnedFeedback.setTextColor(ContextCompat.getColor(this, colorRes))
+        learnedFeedback.text = message
+        learnedFeedback.visibility = View.VISIBLE
+    }
+
+    private fun showToast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     private fun updateMicButton(granted: Boolean) {
@@ -355,7 +451,7 @@ class MainActivity : AppCompatActivity() {
             micBtn.text = "Mikrofon freigeben"
             micBtn.isEnabled = true
             micBtn.setTextColor(ContextCompat.getColor(this, R.color.od_on_signal))
-            micBtn.background = cardDrawable(ContextCompat.getColor(this, R.color.od_signal))
+            micBtn.background = rippleButtonDrawable(ContextCompat.getColor(this, R.color.od_signal))
             micBtn.alpha = 1.0f
         }
     }
@@ -380,7 +476,7 @@ class MainActivity : AppCompatActivity() {
                 downloadBtn.text = "Parakeet laden (~670 MB)"
                 downloadBtn.isEnabled = true
                 downloadBtn.setTextColor(ContextCompat.getColor(this, R.color.od_on_signal))
-                downloadBtn.background = cardDrawable(ContextCompat.getColor(this, R.color.od_signal))
+                downloadBtn.background = rippleButtonDrawable(ContextCompat.getColor(this, R.color.od_signal))
                 downloadBtn.alpha = 1.0f
             }
         }
@@ -408,6 +504,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = ProgressBar.GONE
                     refreshState()
+                    showToast("Sprachmodell bereit ✓")
                 }
             } catch (exc: Exception) {
                 withContext(Dispatchers.Main) {
@@ -427,7 +524,12 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(6), dp(4), dp(6))
-            setOnCheckedChangeListener { _, isChecked -> onChanged(isChecked) }
+            setOnCheckedChangeListener { view, isChecked ->
+                if (prefs.hapticFeedbackEnabled) {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+                onChanged(isChecked)
+            }
         }
 
     private fun card(title: String, body: View, actions: List<View>): LinearLayout {
@@ -435,7 +537,7 @@ class MainActivity : AppCompatActivity() {
         val ink = ContextCompat.getColor(this, R.color.od_ink)
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardDrawable(surface)
+            background = cardDrawable(surface, strokeColor = ContextCompat.getColor(this@MainActivity, R.color.od_line))
             setPadding(dp(16), dp(14), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -469,23 +571,52 @@ class MainActivity : AppCompatActivity() {
         text = label
         isAllCaps = false
         setTextColor(ContextCompat.getColor(this@MainActivity, R.color.od_on_signal))
-        background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_signal))
-        setOnClickListener { onClick() }
+        background = rippleButtonDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_signal))
+        setOnClickListener {
+            if (prefs.hapticFeedbackEnabled) {
+                it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            }
+            onClick()
+        }
     }
 
     private fun secondaryButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
         text = label
         isAllCaps = false
         setTextColor(ContextCompat.getColor(this@MainActivity, R.color.od_ink))
-        background = cardDrawable(ContextCompat.getColor(this@MainActivity, R.color.od_line))
-        setOnClickListener { onClick() }
+        background = rippleButtonDrawable(
+            fillColor = ContextCompat.getColor(this@MainActivity, R.color.od_line),
+            strokeColor = ContextCompat.getColor(this@MainActivity, R.color.od_edge)
+        )
+        setOnClickListener {
+            if (prefs.hapticFeedbackEnabled) {
+                it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            }
+            onClick()
+        }
     }
 
-    private fun cardDrawable(color: Int): GradientDrawable = GradientDrawable().apply {
+    private fun rippleButtonDrawable(fillColor: Int, strokeColor: Int? = null): Drawable {
+        val rippleColor = ContextCompat.getColor(this, R.color.od_edge)
+        return RippleDrawable(
+            ColorStateList.valueOf(rippleColor),
+            cardDrawable(fillColor, strokeColor),
+            null
+        )
+    }
+
+    private fun cardDrawable(color: Int, strokeColor: Int? = null): GradientDrawable = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(12).toFloat()
+        if (strokeColor != null) {
+            setStroke(dp(1), strokeColor)
+        }
     }
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    companion object {
+        private const val RESET_LEARNED_LABEL = "Gelerntes & eigene Wörter zurücksetzen"
+    }
 }

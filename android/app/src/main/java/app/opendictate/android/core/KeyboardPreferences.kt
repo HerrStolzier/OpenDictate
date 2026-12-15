@@ -73,32 +73,46 @@ class KeyboardPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true)
         set(value) = prefs.edit().putBoolean(KEY_HAPTIC_FEEDBACK, value).apply()
 
+    val learnedVersion: Int
+        get() = prefs.getInt(KEY_LEARNED_VERSION, 0)
+
+    private fun bumpLearnedVersion(editor: SharedPreferences.Editor) {
+        editor.putInt(KEY_LEARNED_VERSION, learnedVersion + 1)
+    }
+
     fun loadPersonalWords(): MutableSet<String> =
         prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet()).orEmpty().toMutableSet()
 
     fun savePersonalWords(words: Set<String>) {
-        prefs.edit().putStringSet(KEY_PERSONAL_WORDS, words.take(MAX_SAVED_WORDS).toSet()).apply()
+        val ed = prefs.edit().putStringSet(KEY_PERSONAL_WORDS, words.take(MAX_SAVED_WORDS).toSet())
+        bumpLearnedVersion(ed)
+        ed.apply()
     }
 
     fun loadBlockedWords(): MutableSet<String> =
         prefs.getStringSet(KEY_BLOCKED_WORDS, emptySet()).orEmpty().toMutableSet()
 
     fun saveBlockedWords(words: Set<String>) {
-        prefs.edit().putStringSet(KEY_BLOCKED_WORDS, words.take(MAX_SAVED_WORDS).toSet()).apply()
+        val ed = prefs.edit().putStringSet(KEY_BLOCKED_WORDS, words.take(MAX_SAVED_WORDS).toSet())
+        bumpLearnedVersion(ed)
+        ed.apply()
     }
 
     fun loadAdaptiveTouchData(): String? = prefs.getString(KEY_ADAPTIVE_DATA, null)
 
     fun saveAdaptiveTouchData(serialized: String) {
-        prefs.edit().putString(KEY_ADAPTIVE_DATA, serialized).apply()
+        val ed = prefs.edit().putString(KEY_ADAPTIVE_DATA, serialized)
+        bumpLearnedVersion(ed)
+        ed.apply()
     }
 
     fun resetAllLearned() {
-        prefs.edit()
+        val ed = prefs.edit()
             .remove(KEY_PERSONAL_WORDS)
             .remove(KEY_BLOCKED_WORDS)
             .remove(KEY_ADAPTIVE_DATA)
-            .apply()
+        bumpLearnedVersion(ed)
+        ed.apply()
     }
 
     companion object {
@@ -117,5 +131,6 @@ class KeyboardPreferences(context: Context) {
         private const val KEY_PERSONAL_WORDS = "personal_words"
         private const val KEY_BLOCKED_WORDS = "blocked_words"
         private const val KEY_ADAPTIVE_DATA = "adaptive_touch_data"
+        private const val KEY_LEARNED_VERSION = "learned_version"
     }
 }

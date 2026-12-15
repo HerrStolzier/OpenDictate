@@ -16,13 +16,21 @@
 ANDROID_HOME=/opt/android-sdk gradle -p android testDebugUnitTest assembleDebug assembleDebugAndroidTest
 ```
 
-Für die komplette End-to-End-Prüfung am verbundenen Android-Gerät (50-Fälle-DACH-Replay-Benchmark, Latenzgrenze, `KeyboardE2ETest`, Rand-Prüfung, `gfxinfo`-Frame-Timing und Screenshots):
+Für die komplette End-to-End-Prüfung am verbundenen Android-Gerät (70 JVM-Tests inkl. DACH-Replay-, Wisch- & Latenz-Benchmark, 10 echte `KeyboardE2ETest`-Gerätetests, Rand-Prüfung, `gfxinfo`-Frame-Timing und Screenshots):
 
 ```bash
 bash scripts/e2e-android-keyboard.sh
 ```
 
-Die fertige APK liegt danach unter `android/app/build/outputs/apk/debug/app-debug.apk`. Die deutschen Wort- und Bigrammlisten (`ios/Keyboard/wortschatz-de*.txt`), die Emoji-Tafel (`ios/Keyboard/emoji.txt`) sowie das Modell-Manifest (`fixtures/local-models/manifest.json`) werden beim Build automatisch eingebunden — ohne Duplikate im Repository.
+Die fertige APK liegt danach unter `android/app/build/outputs/apk/debug/app-debug.apk`. Die deutschen Wort-, Bigramm- und Alltagslisten (`ios/Keyboard/wortschatz-de*.txt`, `ios/Keyboard/dach-alltag.txt`), die Emoji-Tafel (`ios/Keyboard/emoji.txt`) sowie das Modell-Manifest (`fixtures/local-models/manifest.json`) werden beim Build automatisch eingebunden — ohne Duplikate im Repository.
+
+### Aufbau (`android/app/src/main/java/app/opendictate/android/`)
+
+- `core/InputFieldPolicy.kt` — trennt Passwort-/Adressfelder von Such-, Browser- und normalen Textfeldern
+- `core/TextEditorSession.kt` — Android-Standard-Wortmarkierung (`setComposingText` + atomares `commitText`) mit Ein-Tipp-Rückgängig
+- `core/WordFrequency.kt`, `AutocorrectEngine.kt`, `SwipeDecoder.kt` — Präfix-Suche ab 1 Buchstaben, Tippfehler-Index und Kurven-/Ecken-Wisch-Erkennung
+- `ime/OpenDictateImeService.kt`, `KeyboardPlaneView.kt`, `SuggestionStripController.kt`, `KeyboardPanels.kt`, `DictationController.kt` — Tastaturfläche, Vorschlags-/Autofill-Leiste, Emoji-/Zwischenablage-Menüs und lokales Parakeet-Diktieren
+- `ui/MainActivity.kt` — Einrichtung, Einstellungen, eigenes Wörterbuch und Direkt-Testfelder
 
 ## Auf deinem Android-Gerät installieren
 
