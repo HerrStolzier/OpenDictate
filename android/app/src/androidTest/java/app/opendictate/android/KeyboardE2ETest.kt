@@ -232,6 +232,39 @@ class KeyboardE2ETest {
         }
     }
 
+    @Test
+    fun inlineAutofillRequestAdvertisesStyleV1AndPositiveLimit() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val extras = android.os.Bundle().apply { putString("probe", "ok") }
+        val request = app.opendictate.android.ime.OpenDictateImeService
+            .buildInlineSuggestionsRequest(context, extras)
+        assertTrue(
+            "Expected positive explicit maxSuggestionCount, got ${request.maxSuggestionCount}",
+            request.maxSuggestionCount in 1..10
+        )
+        assertTrue(
+            "Expected at least one InlinePresentationSpec",
+            request.inlinePresentationSpecs.isNotEmpty()
+        )
+        val spec = request.inlinePresentationSpecs.first()
+        val versions = androidx.autofill.inline.UiVersions.getVersions(spec.style)
+        assertTrue(
+            "Expected STYLE_V1 in InlinePresentationSpec style bundle, got $versions",
+            versions.contains(androidx.autofill.inline.UiVersions.INLINE_UI_VERSION_1)
+        )
+        assertTrue(
+            "Expected max height >= min height and > 0",
+            spec.maxSize.height >= spec.minSize.height && spec.minSize.height > 0
+        )
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            assertTrue(
+                "Expected tooltip presentation spec on API 31+",
+                request.inlineTooltipPresentationSpec != null
+            )
+        }
+    }
+
     private open class StubListener : KeyboardPlaneView.Listener {
         override fun onCharacter(text: String, keyChar: Char?, offsetDx: Float, offsetDy: Float) = Unit
         override fun onPunctuation(mark: String) = Unit

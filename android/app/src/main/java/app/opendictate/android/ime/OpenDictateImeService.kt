@@ -3,6 +3,7 @@ package app.opendictate.android.ime
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -15,6 +16,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.util.Log
 import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
@@ -50,6 +52,7 @@ import app.opendictate.android.core.AutocorrectEngine
 import app.opendictate.android.core.DictationPostProcessor
 import app.opendictate.android.core.EmojiCatalog
 import app.opendictate.android.core.GermanNumberNormalizer
+import app.opendictate.android.core.KeyboardModePolicy
 import app.opendictate.android.core.KeyboardPreferences
 import app.opendictate.android.core.LocalClipboardStore
 import app.opendictate.android.core.LocalTextBuffer
@@ -124,6 +127,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     private var shiftState = ShiftState.ONCE
     private var lastShiftTapMs = 0L
+    private var lastDigitTypedMs = 0L
+    private var lastInputPackageName: String? = null
     private var panelMode = PanelMode.KEYBOARD
     private var emojiCategories: List<List<String>> = EmojiCatalog.FALLBACK_CATEGORIES
     private var emojiRecents: List<String> = emptyList()
@@ -136,6 +141,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private var lastAppliedBottomInsetPx = 0
     private var inlineAutofillActive = false
     private var inlineAutofillGeneration = 0
+    private var lastInlineRequestAtMs = 0L
+    private var lastInlineResponseAtMs = 0L
     private var pendingInlineResponse: InlineSuggestionsResponse? = null
     private var activeRevertOriginal: String? = null
 
@@ -276,14 +283,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
         styleNavigationBar(bg)
 
-        // Top fixed-height strip (44 dp) — never triggers relayout of the keyboard plane below.
+        // Top fixed-height strip (48 dp) — matches Gboard/Autofill 2-line chips without relayout of keys.
         stripContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), dp(2), dp(6), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(44)
+                dp(48)
             )
         }
 
@@ -319,9 +326,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         inlineAutofillRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
         inlineAutofillScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isFillViewport = false
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             addView(inlineAutofillRow)
@@ -443,16 +455,21 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
-        if (!restarting) {
-            pendingInlineResponse = null
-            resetInlineAutofill()
+        // Android 12-17 often calls onCreateInlineSuggestionsRequest + onInlineSuggestionsResponse
+        // immediately before or concurrently with onStartInput(restarting=false). Never wipe a
+        // pending or freshly received response here; only clear stale chips from an earlier field.
+        val now = System.currentTimeMillis()
+        val hasFreshAutofillActivity =
+            (now - lastInlineRequestAtMs) <= 1_200L || (now - lastInlineResponseAtMs) <= 1_200L
+        if (!restarting && inlineAutofillActive && !hasFreshAutofillActivity && pendingInlineResponse == null) {
+            resetInlineAutofill("start_input_stale")
         }
     }
 
     override fun onFinishInput() {
         super.onFinishInput()
         pendingInlineResponse = null
-        resetInlineAutofill()
+        resetInlineAutofill("finish_input")
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -475,7 +492,19 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             emojiSearchQuery = ""
         }
         applyPreferencesToPlane()
-        keyboardPlane.isSymbolsMode = false
+        val samePackage = info?.packageName != null && info.packageName == lastInputPackageName
+        val elapsedSinceDigit = if (lastDigitTypedMs > 0L) {
+            System.currentTimeMillis() - lastDigitTypedMs
+        } else {
+            Long.MAX_VALUE
+        }
+        keyboardPlane.isSymbolsMode = KeyboardModePolicy.shouldUseSymbolsMode(
+            inputType = info?.inputType ?: 0,
+            wasSymbolsMode = keyboardPlane.isSymbolsMode,
+            samePackage = samePackage,
+            elapsedSinceLastDigitMs = elapsedSinceDigit
+        )
+        lastInputPackageName = info?.packageName
         keyboardPlane.enterLabel = resolveEnterLabel(info)
         renderPanelMode()
 
@@ -540,71 +569,32 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     // MARK: Android 11+ Inline Autofill (Password managers & SMS OTP codes)
 
-    @SuppressLint("RestrictedApi")
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest {
-        val inkColor = ContextCompat.getColor(this, R.color.od_ink)
-        val mutedColor = ContextCompat.getColor(this, R.color.od_ink_muted)
-        val chipBgIcon = Icon.createWithResource(this, R.drawable.autofill_chip_bg)
-
-        val style = InlineSuggestionUi.newStyleBuilder()
-            .setSingleIconChipStyle(
-                ViewStyle.Builder()
-                    .setBackground(chipBgIcon)
-                    .setPadding(dp(8), 0, dp(8), 0)
-                    .build()
-            )
-            .setChipStyle(
-                ViewStyle.Builder()
-                    .setBackground(chipBgIcon)
-                    .setPadding(dp(10), 0, dp(10), 0)
-                    .build()
-            )
-            .setStartIconStyle(
-                ImageViewStyle.Builder()
-                    .setLayoutMargin(0, 0, dp(6), 0)
-                    .build()
-            )
-            .setTitleStyle(
-                TextViewStyle.Builder()
-                    .setTextColor(inkColor)
-                    .setTextSize(13f)
-                    .build()
-            )
-            .setSubtitleStyle(
-                TextViewStyle.Builder()
-                    .setTextColor(mutedColor)
-                    .setTextSize(11f)
-                    .build()
-            )
-            .setEndIconStyle(
-                ImageViewStyle.Builder()
-                    .setLayoutMargin(dp(6), 0, 0, 0)
-                    .build()
-            )
-            .build()
-
-        val stylesBundle = UiVersions.newStylesBuilder()
-            .addStyle(style)
-            .build()
-
-        val minSize = Size(dp(44), dp(32))
-        val maxSize = Size(dp(260), dp(38))
-        val spec = InlinePresentationSpec.Builder(minSize, maxSize)
-            .setStyle(stylesBundle)
-            .build()
-
-        return InlineSuggestionsRequest.Builder(listOf(spec))
-            .setMaxSuggestionCount(InlineSuggestionsRequest.SUGGESTION_COUNT_UNLIMITED)
-            .setSupportedLocales(resources.configuration.locales)
-            .build()
+        lastInlineRequestAtMs = System.currentTimeMillis()
+        val request = buildInlineSuggestionsRequest(this, uiExtras)
+        val spec = request.inlinePresentationSpecs.firstOrNull()
+        Log.i(
+            AUTOFILL_LOG_TAG,
+            "request specs=${request.inlinePresentationSpecs.size} max=${request.maxSuggestionCount} " +
+                "min=${spec?.minSize?.width}x${spec?.minSize?.height} " +
+                "maxSize=${spec?.maxSize?.width}x${spec?.maxSize?.height}"
+        )
+        return request
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        lastInlineResponseAtMs = System.currentTimeMillis()
+        val suggestions = response.inlineSuggestions
+        val pinnedCount = suggestions.count { it.info.isPinned }
+        Log.i(
+            AUTOFILL_LOG_TAG,
+            "response count=${suggestions.size} pinned=$pinnedCount rootReady=${::rootFrame.isInitialized}"
+        )
         if (!::rootFrame.isInitialized) {
             pendingInlineResponse = response
-            return response.inlineSuggestions.isNotEmpty()
+            return suggestions.isNotEmpty()
         }
         return renderInlineAutofillResponse(response)
     }
@@ -614,7 +604,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val gen = ++inlineAutofillGeneration
         val suggestions = response.inlineSuggestions
         if (suggestions.isEmpty()) {
-            resetInlineAutofill()
+            resetInlineAutofill("empty_response")
             return false
         }
         inlineAutofillRow.removeAllViews()
@@ -624,27 +614,43 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val ordered = (regular.take(5) + pinned.take(2)).take(6)
 
         val inflateSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        for (suggestion in ordered) {
-            runCatching {
+        ordered.forEachIndexed { idx, suggestion ->
+            try {
                 suggestion.inflate(this, inflateSize, mainExecutor) { view ->
-                    if (view == null || gen != inlineAutofillGeneration) return@inflate
+                    val stale = gen != inlineAutofillGeneration
+                    Log.i(
+                        AUTOFILL_LOG_TAG,
+                        "inflate idx=$idx viewNull=${view == null} stale=$stale"
+                    )
+                    if (view == null || stale) return@inflate
                     view.setZOrderedOnTop(true)
                     val lp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(34)
-                    ).apply { marginEnd = dp(6) }
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        marginEnd = dp(6)
+                    }
                     inlineAutofillRow.addView(view, lp)
                     inlineAutofillActive = true
                     suggestionsGroup.visibility = View.GONE
                     statusView.visibility = View.GONE
                     inlineAutofillScroll.visibility = View.VISIBLE
+                    inlineAutofillRow.requestLayout()
+                    inlineAutofillScroll.requestLayout()
+                    stripContainer.requestLayout()
                 }
+            } catch (error: Throwable) {
+                Log.w(AUTOFILL_LOG_TAG, "inflate failed idx=$idx error=${error.javaClass.simpleName}")
             }
         }
         return true
     }
 
-    private fun resetInlineAutofill() {
+    private fun resetInlineAutofill(reason: String = "reset") {
+        if (inlineAutofillActive || (::inlineAutofillRow.isInitialized && inlineAutofillRow.childCount > 0)) {
+            Log.i(AUTOFILL_LOG_TAG, "resetInlineAutofill reason=$reason")
+        }
         inlineAutofillGeneration++
         inlineAutofillActive = false
         if (::inlineAutofillRow.isInitialized) {
@@ -726,6 +732,9 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         ic.commitText(text, 1)
         localBuffer.append(text)
         localBuffer.noteImeSelectionDelta(text.length)
+        if (text.length == 1 && text[0].isDigit()) {
+            lastDigitTypedMs = System.currentTimeMillis()
+        }
 
         if (allowAutocorrectForField && prefs.adaptiveTouchEnabled && keyChar != null) {
             adaptiveTouch.record(keyChar, offsetDx, offsetDy)
@@ -761,6 +770,9 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             ic.commitText(mark, 1)
             localBuffer.append(mark)
             localBuffer.noteImeSelectionDelta(mark.length)
+        }
+        if (mark.length == 1 && mark[0].isDigit()) {
+            lastDigitTypedMs = System.currentTimeMillis()
         }
 
         if (mark in setOf(".", "!", "?")) {
@@ -1874,7 +1886,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         // In password/email/username fields (where autocorrect is disabled), let Android's
         // Autofill framework update or clear password-manager chips itself while the user filters.
         if (!inlineAutofillActive || !allowAutocorrectForField) return
-        resetInlineAutofill()
+        resetInlineAutofill("user_typed")
     }
 
     private fun openSetupApp() {
@@ -1970,10 +1982,12 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
+        internal const val AUTOFILL_LOG_TAG = "OpenDictateAutofill"
         private const val EMOJI_PREFS = "opendictate_emoji"
         private const val KEY_EMOJI_RECENTS = "recents"
         private const val EMOJI_COLUMNS = 8
         private const val LM_DEBOUNCE_MS = 90L
+        private const val MAX_INLINE_SUGGESTIONS = 6
 
         private val ACTION_ENTER_CODES = setOf(
             EditorInfo.IME_ACTION_SEND,
@@ -1982,5 +1996,88 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             EditorInfo.IME_ACTION_DONE,
             EditorInfo.IME_ACTION_NEXT
         )
+
+        @SuppressLint("RestrictedApi")
+        @RequiresApi(Build.VERSION_CODES.R)
+        internal fun buildInlineSuggestionsRequest(
+            context: Context,
+            uiExtras: Bundle
+        ): InlineSuggestionsRequest {
+            val dm = context.resources.displayMetrics
+            fun dpPx(v: Int): Int =
+                TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), dm).toInt()
+
+            val inkColor = ContextCompat.getColor(context, R.color.od_ink)
+            val mutedColor = ContextCompat.getColor(context, R.color.od_ink_muted)
+            val chipBgIcon = Icon.createWithResource(context, R.drawable.autofill_chip_bg)
+
+            val style = InlineSuggestionUi.newStyleBuilder()
+                .setSingleIconChipStyle(
+                    ViewStyle.Builder()
+                        .setBackground(chipBgIcon)
+                        .setPadding(dpPx(8), 0, dpPx(8), 0)
+                        .build()
+                )
+                .setSingleIconChipIconStyle(
+                    ImageViewStyle.Builder()
+                        .setLayoutMargin(0, 0, 0, 0)
+                        .build()
+                )
+                .setChipStyle(
+                    ViewStyle.Builder()
+                        .setBackground(chipBgIcon)
+                        .setPadding(dpPx(10), 0, dpPx(10), 0)
+                        .build()
+                )
+                .setStartIconStyle(
+                    ImageViewStyle.Builder()
+                        .setLayoutMargin(0, 0, dpPx(6), 0)
+                        .build()
+                )
+                .setTitleStyle(
+                    TextViewStyle.Builder()
+                        .setTextColor(inkColor)
+                        .setTextSize(13f)
+                        .build()
+                )
+                .setSubtitleStyle(
+                    TextViewStyle.Builder()
+                        .setTextColor(mutedColor)
+                        .setTextSize(11f)
+                        .build()
+                )
+                .setEndIconStyle(
+                    ImageViewStyle.Builder()
+                        .setLayoutMargin(dpPx(6), 0, 0, 0)
+                        .build()
+                )
+                .build()
+
+            val stylesBundle = UiVersions.newStylesBuilder()
+                .addStyle(style)
+                .build()
+
+            val minSize = Size(dpPx(40), dpPx(32))
+            val maxSize = Size(dpPx(320), dpPx(44))
+            val spec = InlinePresentationSpec.Builder(minSize, maxSize)
+                .setStyle(stylesBundle)
+                .build()
+
+            val builder = InlineSuggestionsRequest.Builder(listOf(spec))
+                .setMaxSuggestionCount(MAX_INLINE_SUGGESTIONS)
+                .setSupportedLocales(context.resources.configuration.locales)
+                .setExtras(uiExtras)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val tooltipSpec = InlinePresentationSpec.Builder(
+                    Size(dpPx(40), dpPx(32)),
+                    Size(dpPx(320), dpPx(120))
+                )
+                    .setStyle(stylesBundle)
+                    .build()
+                builder.setInlineTooltipPresentationSpec(tooltipSpec)
+            }
+            return builder.build()
+        }
     }
 }
