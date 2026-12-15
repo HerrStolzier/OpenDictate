@@ -296,8 +296,8 @@ class KeyboardE2ETest {
                     val normalBoxes = ArrayList<View>()
                     root.findViewsWithText(
                         normalBoxes,
-                        "Hier tippen, wischen oder per Mikro-Taste testen",
-                        View.FIND_VIEWS_WITH_TEXT
+                        "test_input_normal",
+                        View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION
                     )
                     assertTrue("Expected normal test box", normalBoxes.isNotEmpty())
                     normalBoxes.first().requestFocus()
