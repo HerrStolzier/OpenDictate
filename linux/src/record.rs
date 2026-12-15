@@ -92,9 +92,7 @@ pub enum Upload {
 }
 
 fn effective_speech_threshold_db(peak_db: f64, floor_db: f64) -> f64 {
-    if peak_db >= ADAPTIVE_FLOOR_MIN_DB
-        && (peak_db - floor_db) >= ADAPTIVE_MIN_DYNAMIC_RANGE_DB
-    {
+    if peak_db >= ADAPTIVE_FLOOR_MIN_DB && (peak_db - floor_db) >= ADAPTIVE_MIN_DYNAMIC_RANGE_DB {
         SILENCE_THRESHOLD_DB.min((floor_db + ADAPTIVE_FLOOR_HEADROOM_DB).max(ADAPTIVE_FLOOR_MIN_DB))
     } else {
         SILENCE_THRESHOLD_DB
@@ -683,7 +681,11 @@ mod tests {
         // 3 seconds total: quiet -51 dB RMS speech (~92 amplitude) from 0.5s to 2.5s over -80 dB floor.
         for frame in 0..48_000 {
             let sample = if (8_000..40_000).contains(&frame) {
-                if frame % 2 == 0 { 95i16 } else { -95i16 }
+                if frame % 2 == 0 {
+                    95i16
+                } else {
+                    -95i16
+                }
             } else {
                 3i16
             };
@@ -763,7 +765,10 @@ mod tests {
             writer.write_sample(sample).unwrap();
         }
         writer.finalize().unwrap();
-        assert!(matches!(prepare_for_upload(&path).unwrap(), Upload::Ready(_)));
+        assert!(matches!(
+            prepare_for_upload(&path).unwrap(),
+            Upload::Ready(_)
+        ));
         crate::test_support::remove_temp_file(&path);
     }
 
