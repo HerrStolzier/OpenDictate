@@ -1205,11 +1205,11 @@ fn process_new_recording(
     state_guard: &state::StateGuard,
 ) -> Result<(), String> {
     clear_network_hint();
-    let result: Result<Option<String>, String> = (|| {
+    let result: Result<Option<(String, record::AudioSummary)>, String> = (|| {
         ensure_not_cancelled(state_guard)?;
         let prepared = match record::prepare_for_upload(path)? {
             record::Upload::Ready(prepared) => prepared,
-            record::Upload::Skipped(message) => return Ok(Some(message)),
+            record::Upload::Skipped { message, summary } => return Ok(Some((message, summary))),
         };
         ensure_not_cancelled(state_guard)?;
         let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
@@ -1243,13 +1243,18 @@ fn process_new_recording(
             prune_kept_recordings();
             Ok(())
         }
-        Ok(Some(skipped)) => {
+        Ok(Some((skipped, summary))) => {
             // Kept like any other recording, but marked: plain `retry` passes
             // it over, and only `retry --skipped` sends it.
             let preservation = preserve_recording(path, true);
             log_ops(&format!(
-                "recording-skipped preserved={}",
-                preservation.is_ok()
+                "recording-skipped preserved={} duration_ms={} speech_ms={} peak_db={:.1} floor_db={:.1} threshold_db={:.1}",
+                preservation.is_ok(),
+                summary.duration_ms,
+                summary.speech_ms,
+                summary.peak_db,
+                summary.floor_db,
+                summary.threshold_db
             ));
             notify::status(&skipped);
             match preservation {

@@ -10,7 +10,14 @@ pub const MAX_RECORDING: Duration = Duration::from_secs(90);
 /// `toggle` waits a little longer than this.
 pub const START_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MINIMUM_RECORDING: Duration = Duration::from_secs(1);
+/// Minimum speech duration after padding (`2 * SILENCE_PADDING = 500 ms`):
+/// rejects a lone 50 ms click (`550 ms < 600 ms`) while allowing short real
+/// utterances and quiet Linux/PipeWire microphones.
+pub const MINIMUM_SPEECH_UPLOAD: Duration = Duration::from_millis(600);
 pub const SILENCE_THRESHOLD_DB: f64 = -45.0;
+const ADAPTIVE_FLOOR_MIN_DB: f64 = -58.0;
+const ADAPTIVE_MIN_DYNAMIC_RANGE_DB: f64 = 10.0;
+const ADAPTIVE_FLOOR_HEADROOM_DB: f64 = 8.0;
 pub const SILENCE_PADDING: Duration = Duration::from_millis(250);
 const MINIMUM_TRIM_SAVING: Duration = Duration::from_millis(350);
 
@@ -61,14 +68,35 @@ impl Drop for PreparedAudio {
     }
 }
 
+/// Non-sensitive numeric summary of a recording's energy levels for ops logs.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioSummary {
+    pub duration_ms: u128,
+    pub speech_ms: u128,
+    pub peak_db: f64,
+    pub floor_db: f64,
+    pub threshold_db: f64,
+}
+
 /// What a stopped recording yields for the provider.
 #[derive(Debug)]
 pub enum Upload {
     Ready(PreparedAudio),
     /// Too short or without speech: nothing is sent, and the recording is
     /// kept with a mark that plain `retry` passes over. Holds the message
-    /// for the user.
-    Skipped(String),
+    /// for the user and non-sensitive audio level metrics for diagnostics.
+    Skipped {
+        message: String,
+        summary: AudioSummary,
+    },
+}
+
+fn effective_speech_threshold_db(peak_db: f64, floor_db: f64) -> f64 {
+    if peak_db >= ADAPTIVE_FLOOR_MIN_DB && (peak_db - floor_db) >= ADAPTIVE_MIN_DYNAMIC_RANGE_DB {
+        SILENCE_THRESHOLD_DB.min((floor_db + ADAPTIVE_FLOOR_HEADROOM_DB).max(ADAPTIVE_FLOOR_MIN_DB))
+    } else {
+        SILENCE_THRESHOLD_DB
+    }
 }
 
 pub fn prepare_for_upload(path: &Path) -> Result<Upload, String> {
@@ -98,14 +126,22 @@ pub fn prepare_for_upload(path: &Path) -> Result<Upload, String> {
     let total_frames = samples.len() / channels;
     let duration = Duration::from_secs_f64(total_frames as f64 / f64::from(spec.sample_rate));
     if duration < MINIMUM_RECORDING {
-        return Ok(Upload::Skipped(crate::tr!(
-            "Zu kurz (unter 1 Sekunde) – nichts gesendet.",
-            "Too short (under 1 second) – nothing sent."
-        )));
+        return Ok(Upload::Skipped {
+            message: crate::tr!(
+                "Zu kurz (unter 1 Sekunde) – nichts gesendet.",
+                "Too short (under 1 second) – nothing sent."
+            ),
+            summary: AudioSummary {
+                duration_ms: duration.as_millis(),
+                speech_ms: 0,
+                peak_db: -140.0,
+                floor_db: -140.0,
+                threshold_db: SILENCE_THRESHOLD_DB,
+            },
+        });
     }
     let window_frames = ((f64::from(spec.sample_rate) * 0.05).round() as usize).max(1);
-    let mut first_speech = None;
-    let mut last_speech = None;
+    let mut windows = Vec::with_capacity(total_frames.div_ceil(window_frames));
     for start in (0..total_frames).step_by(window_frames) {
         let end = (start + window_frames).min(total_frames);
         let mut sum_squares = 0.0f64;
@@ -121,16 +157,39 @@ pub fn prepare_for_upload(path: &Path) -> Result<Upload, String> {
             (sum_squares / count as f64).sqrt()
         };
         let db = 20.0 * rms.max(0.000_000_1).log10();
-        if db >= SILENCE_THRESHOLD_DB {
+        windows.push((start, end, db));
+    }
+    let mut sorted_dbs: Vec<f64> = windows.iter().map(|(_, _, db)| *db).collect();
+    sorted_dbs.sort_by(|a, b| a.total_cmp(b));
+    let peak_db = sorted_dbs.last().copied().unwrap_or(-140.0);
+    let floor_db = if sorted_dbs.is_empty() {
+        -140.0
+    } else {
+        sorted_dbs[sorted_dbs.len() / 5]
+    };
+    let threshold_db = effective_speech_threshold_db(peak_db, floor_db);
+    let mut first_speech = None;
+    let mut last_speech = None;
+    for &(start, end, db) in &windows {
+        if db >= threshold_db {
             first_speech.get_or_insert(start);
             last_speech = Some(end);
         }
     }
     let Some((first_speech, last_speech)) = first_speech.zip(last_speech) else {
-        return Ok(Upload::Skipped(crate::tr!(
-            "Keine Sprache gehört – nichts gesendet.",
-            "No speech heard – nothing sent."
-        )));
+        return Ok(Upload::Skipped {
+            message: crate::tr!(
+                "Keine Sprache gehört – nichts gesendet.",
+                "No speech heard – nothing sent."
+            ),
+            summary: AudioSummary {
+                duration_ms: duration.as_millis(),
+                speech_ms: 0,
+                peak_db,
+                floor_db,
+                threshold_db,
+            },
+        });
     };
     let padding_frames = (SILENCE_PADDING.as_secs_f64() * f64::from(spec.sample_rate)) as usize;
     let start_frame = first_speech.saturating_sub(padding_frames);
@@ -138,11 +197,20 @@ pub fn prepare_for_upload(path: &Path) -> Result<Upload, String> {
     let upload_frames = end_frame.saturating_sub(start_frame);
     let upload_duration =
         Duration::from_secs_f64(upload_frames as f64 / f64::from(spec.sample_rate));
-    if upload_duration < MINIMUM_RECORDING {
-        return Ok(Upload::Skipped(crate::tr!(
-            "Zu wenig Sprache (unter 1 Sekunde) – nichts gesendet.",
-            "Too little speech (under 1 second) – nothing sent."
-        )));
+    if upload_duration < MINIMUM_SPEECH_UPLOAD {
+        return Ok(Upload::Skipped {
+            message: crate::tr!(
+                "Zu wenig Sprache – nichts gesendet.",
+                "Too little speech – nothing sent."
+            ),
+            summary: AudioSummary {
+                duration_ms: duration.as_millis(),
+                speech_ms: upload_duration.as_millis(),
+                peak_db,
+                floor_db,
+                threshold_db,
+            },
+        });
     }
     let saving = duration.saturating_sub(upload_duration);
     if saving < MINIMUM_TRIM_SAVING {
@@ -600,9 +668,113 @@ mod tests {
         crate::test_support::remove_temp_file(&path);
     }
 
+    #[test]
+    fn quiet_speech_above_noise_floor_is_not_skipped() {
+        let path = temp_wav("quiet-speech");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&path, spec).unwrap();
+        // 3 seconds total: quiet -51 dB RMS speech (~92 amplitude) from 0.5s to 2.5s over -80 dB floor.
+        for frame in 0..48_000 {
+            let sample = if (8_000..40_000).contains(&frame) {
+                if frame % 2 == 0 {
+                    95i16
+                } else {
+                    -95i16
+                }
+            } else {
+                3i16
+            };
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let Upload::Ready(prepared) = prepare_for_upload(&path).unwrap() else {
+            panic!("quiet speech above noise floor should not be skipped");
+        };
+        let reader = hound::WavReader::open(prepared.path()).unwrap();
+        assert!(reader.duration() >= 32_000);
+        drop(prepared);
+        crate::test_support::remove_temp_file(&path);
+    }
+
+    #[test]
+    fn constant_low_room_noise_without_speech_is_still_skipped() {
+        let path = temp_wav("constant-hum");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&path, spec).unwrap();
+        // Constant ~-50 dB hum everywhere (no speech dynamic range).
+        for frame in 0..32_000 {
+            let sample = if frame % 2 == 0 { 100i16 } else { -100i16 };
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        assert!(skipped(&path).contains("Keine Sprache"));
+        crate::test_support::remove_temp_file(&path);
+    }
+
+    #[test]
+    fn single_short_click_in_long_silence_is_still_skipped() {
+        let path = temp_wav("single-click");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&path, spec).unwrap();
+        // 3 seconds silence with one 50ms click -> 50ms + 500ms padding = 550ms < 600ms.
+        for frame in 0..48_000 {
+            let sample = if (24_000..24_800).contains(&frame) {
+                6_000i16
+            } else {
+                0i16
+            };
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        assert!(skipped(&path).contains("Zu wenig Sprache"));
+        crate::test_support::remove_temp_file(&path);
+    }
+
+    #[test]
+    fn short_clear_word_in_normal_recording_is_accepted() {
+        let path = temp_wav("short-word");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&path, spec).unwrap();
+        // 1.5s total with 300ms spoken word -> 300ms + 500ms padding = 800ms >= 600ms.
+        for frame in 0..24_000 {
+            let sample = if (9_600..14_400).contains(&frame) {
+                5_000i16
+            } else {
+                0i16
+            };
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        assert!(matches!(
+            prepare_for_upload(&path).unwrap(),
+            Upload::Ready(_)
+        ));
+        crate::test_support::remove_temp_file(&path);
+    }
+
     fn skipped(path: &Path) -> String {
         match prepare_for_upload(path).unwrap() {
-            Upload::Skipped(message) => message,
+            Upload::Skipped { message, .. } => message,
             Upload::Ready(_) => panic!("recording was not skipped"),
         }
     }

@@ -365,7 +365,11 @@ class KeyboardPlaneView(context: Context) : View(context) {
                     cells.add(
                         KeyCell(
                             id = "k_${rowIdx}_$ch",
-                            kind = if (isSymbolsMode) KeyKind.PUNCTUATION else KeyKind.LETTER,
+                            kind = when {
+                                !isSymbolsMode -> KeyKind.LETTER
+                                ch.length == 1 && ch[0].isDigit() -> KeyKind.NUMBER
+                                else -> KeyKind.PUNCTUATION
+                            },
                             baseLabel = ch,
                             hintLabel = hint,
                             alternates = alts,
