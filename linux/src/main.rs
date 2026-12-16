@@ -1064,7 +1064,12 @@ fn worker() -> Result<(), String> {
         abort_start(handle, &path, reason);
         return Err(error);
     }
-    log_ops("recording-started");
+    log_ops(&format!(
+        "recording-started rate={} ch={} fmt={}",
+        handle.sample_rate(),
+        handle.channels(),
+        handle.sample_format_name()
+    ));
     if let Ok(saved) =
         paths::settings_path().and_then(|p| settings::Settings::load(&p).map_err(io::Error::other))
     {
@@ -1211,6 +1216,15 @@ fn process_new_recording(
             record::Upload::Ready(prepared) => prepared,
             record::Upload::Skipped { message, summary } => return Ok(Some((message, summary))),
         };
+        let summary = prepared.summary();
+        log_ops(&format!(
+            "recording-ready duration_ms={} speech_ms={} peak_db={:.1} floor_db={:.1} threshold_db={:.1}",
+            summary.duration_ms,
+            summary.speech_ms,
+            summary.peak_db,
+            summary.floor_db,
+            summary.threshold_db
+        ));
         ensure_not_cancelled(state_guard)?;
         let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
         let audio = fs::read(prepared.path())
