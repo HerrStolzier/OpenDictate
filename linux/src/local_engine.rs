@@ -16,14 +16,23 @@ use crate::{model_store, policy, settings, spoken_numbers, tr};
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 const MAX_TOKENS_PER_FRAME: usize = 10;
 const MAX_TRANSLATION_STEPS: usize = 256;
-const MAX_SINGLE_PASS_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 15;
+const MAX_SINGLE_PASS_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 25;
 const PAUSE_WINDOW_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 20; // 50 ms
-const PAUSE_SILENCE_THRESHOLD_DB: f32 = -42.0;
-const MIN_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 3;
-const PAUSE_SILENCE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 55 / 100; // 0.55 s
-const MAX_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 145 / 10; // 14.5 s
-const TAIL_PADDING_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 15 / 100; // 0.15 s
-const MIN_FINAL_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 35 / 100; // 0.35 s
+const BASE_PAUSE_THRESHOLD_DB: f32 = -45.0;
+const ADAPTIVE_FLOOR_MIN_DB: f32 = -58.0;
+const ADAPTIVE_MIN_DYNAMIC_RANGE_DB: f32 = 10.0;
+const ADAPTIVE_FLOOR_HEADROOM_DB: f32 = 8.0;
+const MIN_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 8; // keeps normal sentences intact
+const PAUSE_SILENCE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 90 / 100; // 0.90 s
+const MAX_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 22; // 22.0 s
+const VALLEY_SEARCH_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 3; // 3.0 s quietest-valley search
+const HARD_CUT_OVERLAP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 25 / 100; // 0.25 s
+const TAIL_PADDING_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 30 / 100; // 0.30 s
+const MIN_FINAL_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 15 / 100; // 0.15 s
+const GAIN_TRIGGER_RMS_DB: f32 = -24.0;
+const GAIN_TARGET_RMS_DB: f32 = -20.0;
+const GAIN_MAX_FLOOR_AFTER_DB: f32 = -38.0;
+const GAIN_MAX_FACTOR: f32 = 16.0; // +24 dB cap
 
 /// Decodes a WAV buffer (any channel count, 16/24/32-bit PCM or 32-bit float,
 /// any sample rate) into 16 kHz mono float32 samples in `[-1.0, 1.0]`.
@@ -92,24 +101,48 @@ fn resample_to_16k(mono: &[f32], src_rate: u32) -> Vec<f32> {
     if mono.is_empty() {
         return Vec::new();
     }
+    if src_rate == TARGET_SAMPLE_RATE {
+        return mono.to_vec();
+    }
     let ratio = f64::from(src_rate) / f64::from(TARGET_SAMPLE_RATE);
     let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_len);
 
-    // When downsampling (e.g. 48 kHz -> 16 kHz), average over the source
-    // interval `[center - half, center + half]` as a simple anti-alias filter;
-    // when upsampling, linearly interpolate adjacent samples.
-    if ratio >= 1.5 {
-        let half = ratio * 0.5;
+    // Downsampling (e.g. 48 kHz / 44.1 kHz -> 16 kHz) uses a Blackman-windowed
+    // sinc low-pass filter (cutoff at 90% of target Nyquist) so high-frequency
+    // energy above 8 kHz cannot alias back onto German sibilants (s/ß/sch/ch).
+    if ratio > 1.0 {
+        const HALF_LOBES: f64 = 8.0;
+        let cutoff = 0.90 / ratio;
+        let half_width_f = (HALF_LOBES / cutoff).ceil();
+        let half_width = half_width_f as isize;
+        let last_idx = (mono.len() - 1) as isize;
+
         for i in 0..out_len {
-            let center = (i as f64 + 0.5) * ratio;
-            let start = (center - half).floor().max(0.0) as usize;
-            let end = (center + half).ceil().min(mono.len() as f64) as usize;
-            if end > start {
-                let sum: f32 = mono[start..end].iter().sum();
-                out.push(sum / ((end - start) as f32));
+            let center = (i as f64 + 0.5) * ratio - 0.5;
+            let lo = (center.floor() as isize - half_width).max(0) as usize;
+            let hi = (center.ceil() as isize + half_width).min(last_idx) as usize;
+            let mut acc = 0.0f64;
+            let mut w_sum = 0.0f64;
+            for (k, &sample) in mono.iter().enumerate().take(hi + 1).skip(lo) {
+                let d = k as f64 - center;
+                let u = d / half_width_f;
+                if u.abs() >= 1.0 {
+                    continue;
+                }
+                let win = 0.42
+                    + 0.50 * (std::f64::consts::PI * u).cos()
+                    + 0.08 * (2.0 * std::f64::consts::PI * u).cos();
+                let x = std::f64::consts::PI * cutoff * d;
+                let sinc = if x.abs() < 1e-12 { 1.0 } else { x.sin() / x };
+                let w = win * sinc;
+                acc += f64::from(sample) * w;
+                w_sum += w;
+            }
+            if w_sum > 1e-12 {
+                out.push((acc / w_sum) as f32);
             } else {
-                let idx = (center as usize).min(mono.len() - 1);
+                let idx = (center.round().clamp(0.0, last_idx as f64)) as usize;
                 out.push(mono[idx]);
             }
         }
@@ -217,20 +250,24 @@ impl ParakeetEngine {
     }
 
     pub fn transcribe_pcm16k(&mut self, pcm: &[f32]) -> Result<String, String> {
-        if pcm.len() <= MAX_SINGLE_PASS_SAMPLES {
-            return self.transcribe_pcm16k_single(pcm);
+        let prepared = prepare_pcm_for_parakeet(pcm);
+        if prepared.is_empty() {
+            return Ok(String::new());
         }
-        let spans = split_pcm_on_pauses(pcm);
+        if prepared.len() <= MAX_SINGLE_PASS_SAMPLES {
+            return self.transcribe_pcm16k_single(&prepared);
+        }
+        let spans = split_pcm_on_pauses(&prepared);
         if spans.is_empty() {
             return Ok(String::new());
         }
         if spans.len() == 1 {
             let (start, end) = spans[0];
-            return self.transcribe_pcm16k_single(&pcm[start..end]);
+            return self.transcribe_pcm16k_single(&prepared[start..end]);
         }
         let mut parts = Vec::with_capacity(spans.len());
         for (start, end) in spans {
-            let part = self.transcribe_pcm16k_single(&pcm[start..end])?;
+            let part = self.transcribe_pcm16k_single(&prepared[start..end])?;
             if !part.is_empty() {
                 parts.push(part);
             }
@@ -365,42 +402,114 @@ fn window_db(samples: &[f32]) -> f32 {
     20.0 * rms.max(1e-7).log10()
 }
 
-/// Splits long 16 kHz mono audio on natural speech pauses (capped at 14.5 s)
-/// so Conformer attention stays fast and peak memory stays flat on 30-90 s dictations.
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    const HEADROOM: f32 = 0.14;
+    let abs = x.abs();
+    if abs <= KNEE {
+        x
+    } else {
+        x.signum() * (KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh())
+    }
+}
+
+/// Removes DC offset and gently lifts quiet speech toward Parakeet's nominal
+/// level without amplifying constant background hum or clipping transient clicks.
+pub(crate) fn prepare_pcm_for_parakeet(pcm: &[f32]) -> Vec<f32> {
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    let mean = (pcm.iter().map(|&s| f64::from(s)).sum::<f64>() / (pcm.len() as f64)) as f32;
+    let mut cleaned: Vec<f32> = pcm.iter().map(|&s| s - mean).collect();
+
+    let mut window_dbs: Vec<f32> = cleaned
+        .chunks(PAUSE_WINDOW_SAMPLES)
+        .map(window_db)
+        .collect();
+    if window_dbs.is_empty() {
+        return cleaned;
+    }
+    window_dbs.sort_by(|a, b| a.total_cmp(b));
+    let floor_db = window_dbs[window_dbs.len() / 20];
+    let speech_idx = ((window_dbs.len() - 1) * 95) / 100;
+    let speech_db = window_dbs[speech_idx];
+
+    if (ADAPTIVE_FLOOR_MIN_DB..GAIN_TRIGGER_RMS_DB).contains(&speech_db)
+        && (speech_db - floor_db) >= ADAPTIVE_MIN_DYNAMIC_RANGE_DB
+    {
+        let desired_db = GAIN_TARGET_RMS_DB - speech_db;
+        let max_floor_db = (GAIN_MAX_FLOOR_AFTER_DB - floor_db).max(0.0);
+        let gain_db = desired_db.min(max_floor_db);
+        if gain_db > 0.5 {
+            let gain = 10.0_f32.powf(gain_db / 20.0).min(GAIN_MAX_FACTOR);
+            for sample in &mut cleaned {
+                *sample = soft_limit(*sample * gain);
+            }
+        }
+    }
+    cleaned
+}
+
+fn effective_pause_threshold_db(peak_db: f32, floor_db: f32) -> f32 {
+    if peak_db >= ADAPTIVE_FLOOR_MIN_DB && (peak_db - floor_db) >= ADAPTIVE_MIN_DYNAMIC_RANGE_DB {
+        let adaptive = (peak_db - 12.0)
+            .max(floor_db + ADAPTIVE_FLOOR_HEADROOM_DB)
+            .max(ADAPTIVE_FLOOR_MIN_DB);
+        BASE_PAUSE_THRESHOLD_DB.min(adaptive)
+    } else {
+        BASE_PAUSE_THRESHOLD_DB
+    }
+}
+
+/// Splits long (>25 s) 16 kHz mono audio on natural speech pauses (capped at 22 s)
+/// using an adaptive floor threshold, quietest-valley fallback cuts with overlap,
+/// and trailing-word preservation so Conformer attention stays fast and accurate.
 pub(crate) fn split_pcm_on_pauses(pcm: &[f32]) -> Vec<(usize, usize)> {
     if pcm.is_empty() {
         return Vec::new();
     }
+    let mut windows = Vec::with_capacity(pcm.len().div_ceil(PAUSE_WINDOW_SAMPLES));
+    let mut pos = 0usize;
+    while pos < pcm.len() {
+        let next = (pos + PAUSE_WINDOW_SAMPLES).min(pcm.len());
+        windows.push((pos, next, window_db(&pcm[pos..next])));
+        pos = next;
+    }
+    let mut sorted_dbs: Vec<f32> = windows.iter().map(|&(_, _, db)| db).collect();
+    sorted_dbs.sort_by(|a, b| a.total_cmp(b));
+    let peak_db = sorted_dbs.last().copied().unwrap_or(-160.0);
+    let floor_db = sorted_dbs[sorted_dbs.len() / 20];
+    let threshold_db = effective_pause_threshold_db(peak_db, floor_db);
+
     let mut spans = Vec::new();
     let mut chunk_start = 0usize;
     let mut chunk_has_speech = false;
     let mut silence_since_speech = 0usize;
     let mut last_speech = 0usize;
-    let mut pos = 0usize;
+    let mut i = 0usize;
 
-    while pos < pcm.len() {
-        let next = (pos + PAUSE_WINDOW_SAMPLES).min(pcm.len());
-        let len = next - pos;
-        let db = window_db(&pcm[pos..next]);
+    while i < windows.len() {
+        let (win_start, win_end, db) = windows[i];
+        let len = win_end - win_start;
 
-        if db >= PAUSE_SILENCE_THRESHOLD_DB {
+        if db >= threshold_db {
             if !chunk_has_speech {
-                let lead_in = (pos - chunk_start).min(TAIL_PADDING_SAMPLES);
-                chunk_start = pos - lead_in;
+                let lead_in = (win_start.saturating_sub(chunk_start)).min(TAIL_PADDING_SAMPLES);
+                chunk_start = win_start - lead_in;
                 chunk_has_speech = true;
             }
             silence_since_speech = 0;
-            last_speech = next;
+            last_speech = win_end;
         } else if chunk_has_speech {
             silence_since_speech += len;
-        } else if next > TAIL_PADDING_SAMPLES {
-            chunk_start = chunk_start.max(next - TAIL_PADDING_SAMPLES);
+        } else if win_end > TAIL_PADDING_SAMPLES {
+            chunk_start = chunk_start.max(win_end - TAIL_PADDING_SAMPLES);
         }
 
         if chunk_has_speech {
-            let span_len = next - chunk_start;
+            let span_len = win_end - chunk_start;
             if span_len >= MIN_CHUNK_SAMPLES && silence_since_speech >= PAUSE_SILENCE_SAMPLES {
-                let cut = next.min(last_speech + TAIL_PADDING_SAMPLES);
+                let cut = win_end.min(last_speech + TAIL_PADDING_SAMPLES);
                 if cut > chunk_start {
                     spans.push((chunk_start, cut));
                 }
@@ -408,14 +517,38 @@ pub(crate) fn split_pcm_on_pauses(pcm: &[f32]) -> Vec<(usize, usize)> {
                 chunk_has_speech = false;
                 silence_since_speech = 0;
             } else if span_len >= MAX_CHUNK_SAMPLES {
-                spans.push((chunk_start, next));
-                chunk_start = next;
+                let min_cut_sample = chunk_start + MIN_CHUNK_SAMPLES;
+                let search_start_sample = win_end
+                    .saturating_sub(VALLEY_SEARCH_SAMPLES)
+                    .max(min_cut_sample);
+                let search_lo = (search_start_sample / PAUSE_WINDOW_SAMPLES).min(i);
+                let mut best_idx = i;
+                let mut best_db = windows[i].2;
+                for cand in (search_lo..i).rev() {
+                    if windows[cand].2 < best_db - 0.5 {
+                        best_db = windows[cand].2;
+                        best_idx = cand;
+                    }
+                }
+                let cut = windows[best_idx].1;
+                spans.push((chunk_start, cut));
+                if cut >= pcm.len() {
+                    chunk_has_speech = false;
+                    break;
+                }
+                let next_start = cut
+                    .saturating_sub(HARD_CUT_OVERLAP_SAMPLES)
+                    .max(chunk_start + PAUSE_WINDOW_SAMPLES);
+                chunk_start = next_start;
                 chunk_has_speech = false;
                 silence_since_speech = 0;
+                last_speech = next_start;
+                i = next_start / PAUSE_WINDOW_SAMPLES;
+                continue;
             }
         }
 
-        pos = next;
+        i += 1;
     }
 
     if chunk_has_speech {
@@ -423,6 +556,18 @@ pub(crate) fn split_pcm_on_pauses(pcm: &[f32]) -> Vec<(usize, usize)> {
         let len = end.saturating_sub(chunk_start);
         if len >= MIN_FINAL_CHUNK_SAMPLES || spans.is_empty() {
             spans.push((chunk_start, end));
+        }
+    }
+
+    if spans.is_empty() && peak_db >= ADAPTIVE_FLOOR_MIN_DB {
+        let mut start = 0usize;
+        while start < pcm.len() {
+            let end = (start + MAX_CHUNK_SAMPLES).min(pcm.len());
+            spans.push((start, end));
+            if end == pcm.len() {
+                break;
+            }
+            start = end.saturating_sub(HARD_CUT_OVERLAP_SAMPLES);
         }
     }
 
@@ -1191,33 +1336,154 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn sine_wave(sample_rate: u32, freq_hz: f32, amplitude: f32, samples: usize) -> Vec<f32> {
+        let step = 2.0 * std::f32::consts::PI * freq_hz / (sample_rate as f32);
+        (0..samples)
+            .map(|i| amplitude * (step * (i as f32)).sin())
+            .collect()
+    }
+
     #[test]
-    fn pause_chunker_splits_long_audio_under_15s_and_joins_cleanly() {
+    fn sinc_downsampler_rejects_above_nyquist_alias_and_preserves_speech_band() {
+        // 48 kHz -> 16 kHz (target Nyquist = 8 kHz):
+        // 1 kHz voice-band tone should pass with minimal loss;
+        // 12 kHz tone above Nyquist must be attenuated by >45 dB so it cannot
+        // alias onto 4 kHz German sibilants.
+        let sr_in = 48_000u32;
+        let len_in = sr_in as usize; // 1.0 s
+        let voice = sine_wave(sr_in, 1_000.0, 0.5, len_in);
+        let alias = sine_wave(sr_in, 12_000.0, 0.5, len_in);
+
+        let voice_16k = resample_to_16k(&voice, sr_in);
+        let alias_16k = resample_to_16k(&alias, sr_in);
+        assert_eq!(voice_16k.len(), 16_000);
+        assert_eq!(alias_16k.len(), 16_000);
+
+        // Trim 100 ms edge transients when measuring steady-state RMS.
+        let voice_db = window_db(&voice_16k[1_600..14_400]);
+        let expected_voice_db = 20.0 * (0.5f32 / 2.0f32.sqrt()).log10();
+        assert!(
+            (voice_db - expected_voice_db).abs() < 0.5,
+            "voice_db={voice_db:.2} expected={expected_voice_db:.2}"
+        );
+
+        let alias_db = window_db(&alias_16k[1_600..14_400]);
+        assert!(
+            expected_voice_db - alias_db > 45.0,
+            "expected >45 dB stopband rejection, got {:.1} dB (alias_db={alias_db:.1})",
+            expected_voice_db - alias_db
+        );
+    }
+
+    #[test]
+    fn prepare_pcm_removes_dc_and_lifts_quiet_speech_without_boosting_hum_or_loud_audio() {
         let sr = TARGET_SAMPLE_RATE as usize;
+
+        // 1) Quiet speech (-39 dB RMS) over silence + DC offset + one loud keystroke spike.
+        let mut quiet = Vec::with_capacity(sr * 3);
+        quiet.extend(vec![0.15f32; sr / 2]); // 0.5 s silence with +0.15 DC offset
+        quiet.extend(
+            sine_wave(TARGET_SAMPLE_RATE, 350.0, 0.015, sr * 2)
+                .into_iter()
+                .map(|s| s + 0.15),
+        );
+        quiet.extend(vec![0.15f32; sr / 2]);
+        quiet[sr / 4] = 0.95; // single transient keystroke click
+
+        let prepared = prepare_pcm_for_parakeet(&quiet);
+        let mean: f32 = prepared.iter().sum::<f32>() / (prepared.len() as f32);
+        assert!(mean.abs() < 0.002, "DC not removed: mean={mean}");
+        let speech_db_before = window_db(&sine_wave(TARGET_SAMPLE_RATE, 350.0, 0.015, sr));
+        let speech_db_after = window_db(&prepared[sr..(sr * 2)]);
+        assert!(
+            speech_db_after > speech_db_before + 15.0 && speech_db_after >= -23.0,
+            "quiet speech was not lifted: before={speech_db_before:.1} after={speech_db_after:.1}"
+        );
+        let max_abs = prepared.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(max_abs < 1.0, "soft limiter clipped: max_abs={max_abs}");
+
+        // 2) Constant -50 dB room hum without dynamic range must NOT be boosted.
+        let hum = sine_wave(TARGET_SAMPLE_RATE, 120.0, 0.0045, sr * 3);
+        let hum_before = window_db(&hum);
+        let hum_after = window_db(&prepare_pcm_for_parakeet(&hum));
+        assert!(
+            (hum_after - hum_before).abs() < 0.5,
+            "constant hum should stay unboosted: before={hum_before:.1} after={hum_after:.1}"
+        );
+
+        // 3) Already healthy -15 dB speech must stay at unity gain.
+        let mut normal = Vec::with_capacity(sr * 3);
+        normal.extend(vec![0.0f32; sr / 2]);
+        normal.extend(sine_wave(TARGET_SAMPLE_RATE, 440.0, 0.25, sr * 2));
+        normal.extend(vec![0.0f32; sr / 2]);
+        let normal_before = window_db(&normal[sr..(sr * 2)]);
+        let normal_after = window_db(&prepare_pcm_for_parakeet(&normal)[sr..(sr * 2)]);
+        assert!(
+            (normal_after - normal_before).abs() < 0.5,
+            "healthy speech should stay at unity gain: before={normal_before:.1} after={normal_after:.1}"
+        );
+    }
+
+    #[test]
+    fn pause_chunker_adapts_to_quiet_speech_uses_valleys_and_joins_cleanly() {
+        let sr = TARGET_SAMPLE_RATE as usize;
+
+        // 1) Natural 1.0 s pauses split cleanly; brief 0.6 s pause inside a sentence stays intact.
         let mut pcm = Vec::new();
-        // 0.5 s silence, 11 s speech, 0.7 s pause, 10 s speech, 0.7 s pause, 5 s speech
         pcm.extend(vec![0.0f32; sr / 2]);
-        pcm.extend(vec![0.25f32; sr * 11]);
-        pcm.extend(vec![0.0f32; sr * 7 / 10]);
-        pcm.extend(vec![0.25f32; sr * 10]);
-        pcm.extend(vec![0.0f32; sr * 7 / 10]);
-        pcm.extend(vec![0.25f32; sr * 5]);
+        pcm.extend(sine_wave(TARGET_SAMPLE_RATE, 300.0, 0.25, sr * 5));
+        pcm.extend(vec![0.0f32; sr * 6 / 10]); // 0.6 s pause (< 0.9 s) must NOT split
+        pcm.extend(sine_wave(TARGET_SAMPLE_RATE, 300.0, 0.25, sr * 5));
+        pcm.extend(vec![0.0f32; sr]); // 1.0 s pause (>= 0.9 s) splits here
+        pcm.extend(sine_wave(TARGET_SAMPLE_RATE, 300.0, 0.25, sr * 10));
+        pcm.extend(vec![0.0f32; sr]); // 1.0 s pause splits here
+        pcm.extend(sine_wave(TARGET_SAMPLE_RATE, 300.0, 0.25, sr / 4)); // short 0.25 s trailing word
 
         let spans = split_pcm_on_pauses(&pcm);
-        assert_eq!(spans.len(), 3);
+        assert_eq!(spans.len(), 3, "spans={spans:?}");
         for (start, end) in &spans {
             assert!(end > start);
             assert!(end - start <= MAX_CHUNK_SAMPLES);
         }
+        // Trailing 0.25 s word must be preserved in the third span.
+        assert!(spans[2].1 >= pcm.len() - sr / 10, "trailing word dropped");
 
-        // Continuous 32 s speech hard-splits at 14.5 s boundaries.
-        let nonstop = vec![0.2f32; sr * 32];
+        // 2) Quiet -50 dB speech over -80 dB floor must NOT be silently dropped.
+        let mut quiet_long = Vec::new();
+        quiet_long.extend(sine_wave(TARGET_SAMPLE_RATE, 200.0, 0.0001, sr / 2));
+        quiet_long.extend(sine_wave(TARGET_SAMPLE_RATE, 350.0, 0.0045, sr * 14));
+        quiet_long.extend(sine_wave(TARGET_SAMPLE_RATE, 200.0, 0.0001, sr));
+        quiet_long.extend(sine_wave(TARGET_SAMPLE_RATE, 350.0, 0.0045, sr * 13));
+        let quiet_spans = split_pcm_on_pauses(&quiet_long);
+        assert_eq!(quiet_spans.len(), 2, "quiet speech spans={quiet_spans:?}");
+
+        // 3) Nonstop 32 s speech with a 150 ms dip at 20.0 s cuts at the quiet valley + overlaps.
+        let mut with_valley = sine_wave(TARGET_SAMPLE_RATE, 300.0, 0.25, sr * 32);
+        let valley_start = sr * 20;
+        let valley_end = valley_start + sr * 15 / 100;
+        for sample in &mut with_valley[valley_start..valley_end] {
+            *sample = 0.0;
+        }
+        let valley_spans = split_pcm_on_pauses(&with_valley);
+        assert_eq!(valley_spans.len(), 2, "valley_spans={valley_spans:?}");
+        assert!(
+            valley_spans[0].1 >= valley_start && valley_spans[0].1 <= valley_end,
+            "expected cut inside 20.0..20.15 s valley, got {}",
+            valley_spans[0].1 as f32 / sr as f32
+        );
+        assert_eq!(
+            valley_spans[0].1 - valley_spans[1].0,
+            HARD_CUT_OVERLAP_SAMPLES
+        );
+
+        // 4) Flat nonstop 32 s speech cuts at MAX_CHUNK_SAMPLES (22 s) with overlap into 2 chunks.
+        let nonstop = sine_wave(TARGET_SAMPLE_RATE, 300.0, 0.2, sr * 32);
         let hard = split_pcm_on_pauses(&nonstop);
-        assert_eq!(hard.len(), 3);
+        assert_eq!(hard.len(), 2, "hard={hard:?}");
         assert_eq!(hard[0].1 - hard[0].0, MAX_CHUNK_SAMPLES);
-        assert_eq!(hard[1].1 - hard[1].0, MAX_CHUNK_SAMPLES);
+        assert_eq!(hard[0].1 - hard[1].0, HARD_CUT_OVERLAP_SAMPLES);
 
-        // Chunk transcript joining deduplicates boundary repeat only without terminal punctuation.
+        // 5) Chunk transcript joining deduplicates boundary repeat only without terminal punctuation.
         assert_eq!(
             join_chunk_transcripts(&[
                 "Wir fahren heute Nachmittag".to_string(),
