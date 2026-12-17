@@ -177,10 +177,12 @@ class KeyboardPlaneView(context: Context) : View(context) {
         var isSwiping: Boolean = false,
         val swipePoints: MutableList<SwipeDecoder.TracePoint> = ArrayList(32),
         val swipeScreenPoints: MutableList<Pair<Float, Float>> = ArrayList(32),
+        var swipePathLengthPx: Float = 0f,
         var committedEarly: Boolean = false
     )
 
     private val activeTouches = LinkedHashMap<Int, ActiveTouch>(4)
+    private var activeSwipePointerId = MotionEvent.INVALID_POINTER_ID
 
     // Backspace hold-to-repeat state.
     private var backspaceHolding = false
@@ -245,7 +247,8 @@ class KeyboardPlaneView(context: Context) : View(context) {
     private val sidePaddingPx = dp(3f)
     private val cursorStepPx = dp(14f)
     private val swipeDeleteStepPx = dp(28f)
-    private val swipeStartThresholdPx = dp(24f)
+    private val swipeStartThresholdPx = dp(18f)
+    private val swipeSampleStepPx = dp(4f)
 
     // Exposed for instrumented E2E verification.
     fun currentCells(): List<KeyCell> = cells.toList()
@@ -255,6 +258,7 @@ class KeyboardPlaneView(context: Context) : View(context) {
     fun cancelAllGestures() {
         stopBackspaceRepeat()
         cancelPendingLongPress()
+        activeSwipePointerId = MotionEvent.INVALID_POINTER_ID
         activeTouches.clear()
         pressedKeyIds.clear()
         listener?.onPopupStateChanged(null)
@@ -701,26 +705,34 @@ class KeyboardPlaneView(context: Context) : View(context) {
             return
         }
 
-        // 4. Swipe / Glide typing across letter keys (only when single pointer active).
-        if (!isSymbolsMode && swipeTypingEnabled && touch.cell.kind == KeyKind.LETTER && activeTouches.size == 1) {
-            val dist = hypot((x - touch.downX).toDouble(), (y - touch.downY).toDouble())
-            if (!touch.isSwiping && dist >= swipeStartThresholdPx) {
+        // 4. Swipe / Glide typing across letter keys.
+        // Record trace points continuously from ACTION_DOWN so the start curve is never lost,
+        // and keep tracking the active swipe pointer even if another finger brushes the screen.
+        if (!isSymbolsMode && swipeTypingEnabled && touch.cell.kind == KeyKind.LETTER) {
+            val canStartSwipe = activeSwipePointerId == MotionEvent.INVALID_POINTER_ID && activeTouches.size == 1
+            val distFromDown = hypot((x - touch.downX).toDouble(), (y - touch.downY).toDouble())
+            val stepFromLast = hypot((x - touch.lastX).toDouble(), (y - touch.lastY).toDouble())
+
+            if (stepFromLast >= swipeSampleStepPx) {
+                toGridPoint(x, y)?.let { touch.swipePoints.add(it) }
+                touch.swipeScreenPoints.add(x to y)
+                touch.swipePathLengthPx += stepFromLast.toFloat()
+                touch.lastX = x
+                touch.lastY = y
+            }
+
+            if (!touch.isSwiping && canStartSwipe && distFromDown >= swipeStartThresholdPx) {
                 val overCell = findNearestCell(x, y)
-                if (overCell != null && overCell.kind == KeyKind.LETTER && overCell.id != touch.cell.id) {
+                val crossedKey = overCell != null && overCell.kind == KeyKind.LETTER && overCell.id != touch.cell.id
+                if (crossedKey || distFromDown >= swipeStartThresholdPx * 1.5) {
                     touch.isSwiping = true
+                    activeSwipePointerId = pointerId
                     cancelPendingLongPress()
                     listener?.onPopupStateChanged(null)
-                }
-            }
-            if (touch.isSwiping) {
-                val step = hypot((x - touch.lastX).toDouble(), (y - touch.lastY).toDouble())
-                if (step >= dp(5f)) {
-                    toGridPoint(x, y)?.let { touch.swipePoints.add(it) }
-                    touch.swipeScreenPoints.add(x to y)
-                    touch.lastX = x
-                    touch.lastY = y
                     invalidate()
                 }
+            } else if (touch.isSwiping && pointerId == activeSwipePointerId) {
+                invalidate()
                 return
             }
         }
@@ -739,6 +751,9 @@ class KeyboardPlaneView(context: Context) : View(context) {
 
         if (pointerId == backspacePointerId) {
             stopBackspaceRepeat()
+        }
+        if (pointerId == activeSwipePointerId) {
+            activeSwipePointerId = MotionEvent.INVALID_POINTER_ID
         }
 
         if (activeTouches.isEmpty()) {
@@ -774,14 +789,21 @@ class KeyboardPlaneView(context: Context) : View(context) {
             return
         }
 
-        // Swipe typing completion.
+        // Swipe typing completion: use accumulated path length (supports same-start/end words like
+        // "eine", "ende", "test", "text"), never silently dropping valid short swipes!
         if (touch.isSwiping) {
-            toGridPoint(x, y)?.let { touch.swipePoints.add(it) }
-            if (touch.swipePoints.size >= 4) {
-                listener?.onSwipeCompleted(touch.swipePoints.toList())
+            val finalStep = hypot((x - touch.lastX).toDouble(), (y - touch.lastY).toDouble()).toFloat()
+            touch.swipePathLengthPx += finalStep
+            toGridPoint(x, y)?.let { endPt ->
+                if (touch.swipePoints.isEmpty() || touch.swipePoints.last() != endPt) {
+                    touch.swipePoints.add(endPt)
+                }
             }
-            invalidate()
-            return
+            if (touch.swipePoints.size >= 2 && touch.swipePathLengthPx >= swipeStartThresholdPx) {
+                listener?.onSwipeCompleted(touch.swipePoints.toList())
+                invalidate()
+                return
+            }
         }
 
         // Backspace already deleted on down / repeat / swipe.
@@ -871,11 +893,25 @@ class KeyboardPlaneView(context: Context) : View(context) {
     private fun toGridPoint(x: Float, y: Float): SwipeDecoder.TracePoint? {
         val row0First = cells.firstOrNull { it.gridRow == 0 } ?: return null
         val row0Last = cells.lastOrNull { it.gridRow == 0 } ?: return null
-        val spanX = (row0Last.rect.centerX() - row0First.rect.centerX()).coerceAtLeast(1f)
-        val col = ((x - row0First.rect.centerX()) / spanX) * 10.0
         val rowStep = (baseRowHeightPx() + rowGapPx).coerceAtLeast(1f)
-        val row = (y - row0First.rect.centerY()) / rowStep
-        return SwipeDecoder.TracePoint(col.toDouble(), row.toDouble())
+        val rawRow = ((y - row0First.rect.centerY()) / rowStep).toDouble().coerceIn(-0.4, 2.4)
+
+        // Use Row 2's actual letter span when the finger is on Row 2 so y..ß align exactly to 1.5..8.5.
+        val rawCol = if (rawRow >= 1.5) {
+            val row2First = cells.firstOrNull { it.gridRow == 2 }
+            val row2Last = cells.lastOrNull { it.gridRow == 2 }
+            if (row2First != null && row2Last != null) {
+                val span2 = (row2Last.rect.centerX() - row2First.rect.centerX()).coerceAtLeast(1f)
+                1.5 + ((x - row2First.rect.centerX()) / span2) * 7.0
+            } else {
+                val span0 = (row0Last.rect.centerX() - row0First.rect.centerX()).coerceAtLeast(1f)
+                ((x - row0First.rect.centerX()) / span0) * 10.0
+            }
+        } else {
+            val span0 = (row0Last.rect.centerX() - row0First.rect.centerX()).coerceAtLeast(1f)
+            ((x - row0First.rect.centerX()) / span0) * 10.0
+        }
+        return SwipeDecoder.TracePoint(rawCol.coerceIn(-0.5, 10.5), rawRow)
     }
 
     private fun showPreviewPopup(cell: KeyCell) {

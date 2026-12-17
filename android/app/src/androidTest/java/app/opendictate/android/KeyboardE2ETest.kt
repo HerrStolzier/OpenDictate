@@ -123,6 +123,42 @@ class KeyboardE2ETest {
     }
 
     @Test
+    fun swipeGestureEmitsPointsForShortAndLoopWordsOnRealView() {
+        val plane = createMeasuredPlane(widthPx = 1080)
+        val emitted = ArrayList<List<SwipeDecoder.TracePoint>>()
+        plane.listener = object : StubListener() {
+            override fun onSwipeCompleted(points: List<SwipeDecoder.TracePoint>) {
+                emitted.add(points)
+            }
+        }
+        val keyE = plane.findCellById("k_0_e")!!
+        val keyI = plane.findCellById("k_0_i")!!
+        val keyN = plane.findCellById("k_2_n")!!
+        val keyS = plane.findCellById("k_1_s")!!
+
+        // 1. Short 2-letter swipe ("es"): must NEVER be silently dropped!
+        val t0 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, keyE.rect.centerX(), keyE.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0 + 25, MotionEvent.ACTION_MOVE, keyS.rect.centerX(), keyS.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t0, t0 + 50, MotionEvent.ACTION_UP, keyS.rect.centerX(), keyS.rect.centerY(), 0))
+        }
+        assertEquals("Short swipe 'es' must emit a swipe trace", 1, emitted.size)
+
+        // 2. Loop word starting & ending on same key ("eine": e -> i -> n -> e): must NEVER be dropped!
+        val t1 = SystemClock.uptimeMillis()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            plane.onTouchEvent(MotionEvent.obtain(t1, t1, MotionEvent.ACTION_DOWN, keyE.rect.centerX(), keyE.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t1, t1 + 30, MotionEvent.ACTION_MOVE, keyI.rect.centerX(), keyI.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t1, t1 + 60, MotionEvent.ACTION_MOVE, keyN.rect.centerX(), keyN.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t1, t1 + 90, MotionEvent.ACTION_MOVE, keyE.rect.centerX(), keyE.rect.centerY(), 0))
+            plane.onTouchEvent(MotionEvent.obtain(t1, t1 + 110, MotionEvent.ACTION_UP, keyE.rect.centerX(), keyE.rect.centerY(), 0))
+        }
+        assertEquals("Loop swipe 'eine' must emit a swipe trace", 2, emitted.size)
+        assertTrue("Expected >= 4 trace points for 'eine'", emitted[1].size >= 4)
+    }
+
+    @Test
     fun rootFrameNeverExpandsToFullscreenUnderImeMeasureSpec() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         var rootH = 0
@@ -229,6 +265,55 @@ class KeyboardE2ETest {
                     rootFrame.measuredWidth in 1..displayW
                 )
             }
+        }
+    }
+
+    @Test
+    fun mainActivityResetShowsFeedbackAndTestBoxKeepsFocus() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = KeyboardPreferences(ctx)
+        val priorWords = prefs.loadPersonalWords()
+        prefs.savePersonalWords(setOf("TestWortE2E"))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                var feedbackText = ""
+                var normalKeptFocus = false
+                scenario.onActivity { activity ->
+                    val root = activity.window.decorView
+                    val resetButtons = ArrayList<View>()
+                    root.findViewsWithText(
+                        resetButtons,
+                        "Gelerntes & eigene Wörter zurücksetzen",
+                        View.FIND_VIEWS_WITH_TEXT
+                    )
+                    assertTrue("Expected reset learned button", resetButtons.isNotEmpty())
+                    resetButtons.first().performClick()
+
+                    val feedbackViews = ArrayList<View>()
+                    root.findViewsWithText(feedbackViews, "Zurückgesetzt", View.FIND_VIEWS_WITH_TEXT)
+                    feedbackText = (feedbackViews.firstOrNull() as? android.widget.TextView)?.text?.toString().orEmpty()
+
+                    val normalBoxes = ArrayList<View>()
+                    root.findViewsWithText(
+                        normalBoxes,
+                        "test_input_normal",
+                        View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION
+                    )
+                    assertTrue("Expected normal test box", normalBoxes.isNotEmpty())
+                    normalBoxes.first().requestFocus()
+                }
+                // Wait past the 150 ms scroll runnable and prove focus was NEVER stolen by password box!
+                SystemClock.sleep(300)
+                scenario.onActivity { activity ->
+                    val focused = activity.currentFocus
+                    normalKeptFocus = focused?.contentDescription == "test_input_normal"
+                }
+                assertTrue("Expected visible reset confirmation text, got '$feedbackText'", feedbackText.contains("Zurückgesetzt"))
+                assertTrue("Expected personal words cleared after reset", prefs.loadPersonalWords().isEmpty())
+                assertTrue("Expected test_input_normal to keep focus (not stolen by password field!)", normalKeptFocus)
+            }
+        } finally {
+            prefs.savePersonalWords(priorWords)
         }
     }
 

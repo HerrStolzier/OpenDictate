@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Comprehensive, strict real-device Android keyboard E2E test runner (Mac mini + Pixel via adb).
 # Fails loudly unless ALL 7 checks genuinely pass on physical hardware:
-#   1. Offline JVM 37 tests (50-case DACH replay benchmark + 200-keystroke latency guard)
+#   1. Offline JVM unit tests (50-case DACH replay, 300-trial swipe & latency guard)
 #   2. Android instrumented KeyboardE2ETest (geometry, fullscreen-blowup guard, real APK assets,
-#      hold-delete, swipe-delete, Spacebar cursor slide, one-handed mode)
+#      hold-delete, swipe-delete, Spacebar cursor slide, one-handed mode, swipe traces, MainActivity)
 #   3. Live IME activation + focusing exact EditText via UIAutomator (no blind coordinates!)
 #   4. Live IME geometry + screenshot pixel check (rejects fullscreen blowup & hidden/clipped IME!)
 #   5. Live typing roundtrip into EditText + real hold-to-repeat Backspace deletion check
@@ -15,6 +15,13 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/.e2e-android-artifacts}"
 VERIFIER="$ROOT_DIR/scripts/verify-android-e2e.py"
 mkdir -p "$OUT_DIR"
+
+if command -v git >/dev/null 2>&1 && git -C "$ROOT_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
+  GIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD)"
+  GIT_SUBJ="$(git -C "$ROOT_DIR" log -1 --pretty=%s)"
+  GIT_DIRTY="$(git -C "$ROOT_DIR" status --porcelain | wc -l | tr -d ' ')"
+  echo "==> [0/7] Repo revision: $GIT_SHA ($GIT_SUBJ) [uncommitted files: $GIT_DIRTY]"
+fi
 
 # Auto-detect ANDROID_HOME on macOS & Linux when not explicitly exported.
 if [[ -z "${ANDROID_HOME:-}" || ! -d "${ANDROID_HOME:-}/platforms" ]]; then
@@ -32,7 +39,7 @@ if [[ -z "${ANDROID_HOME:-}" || ! -d "${ANDROID_HOME:-}/platforms" ]]; then
   done
 fi
 
-echo "==> [1/7] Running JVM unit tests + 50-case DACH replay benchmark + latency guard"
+echo "==> [1/7] Running JVM unit tests + DACH replay & swipe benchmarks + latency guard"
 gradle -p "$ROOT_DIR/android" testDebugUnitTest assembleDebug assembleDebugAndroidTest --no-daemon
 
 if ! command -v adb >/dev/null 2>&1; then
@@ -111,11 +118,11 @@ IME_HEIGHT="$(echo "$GEO_OUT" | sed -n 's/.*IME_HEIGHT=\([0-9]*\).*/\1/p')"
 SCREEN_W="$(echo "$GEO_OUT" | sed -n 's/.*SCREEN_W=\([0-9]*\).*/\1/p')"
 
 echo "==> [6/7] Live typing roundtrip + hold-to-repeat Backspace + gfxinfo latency check"
-# Strip is 0..14%, Row 0 center ~24%, Row 1 center ~41%, Row 2 (Backspace on far right) center ~59%.
+# Strip is 0..16%, Row 0 center ~24%, Row 1 center ~41%, Row 2 (Backspace on far right) ~63% (works with/without number row).
 ROW1_Y=$((IME_TOP + IME_HEIGHT * 24 / 100))
 ROW2_Y=$((IME_TOP + IME_HEIGHT * 41 / 100))
 BACKSPACE_X=$((SCREEN_W * 92 / 100))
-BACKSPACE_Y=$((IME_TOP + IME_HEIGHT * 59 / 100))
+BACKSPACE_Y=$((IME_TOP + IME_HEIGHT * 63 / 100))
 
 # Tap 8 real letter keys across rows 1 and 2.
 for frac in 18 28 38 48 58 68 32 42; do
