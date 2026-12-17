@@ -46,17 +46,38 @@ pub struct RecordingHandle {
     capture: Arc<Mutex<Capture>>,
     path: PathBuf,
     sample_rate: u32,
+    channels: u16,
+    sample_format: &'static str,
+}
+
+impl RecordingHandle {
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn sample_format_name(&self) -> &'static str {
+        self.sample_format
+    }
 }
 
 #[derive(Debug)]
 pub struct PreparedAudio {
     path: PathBuf,
     temporary: bool,
+    summary: AudioSummary,
 }
 
 impl PreparedAudio {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn summary(&self) -> AudioSummary {
+        self.summary
     }
 }
 
@@ -197,19 +218,20 @@ pub fn prepare_for_upload(path: &Path) -> Result<Upload, String> {
     let upload_frames = end_frame.saturating_sub(start_frame);
     let upload_duration =
         Duration::from_secs_f64(upload_frames as f64 / f64::from(spec.sample_rate));
+    let summary = AudioSummary {
+        duration_ms: duration.as_millis(),
+        speech_ms: upload_duration.as_millis(),
+        peak_db,
+        floor_db,
+        threshold_db,
+    };
     if upload_duration < MINIMUM_SPEECH_UPLOAD {
         return Ok(Upload::Skipped {
             message: crate::tr!(
                 "Zu wenig Sprache – nichts gesendet.",
                 "Too little speech – nothing sent."
             ),
-            summary: AudioSummary {
-                duration_ms: duration.as_millis(),
-                speech_ms: upload_duration.as_millis(),
-                peak_db,
-                floor_db,
-                threshold_db,
-            },
+            summary,
         });
     }
     let saving = duration.saturating_sub(upload_duration);
@@ -217,6 +239,7 @@ pub fn prepare_for_upload(path: &Path) -> Result<Upload, String> {
         return Ok(Upload::Ready(PreparedAudio {
             path: path.to_path_buf(),
             temporary: false,
+            summary,
         }));
     }
     let output = path.with_extension("upload.wav");
@@ -249,7 +272,22 @@ pub fn prepare_for_upload(path: &Path) -> Result<Upload, String> {
     Ok(Upload::Ready(PreparedAudio {
         path: output,
         temporary: true,
+        summary,
     }))
+}
+
+fn sample_format_label(format: cpal::SampleFormat) -> &'static str {
+    match format {
+        cpal::SampleFormat::F32 => "f32",
+        cpal::SampleFormat::I16 => "i16",
+        cpal::SampleFormat::U16 => "u16",
+        cpal::SampleFormat::F64 => "f64",
+        cpal::SampleFormat::I32 => "i32",
+        cpal::SampleFormat::U32 => "u32",
+        cpal::SampleFormat::I24 => "i24",
+        cpal::SampleFormat::U24 => "u24",
+        _ => "other",
+    }
 }
 
 pub fn start(path: &Path) -> Result<RecordingHandle, String> {
@@ -262,6 +300,7 @@ pub fn start(path: &Path) -> Result<RecordingHandle, String> {
         .map_err(|_| crate::tr!("Mikrofon nicht verfügbar.", "Microphone unavailable."))?;
     let sample_rate = config.sample_rate();
     let channels = config.channels();
+    let sample_format = sample_format_label(config.sample_format());
     let spec = WavSpec {
         channels: 1,
         sample_rate,
@@ -287,6 +326,8 @@ pub fn start(path: &Path) -> Result<RecordingHandle, String> {
         capture,
         path: path.to_path_buf(),
         sample_rate,
+        channels,
+        sample_format,
     })
 }
 
@@ -661,6 +702,10 @@ mod tests {
             panic!("speech was skipped");
         };
         assert_ne!(prepared.path(), path);
+        let summary = prepared.summary();
+        assert_eq!(summary.duration_ms, 3_000);
+        assert_eq!(summary.speech_ms, 1_500);
+        assert!(summary.peak_db > -20.0 && summary.floor_db < -60.0);
         let reader = hound::WavReader::open(prepared.path()).unwrap();
         assert_eq!(reader.duration(), 24_000);
         drop(prepared);

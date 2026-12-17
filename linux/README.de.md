@@ -175,7 +175,7 @@ opendictate model remove all        # alle lokalen Modelle löschen und Helfer s
 - **Deutsche Zahlen als Ziffern:** Gesprochene deutsche Uhrzeiten und Zahlen ab
   13 werden vor einer Übersetzung automatisch als Ziffern geschrieben (z. B.
   `14:30 Uhr`, `24`, `100 Prozent`, `50 Euro`).
-- **Hardware-Beschleunigung und lange Diktate:** Längere Aufnahmen (>15 s)
+- **Hardware-Beschleunigung und lange Diktate:** Längere Aufnahmen (>25 s)
   werden an natürlichen Sprechpausen automatisch in Häppchen aufgeteilt, damit
   die Abschrift schnell bleibt und wenig Arbeitsspeicher braucht. Bringt deine
   `libonnxruntime.so` einen GPU- oder Beschleuniger-Treiber mit (CUDA, ROCm,
