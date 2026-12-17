@@ -345,7 +345,7 @@ class SuggestionStripController(
         val suggestions = response.inlineSuggestions
         if (suggestions.isEmpty()) {
             resetInlineAutofill("empty_response")
-            return false
+            return true
         }
         inlineAutofillRow.removeAllViews()
         val pinned = suggestions.filter { it.info.isPinned }
@@ -357,7 +357,13 @@ class SuggestionStripController(
             try {
                 suggestion.inflate(context, inflateSize, context.mainExecutor) { view ->
                     val stale = gen != inlineAutofillGeneration || autofillDismissedByTyping
-                    if (view == null || stale) return@inflate
+                    if (view == null || stale) {
+                        Log.i(
+                            AUTOFILL_LOG_TAG,
+                            "inflate skipped idx=$idx viewNull=${view == null} stale=$stale"
+                        )
+                        return@inflate
+                    }
                     view.setZOrderedOnTop(true)
                     val lp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -372,6 +378,10 @@ class SuggestionStripController(
                     inlineAutofillRow.requestLayout()
                     inlineAutofillScroll.requestLayout()
                     rootView.requestLayout()
+                    Log.i(
+                        AUTOFILL_LOG_TAG,
+                        "inflate attached idx=$idx children=${inlineAutofillRow.childCount}"
+                    )
                 }
             } catch (error: Throwable) {
                 Log.w(AUTOFILL_LOG_TAG, "inflate failed idx=$idx error=${error.javaClass.simpleName}")
@@ -509,12 +519,13 @@ class SuggestionStripController(
                 .build()
 
             val minSize = Size(dpPx(40), dpPx(32))
-            val maxSize = Size(dpPx(320), dpPx(44))
+            val maxWidth = maxOf(dpPx(320), dm.widthPixels)
+            val maxSize = Size(maxWidth, dpPx(44))
             val spec = InlinePresentationSpec.Builder(minSize, maxSize)
                 .setStyle(stylesBundle)
                 .build()
 
-            val builder = InlineSuggestionsRequest.Builder(listOf(spec))
+            val builder = InlineSuggestionsRequest.Builder(List(MAX_INLINE_SUGGESTIONS) { spec })
                 .setMaxSuggestionCount(MAX_INLINE_SUGGESTIONS)
                 .setSupportedLocales(context.resources.configuration.locales)
                 .setExtras(uiExtras)
@@ -522,7 +533,7 @@ class SuggestionStripController(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val tooltipSpec = InlinePresentationSpec.Builder(
                     Size(dpPx(40), dpPx(32)),
-                    Size(dpPx(320), dpPx(120))
+                    Size(maxWidth, dpPx(120))
                 )
                     .setStyle(stylesBundle)
                     .build()

@@ -339,6 +339,8 @@ class MainActivity : AppCompatActivity() {
             contentDescription = "test_input_password"
             hint = "Passwort-Testfeld (Lernen aus)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setAutofillHints(View.AUTOFILL_HINT_PASSWORD)
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
             setTextColor(ink)
             setHintTextColor(muted)
             setPadding(dp(12), dp(10), dp(12), dp(10))

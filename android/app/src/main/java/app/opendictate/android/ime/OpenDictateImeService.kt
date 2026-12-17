@@ -120,6 +120,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private lateinit var keyboardPlane: KeyboardPlaneView
     private lateinit var bottomInsetSpacer: View
     private lateinit var popupOverlay: KeyPopupOverlayView
+    // Stores an API 30+ InlineSuggestionsResponse that arrives before onCreateInputView() initializes strip.
+    private var pendingEarlyInlineResponse: Any? = null
 
     private var clipboardManager: ClipboardManager? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -262,6 +264,13 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
         ViewCompat.requestApplyInsets(rootFrame)
         strip.onStartInputView()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val early = pendingEarlyInlineResponse as? InlineSuggestionsResponse
+            pendingEarlyInlineResponse = null
+            if (early != null) {
+                strip.handleInlineSuggestionsResponse(early, viewReady = true)
+            }
+        }
         return rootFrame
     }
 
@@ -283,6 +292,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     override fun onFinishInput() {
         super.onFinishInput()
+        pendingEarlyInlineResponse = null
         editor.finishComposing(activeBridge())
         if (::strip.isInitialized) {
             strip.onFinishInput()
@@ -389,7 +399,12 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
         if (!::strip.isInitialized) {
-            return response.inlineSuggestions.isNotEmpty()
+            pendingEarlyInlineResponse = response
+            android.util.Log.i(
+                SuggestionStripController.AUTOFILL_LOG_TAG,
+                "early response buffered count=${response.inlineSuggestions.size}"
+            )
+            return true
         }
         return strip.handleInlineSuggestionsResponse(response, viewReady = ::rootFrame.isInitialized)
     }
