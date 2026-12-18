@@ -122,6 +122,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private lateinit var popupOverlay: KeyPopupOverlayView
     // Stores an API 30+ InlineSuggestionsResponse that arrives before onCreateInputView() initializes strip.
     private var pendingEarlyInlineResponse: Any? = null
+    private var pendingEarlyInlineResponseAtMs: Long = 0L
 
     private var clipboardManager: ClipboardManager? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -267,6 +268,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val early = pendingEarlyInlineResponse as? InlineSuggestionsResponse
             pendingEarlyInlineResponse = null
+            pendingEarlyInlineResponseAtMs = 0L
             if (early != null) {
                 strip.handleInlineSuggestionsResponse(early, viewReady = true)
             }
@@ -292,7 +294,11 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     override fun onFinishInput() {
         super.onFinishInput()
-        pendingEarlyInlineResponse = null
+        val now = System.currentTimeMillis()
+        if (now - pendingEarlyInlineResponseAtMs > SuggestionStripController.FRESH_AUTOFILL_WINDOW_MS) {
+            pendingEarlyInlineResponse = null
+            pendingEarlyInlineResponseAtMs = 0L
+        }
         editor.finishComposing(activeBridge())
         if (::strip.isInitialized) {
             strip.onFinishInput()
@@ -378,9 +384,16 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        if (!finishingInput) {
+            pendingEarlyInlineResponse = null
+            pendingEarlyInlineResponseAtMs = 0L
+        }
         editor.finishComposing(activeBridge())
         if (::keyboardPlane.isInitialized) {
             keyboardPlane.cancelAllGestures()
+        }
+        if (::strip.isInitialized) {
+            strip.onFinishInputView(finishingInput)
         }
         flushAdaptiveTouchIfDirty()
     }
@@ -399,7 +412,13 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
         if (!::strip.isInitialized) {
-            pendingEarlyInlineResponse = response
+            if (response.inlineSuggestions.isEmpty()) {
+                pendingEarlyInlineResponse = null
+                pendingEarlyInlineResponseAtMs = 0L
+            } else {
+                pendingEarlyInlineResponse = response
+                pendingEarlyInlineResponseAtMs = System.currentTimeMillis()
+            }
             android.util.Log.i(
                 SuggestionStripController.AUTOFILL_LOG_TAG,
                 "early response buffered count=${response.inlineSuggestions.size}"
