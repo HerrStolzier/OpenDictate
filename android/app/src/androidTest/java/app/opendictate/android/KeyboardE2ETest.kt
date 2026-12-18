@@ -354,6 +354,261 @@ class KeyboardE2ETest {
         }
     }
 
+    @Test
+    fun inlineAutofillPreservesInflatedPixelDimensionsAndClipsOverflow() {
+        val lp = app.opendictate.android.ime.SuggestionStripController.resolveInlineChipLayoutParams(
+            existing = android.view.ViewGroup.LayoutParams(400, 88),
+            fallbackHeightPx = 96,
+            marginEndPx = 15
+        )
+        assertEquals("Inflated pixel width must be preserved so InlineContentView never collapses to 0", 400, lp.width)
+        assertEquals("Inflated pixel height must be preserved", 88, lp.height)
+        assertEquals(15, lp.marginEnd)
+
+        val fallback = app.opendictate.android.ime.SuggestionStripController.resolveInlineChipLayoutParams(
+            existing = null,
+            fallbackHeightPx = 96,
+            marginEndPx = 12
+        )
+        assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, fallback.width)
+        assertEquals(96, fallback.height)
+
+        // Behavioral verification on a real SuggestionStripController layout + scroll pass:
+        // verifies both right-edge clipping (before clipboard/mic buttons) and left-edge clipping after scroll.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+            val job = kotlinx.coroutines.SupervisorJob()
+            val scope = kotlinx.coroutines.CoroutineScope(job + kotlinx.coroutines.Dispatchers.Main)
+            var chip0ClipInitial: android.graphics.Rect? = android.graphics.Rect(-1, -1, -1, -1)
+            var chip1ClipInitial: android.graphics.Rect? = null
+            var chip2ClipInitial: android.graphics.Rect? = null
+            var chip0ClipAfterScroll: android.graphics.Rect? = null
+            var viewportW = 0
+            try {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    val strip = app.opendictate.android.ime.SuggestionStripController(
+                        context = ctx,
+                        scope = scope,
+                        onHaptic = {},
+                        onSlotClick = { _, _ -> },
+                        onSlotLongClick = { false },
+                        onClipboardToggle = {},
+                        onMicToggle = {}
+                    )
+                    val suggestionsGroup = strip.rootView.getChildAt(0)
+                    val scroll = strip.rootView.getChildAt(1) as android.widget.HorizontalScrollView
+                    val row = scroll.getChildAt(0) as android.widget.LinearLayout
+                    val chips = listOf(440, 400, 87).map { widthPx ->
+                        View(ctx).also { chip ->
+                            val chipLp = app.opendictate.android.ime.SuggestionStripController
+                                .resolveInlineChipLayoutParams(
+                                    existing = android.view.ViewGroup.LayoutParams(widthPx, 87),
+                                    fallbackHeightPx = 87,
+                                    marginEndPx = 15
+                                )
+                            row.addView(chip, chipLp)
+                        }
+                    }
+                    suggestionsGroup.visibility = View.GONE
+                    scroll.visibility = View.VISIBLE
+
+                    val wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+                    val hSpec = View.MeasureSpec.makeMeasureSpec(
+                        strip.rootView.layoutParams.height,
+                        View.MeasureSpec.EXACTLY
+                    )
+                    strip.rootView.measure(wSpec, hSpec)
+                    strip.rootView.layout(0, 0, strip.rootView.measuredWidth, strip.rootView.measuredHeight)
+                    viewportW = scroll.width
+                    chip0ClipInitial = chips[0].clipBounds
+                    chip1ClipInitial = chips[1].clipBounds
+                    chip2ClipInitial = chips[2].clipBounds
+
+                    scroll.scrollTo(150, 0)
+                    chip0ClipAfterScroll = chips[0].clipBounds
+                }
+            } finally {
+                job.cancel()
+            }
+            assertTrue("Expected positive strip scroll viewport, got $viewportW", viewportW in 500..950)
+            assertEquals("First chip fits fully in viewport and needs no clip rect", null, chip0ClipInitial)
+            assertNotNull("Second chip extending past viewport must be clipped before clipboard/mic buttons", chip1ClipInitial)
+            assertEquals(android.graphics.Rect(0, 0, viewportW - 455, 87), chip1ClipInitial)
+            assertEquals(
+                "Third chip past viewport right edge must collapse to empty clip rect",
+                android.graphics.Rect(0, 0, 0, 87),
+                chip2ClipInitial
+            )
+            assertEquals(
+                "Scrolling right must clip first chip cleanly on the left edge",
+                android.graphics.Rect(150, 0, 440, 87),
+                chip0ClipAfterScroll
+            )
+        }
+    }
+
+    @Test
+    fun freshInlineAutofillSurvivesRapidEditorHandoffWhileInputViewIsOpen() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val job = kotlinx.coroutines.SupervisorJob()
+        val scope = kotlinx.coroutines.CoroutineScope(job + kotlinx.coroutines.Dispatchers.Main)
+        var remainingChildren = -1
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val strip = app.opendictate.android.ime.SuggestionStripController(
+                    context = ctx,
+                    scope = scope,
+                    onHaptic = {},
+                    onSlotClick = { _, _ -> },
+                    onSlotLongClick = { false },
+                    onClipboardToggle = {},
+                    onMicToggle = {}
+                )
+                val scroll = strip.rootView.getChildAt(1) as android.widget.HorizontalScrollView
+                val row = scroll.getChildAt(0) as android.widget.LinearLayout
+
+                strip.createInlineSuggestionsRequest(android.os.Bundle())
+                row.addView(
+                    View(ctx),
+                    android.widget.LinearLayout.LayoutParams(360, 88)
+                )
+
+                // Exact AOSP InputMethodService.doStartInput(restarting = false) order when
+                // mInputViewStarted == true: doFinishInput() -> finishViews(true) -> onFinishInput().
+                strip.onFinishInputView(finishingInput = true)
+                strip.onFinishInput()
+                strip.onStartInput(restarting = false)
+                strip.onStartInputView()
+
+                remainingChildren = row.childCount
+            }
+        } finally {
+            job.cancel()
+        }
+        assertEquals(
+            "Fresh autofill chips must survive rapid doStartInput(restarting=false) handoffs while the keyboard view is already open",
+            1,
+            remainingChildren
+        )
+    }
+
+    @Test
+    fun closingKeyboardViaHideWindowClearsFreshInlineAutofill() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val job = kotlinx.coroutines.SupervisorJob()
+        val scope = kotlinx.coroutines.CoroutineScope(job + kotlinx.coroutines.Dispatchers.Main)
+        var remainingChildren = -1
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val strip = app.opendictate.android.ime.SuggestionStripController(
+                    context = ctx,
+                    scope = scope,
+                    onHaptic = {},
+                    onSlotClick = { _, _ -> },
+                    onSlotLongClick = { false },
+                    onClipboardToggle = {},
+                    onMicToggle = {}
+                )
+                val scroll = strip.rootView.getChildAt(1) as android.widget.HorizontalScrollView
+                val row = scroll.getChildAt(0) as android.widget.LinearLayout
+
+                strip.createInlineSuggestionsRequest(android.os.Bundle())
+                row.addView(
+                    View(ctx),
+                    android.widget.LinearLayout.LayoutParams(360, 88)
+                )
+
+                // Exact AOSP hideWindow() -> finishViews(false) sequence when closing the keyboard
+                // or leaving the app, followed by doFinishInput() and a new field within 1200 ms.
+                strip.onFinishInputView(finishingInput = false)
+                strip.onFinishInput()
+                strip.onStartInput(restarting = false)
+                strip.onStartInputView()
+
+                remainingChildren = row.childCount
+            }
+        } finally {
+            job.cancel()
+        }
+        assertEquals(
+            "Genuinely closing the keyboard (hideWindow -> onFinishInputView(false)) must clear inline autofill chips",
+            0,
+            remainingChildren
+        )
+    }
+
+    @Test
+    fun resetInlineAutofillResetsHorizontalScrollSoNextSessionDoesNotClipFirstChip() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val job = kotlinx.coroutines.SupervisorJob()
+        val scope = kotlinx.coroutines.CoroutineScope(job + kotlinx.coroutines.Dispatchers.Main)
+        var scrollXAfterReset = -1
+        var firstChipClip: android.graphics.Rect? = android.graphics.Rect(-1, -1, -1, -1)
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val strip = app.opendictate.android.ime.SuggestionStripController(
+                    context = ctx,
+                    scope = scope,
+                    onHaptic = {},
+                    onSlotClick = { _, _ -> },
+                    onSlotLongClick = { false },
+                    onClipboardToggle = {},
+                    onMicToggle = {}
+                )
+                val suggestionsGroup = strip.rootView.getChildAt(0)
+                val scroll = strip.rootView.getChildAt(1) as android.widget.HorizontalScrollView
+                val row = scroll.getChildAt(0) as android.widget.LinearLayout
+
+                fun layoutStrip() {
+                    val wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+                    val hSpec = View.MeasureSpec.makeMeasureSpec(
+                        strip.rootView.layoutParams.height,
+                        View.MeasureSpec.EXACTLY
+                    )
+                    strip.rootView.measure(wSpec, hSpec)
+                    strip.rootView.layout(0, 0, strip.rootView.measuredWidth, strip.rootView.measuredHeight)
+                }
+
+                fun attachWideChips(): List<View> {
+                    val chips = List(4) {
+                        View(ctx).also { chip ->
+                            val chipLp = app.opendictate.android.ime.SuggestionStripController
+                                .resolveInlineChipLayoutParams(
+                                    existing = android.view.ViewGroup.LayoutParams(400, 88),
+                                    fallbackHeightPx = 88,
+                                    marginEndPx = 15
+                                )
+                            row.addView(chip, chipLp)
+                        }
+                    }
+                    suggestionsGroup.visibility = View.GONE
+                    scroll.visibility = View.VISIBLE
+                    return chips
+                }
+
+                attachWideChips()
+                layoutStrip()
+                scroll.scrollTo(400, 0)
+                assertEquals("Precondition: scroll should advance to 400 px", 400, scroll.scrollX)
+
+                strip.resetInlineAutofill("empty_response")
+                layoutStrip()
+
+                val nextChips = attachWideChips()
+                layoutStrip()
+                scrollXAfterReset = scroll.scrollX
+                firstChipClip = nextChips.first().clipBounds
+            }
+        } finally {
+            job.cancel()
+        }
+        assertEquals("Next autofill session must start at scrollX = 0", 0, scrollXAfterReset)
+        assertEquals("Primary first autofill chip must not be clipped off the left edge", null, firstChipClip)
+    }
+
     private open class StubListener : KeyboardPlaneView.Listener {
         override fun onCharacter(text: String, keyChar: Char?, offsetDx: Float, offsetDy: Float) = Unit
         override fun onPunctuation(mark: String) = Unit

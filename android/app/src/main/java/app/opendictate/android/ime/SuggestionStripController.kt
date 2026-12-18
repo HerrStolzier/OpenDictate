@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -116,6 +117,9 @@ class SuggestionStripController(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                updateInlineAutofillClipBounds()
+            }
         }
         inlineAutofillScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -123,6 +127,12 @@ class SuggestionStripController(
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             addView(inlineAutofillRow)
+            setOnScrollChangeListener { _, _, _, _, _ ->
+                updateInlineAutofillClipBounds()
+            }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                updateInlineAutofillClipBounds()
+            }
         }
 
         statusView = TextView(context).apply {
@@ -268,14 +278,14 @@ class SuggestionStripController(
 
     // MARK: Inline Autofill lifecycle
 
+    private fun hasFreshInlineAutofillActivity(nowMs: Long = System.currentTimeMillis()): Boolean =
+        (nowMs - lastInlineRequestAtMs) <= FRESH_AUTOFILL_WINDOW_MS ||
+            (nowMs - lastInlineResponseAtMs) <= FRESH_AUTOFILL_WINDOW_MS
+
     fun onStartInput(restarting: Boolean) {
         if (!restarting) {
             autofillDismissedByTyping = false
-            val now = System.currentTimeMillis()
-            val hasFreshActivity =
-                (now - lastInlineRequestAtMs) <= FRESH_AUTOFILL_WINDOW_MS ||
-                    (now - lastInlineResponseAtMs) <= FRESH_AUTOFILL_WINDOW_MS
-            if (inlineAutofillActive && !hasFreshActivity && pendingInlineResponse == null) {
+            if (inlineAutofillActive && !hasFreshInlineAutofillActivity() && pendingInlineResponse == null) {
                 resetInlineAutofill("start_input_stale")
             }
         }
@@ -293,9 +303,26 @@ class SuggestionStripController(
     }
 
     fun onFinishInput() {
-        pendingInlineResponse = null
         autofillDismissedByTyping = false
-        resetInlineAutofill("finish_input")
+        // InputMethodService.doStartInput(restarting=false) runs doFinishInput() ->
+        // finishViews(true) -> onFinishInput() immediately before onStartInput() during
+        // WebView/GeckoView editor handoffs. Keep fresh in-flight responses alive; Android
+        // sends an explicit empty response whenever the autofill session ends or switches fields.
+        if (!hasFreshInlineAutofillActivity()) {
+            pendingInlineResponse = null
+            resetInlineAutofill("finish_input")
+        }
+    }
+
+    fun onFinishInputView(finishingInput: Boolean) {
+        autofillDismissedByTyping = false
+        // In AOSP InputMethodService, finishingInput == false comes from hideWindow() (keyboard
+        // genuinely hidden/closed) and must always clear stale chips, whereas finishingInput == true
+        // comes from doFinishInput() right before onFinishInput() and respects fresh handoff activity.
+        if (!finishingInput || !hasFreshInlineAutofillActivity()) {
+            pendingInlineResponse = null
+            resetInlineAutofill(if (finishingInput) "finish_input_view" else "hide_input_view")
+        }
     }
 
     /**
@@ -348,10 +375,12 @@ class SuggestionStripController(
             return true
         }
         inlineAutofillRow.removeAllViews()
+        inlineAutofillScroll.scrollTo(0, 0)
         val pinned = suggestions.filter { it.info.isPinned }
         val regular = suggestions.filterNot { it.info.isPinned }
         val ordered = (regular.take(5) + pinned.take(2)).take(6)
 
+        val attached = BooleanArray(ordered.size)
         val inflateSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         ordered.forEachIndexed { idx, suggestion ->
             try {
@@ -365,22 +394,28 @@ class SuggestionStripController(
                         return@inflate
                     }
                     view.setZOrderedOnTop(true)
-                    val lp = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                        marginEnd = dp(6)
-                    }
-                    inlineAutofillRow.addView(view, lp)
+                    // InlineSuggestion.inflate() assigns exact pixel LayoutParams from the remote
+                    // SurfacePackage. InlineContentView does not override onMeasure(), so replacing
+                    // them with WRAP_CONTENT collapses width to 0 inside HorizontalScrollView and
+                    // prevents its internal SurfaceView from ever creating a surface!
+                    val lp = resolveInlineChipLayoutParams(
+                        existing = view.layoutParams,
+                        fallbackHeightPx = dp(36),
+                        marginEndPx = dp(6)
+                    )
+                    val insertAt = (0 until idx).count { attached[it] }
+                    attached[idx] = true
+                    inlineAutofillRow.addView(view, insertAt, lp)
                     inlineAutofillActive = true
                     syncVisibility()
                     inlineAutofillRow.requestLayout()
                     inlineAutofillScroll.requestLayout()
                     rootView.requestLayout()
+                    inlineAutofillRow.invalidate()
+                    inlineAutofillScroll.post { updateInlineAutofillClipBounds() }
                     Log.i(
                         AUTOFILL_LOG_TAG,
-                        "inflate attached idx=$idx children=${inlineAutofillRow.childCount}"
+                        "inflate attached idx=$idx size=${lp.width}x${lp.height} children=${inlineAutofillRow.childCount}"
                     )
                 }
             } catch (error: Throwable) {
@@ -390,6 +425,31 @@ class SuggestionStripController(
         return true
     }
 
+    /**
+     * Clips Z-ordered InlineContentView surfaces to the visible HorizontalScrollView viewport so
+     * horizontally scrolling autofill chips never draw over the clipboard or microphone buttons.
+     */
+    private fun updateInlineAutofillClipBounds() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val viewportW = inlineAutofillScroll.width
+        val viewportH = inlineAutofillScroll.height
+        if (viewportW <= 0 || viewportH <= 0) return
+        val scrollX = inlineAutofillScroll.scrollX
+        for (i in 0 until inlineAutofillRow.childCount) {
+            val child = inlineAutofillRow.getChildAt(i)
+            val rect = computeInlineClipRect(
+                childLeft = child.left,
+                childWidth = child.width,
+                childHeight = child.height,
+                scrollX = scrollX,
+                viewportWidth = viewportW
+            )
+            if (child.clipBounds != rect) {
+                child.clipBounds = rect
+            }
+        }
+    }
+
     fun resetInlineAutofill(reason: String = "reset") {
         if (inlineAutofillActive || inlineAutofillRow.childCount > 0) {
             Log.i(AUTOFILL_LOG_TAG, "resetInlineAutofill reason=$reason")
@@ -397,6 +457,7 @@ class SuggestionStripController(
         inlineAutofillGeneration++
         inlineAutofillActive = false
         inlineAutofillRow.removeAllViews()
+        inlineAutofillScroll.scrollTo(0, 0)
         syncVisibility()
     }
 
@@ -456,7 +517,37 @@ class SuggestionStripController(
     companion object {
         internal const val AUTOFILL_LOG_TAG = "OpenDictateAutofill"
         private const val MAX_INLINE_SUGGESTIONS = 6
-        private const val FRESH_AUTOFILL_WINDOW_MS = 1_200L
+        internal const val FRESH_AUTOFILL_WINDOW_MS = 1_200L
+
+        internal fun resolveInlineChipLayoutParams(
+            existing: ViewGroup.LayoutParams?,
+            fallbackHeightPx: Int,
+            marginEndPx: Int
+        ): LinearLayout.LayoutParams {
+            val width = existing?.width?.takeIf { it > 0 } ?: ViewGroup.LayoutParams.WRAP_CONTENT
+            val height = existing?.height?.takeIf { it > 0 } ?: fallbackHeightPx
+            return LinearLayout.LayoutParams(width, height).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                marginEnd = marginEndPx
+            }
+        }
+
+        internal fun computeInlineClipRect(
+            childLeft: Int,
+            childWidth: Int,
+            childHeight: Int,
+            scrollX: Int,
+            viewportWidth: Int
+        ): Rect? {
+            if (childWidth <= 0 || childHeight <= 0 || viewportWidth <= 0) return null
+            val clipLeft = (scrollX - childLeft).coerceIn(0, childWidth)
+            val clipRight = (scrollX + viewportWidth - childLeft).coerceIn(clipLeft, childWidth)
+            return if (clipLeft == 0 && clipRight == childWidth) {
+                null
+            } else {
+                Rect(clipLeft, 0, clipRight, childHeight)
+            }
+        }
 
         @SuppressLint("RestrictedApi")
         @RequiresApi(Build.VERSION_CODES.R)
@@ -518,8 +609,8 @@ class SuggestionStripController(
                 .addStyle(style)
                 .build()
 
-            val minSize = Size(dpPx(40), dpPx(32))
-            val maxWidth = maxOf(dpPx(320), dm.widthPixels)
+            val minSize = Size(dpPx(36), dpPx(36))
+            val maxWidth = minOf(dpPx(260), maxOf(dpPx(180), dm.widthPixels - dpPx(112)))
             val maxSize = Size(maxWidth, dpPx(44))
             val spec = InlinePresentationSpec.Builder(minSize, maxSize)
                 .setStyle(stylesBundle)
@@ -532,8 +623,8 @@ class SuggestionStripController(
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val tooltipSpec = InlinePresentationSpec.Builder(
-                    Size(dpPx(40), dpPx(32)),
-                    Size(maxWidth, dpPx(120))
+                    Size(dpPx(36), dpPx(36)),
+                    Size(maxOf(maxWidth, dpPx(280)), dpPx(120))
                 )
                     .setStyle(stylesBundle)
                     .build()
