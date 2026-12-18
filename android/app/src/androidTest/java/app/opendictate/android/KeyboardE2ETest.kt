@@ -329,8 +329,8 @@ class KeyboardE2ETest {
             request.maxSuggestionCount in 1..10
         )
         assertTrue(
-            "Expected at least one InlinePresentationSpec",
-            request.inlinePresentationSpecs.isNotEmpty()
+            "Expected one InlinePresentationSpec per suggestion, got ${request.inlinePresentationSpecs.size} for max=${request.maxSuggestionCount}",
+            request.inlinePresentationSpecs.size == request.maxSuggestionCount
         )
         val spec = request.inlinePresentationSpecs.first()
         val versions = androidx.autofill.inline.UiVersions.getVersions(spec.style)
@@ -341,6 +341,10 @@ class KeyboardE2ETest {
         assertTrue(
             "Expected max height >= min height and > 0",
             spec.maxSize.height >= spec.minSize.height && spec.minSize.height > 0
+        )
+        assertTrue(
+            "Expected max width >= min width and > 0",
+            spec.maxSize.width >= spec.minSize.width && spec.minSize.width > 0
         )
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
             assertTrue(
