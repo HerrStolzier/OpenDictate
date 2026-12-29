@@ -50,11 +50,19 @@ ONNX_DYNAMIC_AXES: dict[str, dict[int, str]] = {
 }
 
 
-def export_onnx_int8(model: OpenDictateTypingLM, cfg: ModelConfig, out_dir: Path) -> dict:
+def export_onnx_int8(
+    model: OpenDictateTypingLM,
+    cfg: ModelConfig,
+    tokenizer_path: Path,
+    licenses_path: Path,
+    out_dir: Path,
+) -> dict:
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
     fp32_path = out_dir / "opendictate_typing_lm_fp32.onnx"
     int8_path = out_dir / "opendictate_typing_lm_int8.onnx"
+    tok_dest = out_dir / "tokenizer.json"
+    lic_dest = out_dir / "LICENSES.md"
     dummy = torch.zeros((1, cfg.max_seq_len), dtype=torch.long)
 
     torch.onnx.export(
@@ -69,10 +77,15 @@ def export_onnx_int8(model: OpenDictateTypingLM, cfg: ModelConfig, out_dir: Path
     )
     quantize_dynamic(str(fp32_path), str(int8_path), weight_type=QuantType.QInt8)
     fp32_path.unlink()
+    shutil.copy2(tokenizer_path, tok_dest)
+    shutil.copy2(licenses_path, lic_dest)
     return {
         "file": int8_path.name,
         "bytes": int8_path.stat().st_size,
         "sha256": sha256_file(int8_path),
+        "tokenizer_file": tok_dest.name,
+        "tokenizer_bytes": tok_dest.stat().st_size,
+        "tokenizer_sha256": sha256_file(tok_dest),
         "quantization": "int8_dynamic",
         "seq_len": cfg.max_seq_len,
     }
@@ -160,7 +173,7 @@ def main() -> int:
     summary: dict = {"model_config": cfg.to_dict()}
 
     if not args.skip_onnx:
-        summary["android_onnx"] = export_onnx_int8(model, cfg, args.out_dir)
+        summary["android_onnx"] = export_onnx_int8(model, cfg, args.tokenizer, args.licenses, args.out_dir)
     if not args.skip_coreml:
         summary["ios_coreml"] = export_coreml_fp16(model, cfg, args.tokenizer, args.licenses, args.out_dir)
 

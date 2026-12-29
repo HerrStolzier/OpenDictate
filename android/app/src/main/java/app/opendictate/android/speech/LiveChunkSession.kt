@@ -22,10 +22,28 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Never logs audio or transcript text.
  */
 class LiveChunkSession(
-    private val transcribeChunk: (FloatArray) -> String,
+    private val transcribeChunk: (FloatArray) -> String = { "" },
     private val planner: StreamingChunkPlanner = StreamingChunkPlanner(),
-    private val onChunkCompleted: ((completedCount: Int) -> Unit)? = null
+    private val onChunkCompleted: ((completedCount: Int) -> Unit)? = null,
+    private val transcribeChunkDetailed: ((FloatArray) -> ParakeetOnnxEngine.DetailedTranscription)? = null
 ) : AutoCloseable {
+
+    private fun invokeChunkTranscriber(pcm: FloatArray): ParakeetOnnxEngine.DetailedTranscription {
+        val detailedFn = transcribeChunkDetailed
+        if (detailedFn != null) return detailedFn(pcm)
+        val t = transcribeChunk(pcm).trim()
+        return ParakeetOnnxEngine.DetailedTranscription(
+            text = t,
+            alternatives = if (t.isEmpty()) emptyList() else listOf(ParakeetOnnxEngine.ScoredHypothesis(t, 0.0)),
+            beamBranches = 0
+        )
+    }
+
+    data class LiveSessionResult(
+        val text: String,
+        val alternatives: List<String>,
+        val beamBranches: Int
+    )
 
     private val plannerLock = Any()
     private val futuresLock = Any()
@@ -33,7 +51,7 @@ class LiveChunkSession(
         Thread(runnable, "opendictate-live-chunk").apply { isDaemon = true }
     }
 
-    private val chunkFutures = ArrayList<Future<String>>()
+    private val chunkFutures = ArrayList<Future<ParakeetOnnxEngine.DetailedTranscription>>()
     private val failed = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val completedChunks = AtomicInteger(0)
@@ -54,14 +72,14 @@ class LiveChunkSession(
     }
 
     /**
-     * Flushes any trailing speech, awaits all queued chunks, and returns the joined raw transcript.
+     * Flushes any trailing speech, awaits all queued chunks, and returns the joined transcript
+     * together with combined N-best beam alternatives so `BiDE-48M` rescoring ALWAYS stays active!
      *
      * Returns `null` if:
-     * - No live chunk ran while recording (short dictation: full WAV path is equally fast and
-     *   keeps full context in one pass), OR
+     * - No live chunk ran while recording (`<= 22 s` dictation: full WAV path runs in one unbroken pass), OR
      * - Any chunk failed or the session was cancelled (caller falls back to full WAV cleanly).
      */
-    fun finish(): String? {
+    fun finishDetailed(): LiveSessionResult? {
         if (!closed.compareAndSet(false, true)) return null
         try {
             val alreadyQueued = synchronized(futuresLock) { chunkFutures.size }
@@ -76,13 +94,33 @@ class LiveChunkSession(
             }
 
             val futuresSnapshot = synchronized(futuresLock) { chunkFutures.toList() }
-            val parts = ArrayList<String>(futuresSnapshot.size)
+            val results = ArrayList<ParakeetOnnxEngine.DetailedTranscription>(futuresSnapshot.size)
             for (future in futuresSnapshot) {
                 if (failed.get()) return null
-                parts.add(future.get())
+                val res = future.get()
+                if (res.text.isNotBlank()) results.add(res)
             }
             if (failed.get()) return null
-            return StreamingChunkPlanner.joinChunks(parts)
+            if (results.isEmpty()) return LiveSessionResult("", emptyList(), 0)
+
+            val primaryParts = results.map { it.text }
+            val primaryJoined = StreamingChunkPlanner.joinChunks(primaryParts)
+            val alts = ArrayList<String>(4)
+            for (cIdx in results.indices) {
+                val cAlts = results[cIdx].alternatives
+                for (aIdx in 1 until minOf(3, cAlts.size)) {
+                    val swapped = primaryParts.toMutableList()
+                    swapped[cIdx] = cAlts[aIdx].text
+                    val cand = StreamingChunkPlanner.joinChunks(swapped)
+                    if (cand.isNotBlank() && cand != primaryJoined && cand !in alts) {
+                        alts.add(cand)
+                        if (alts.size >= 4) break
+                    }
+                }
+                if (alts.size >= 4) break
+            }
+            val totalBranches = results.sumOf { it.beamBranches }
+            return LiveSessionResult(primaryJoined, alts, totalBranches)
         } catch (_: Exception) {
             failed.set(true)
             return null
@@ -90,6 +128,8 @@ class LiveChunkSession(
             executor.shutdownNow()
         }
     }
+
+    fun finish(): String? = finishDetailed()?.text
 
     /** Aborts the session immediately (e.g. IME destroyed mid-dictation). */
     override fun close() {
@@ -108,12 +148,12 @@ class LiveChunkSession(
         if (failed.get()) return
         val future = executor.submit(
             Callable {
-                if (failed.get()) return@Callable ""
+                if (failed.get()) return@Callable ParakeetOnnxEngine.DetailedTranscription("", emptyList(), 0)
                 try {
-                    val text = transcribeChunk(chunk).trim()
+                    val res = invokeChunkTranscriber(chunk)
                     val done = completedChunks.incrementAndGet()
                     runCatching { onChunkCompleted?.invoke(done) }
-                    text
+                    res
                 } catch (exc: Throwable) {
                     failed.set(true)
                     throw exc as? Exception ?: RuntimeException(exc)

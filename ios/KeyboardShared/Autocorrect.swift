@@ -79,8 +79,9 @@ struct Autocorrect {
     /// the noun its capital after a word that is no article.
     static let backingNoun = 100
 
-    /// Common German and Denglisch contractions typed without an apostrophe ("gehts" → "geht's").
+    /// Common German and Denglisch contractions & truncated shortcuts ("gehts" → "geht's", "nich" → "nicht").
     static let contractions: [String: String] = [
+        "nich": "nicht", "is": "ist", "ma": "mal",
         "gehts": "geht's", "gibts": "gibt's", "habs": "hab's", "machs": "mach's", "kanns": "kann's",
         "wars": "war's", "wärs": "wär's", "wirds": "wird's", "wies": "wie's", "wasn": "was'n",
         "fürn": "für'n", "aufm": "auf'm", "mitm": "mit'm", "ausm": "aus'm", "vorm": "vor'm",

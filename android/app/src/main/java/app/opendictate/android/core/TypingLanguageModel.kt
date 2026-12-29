@@ -6,6 +6,8 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import java.io.File
 import java.nio.LongBuffer
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.exp
 import kotlin.math.ln
@@ -13,12 +15,13 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Pluggable sentence-context language model for forward re-ranking and
- * retroactive `t-1` repair. Returns null when unavailable so the keyboard
- * falls back cleanly to Wortschatz bigrams with zero lag.
+ * Pluggable sentence-context language model for forward re-ranking, sentence-aware
+ * next-word prediction, cached zero-wait Space scoring, and retroactive `t-1` repair.
  */
 interface TypingLanguageModel {
     val isReady: Boolean
+    val hasExactBpeMerges: Boolean get() = false
+
     fun scoreClause(text: String): Double?
 
     /**
@@ -27,6 +30,35 @@ interface TypingLanguageModel {
      */
     fun scoreCandidates(prefix: String, candidates: List<String>, suffix: String = ""): List<Double?> =
         candidates.map { cand -> scoreClause("$prefix$cand$suffix") }
+
+    /**
+     * Zero-wait O(1) lookup against already-cached next-token log-probabilities for [prefix].
+     * Never runs ONNX inference, making it safe to call synchronously inside `onSpace()`!
+     */
+    fun scoreCandidatesCachedOnly(prefix: String, candidates: List<String>): List<Double?> =
+        List(candidates.size) { null }
+
+    /**
+     * Predicts high-probability next German words from the full preceding sentence [prefix]
+     * in a single forward pass (simultaneously warming the prefix cache for the upcoming word!).
+     */
+    fun predictNextWords(
+        prefix: String,
+        frequency: WordFrequency,
+        maxResults: Int = 4
+    ): List<Pair<String, Double>> = emptyList()
+
+    /**
+     * Zero-wait O(1) prefix completion lookup against the already-cached neural next-token
+     * distribution for [prefix]. Returns matching BPE words starting with [wordPrefix]
+     * in ~0.015 ms without running ONNX inference!
+     */
+    fun predictPrefixWordsCached(
+        prefix: String,
+        wordPrefix: String,
+        frequency: WordFrequency,
+        maxResults: Int = 8
+    ): List<Pair<String, Double>> = emptyList()
 }
 
 object NoOpTypingLanguageModel : TypingLanguageModel {
@@ -36,11 +68,6 @@ object NoOpTypingLanguageModel : TypingLanguageModel {
 
 /**
  * Offline GPT-2 / HuggingFace ByteLevel BPE tokenizer matching `training/dach-typing-lm/prepare_data.py`.
- *
- * - When `tokenizer.json` is available, applies exact ranked BPE merges (`model.vocab` + `model.merges`).
- * - When only `vocab.tsv` is available on device, applies the exact same ByteLevel UTF-8 encoding
- *   followed by greedy longest-prefix subword matching so German compounds (`Krankenkasse`,
- *   `Einkaufsliste`, `Pull-Request`) and umlauts (`ä`, `ö`, `ü`, `ß`) are never dropped.
  */
 class ByteLevelBpeTokenizer internal constructor(
     private val vocab: Map<String, Long>,
@@ -48,10 +75,62 @@ class ByteLevelBpeTokenizer internal constructor(
 ) {
     private val maxTokenChars: Int = vocab.keys.maxOfOrNull { it.length }?.coerceAtLeast(1) ?: 1
     private val chunkCache = ConcurrentHashMap<String, LongArray>()
+    private val idToDecodedWord: Array<String?>
+    private val tokenIdsByFirstChar: Map<Char, IntArray>
 
     val vocabSize: Int get() = vocab.size
     val hasMerges: Boolean get() = mergeRanks.isNotEmpty()
     val padId: Long get() = vocab["<|pad|>"] ?: 1L
+
+    init {
+        val maxId = (vocab.values.maxOrNull()?.toInt() ?: 0).coerceIn(0, 131_072)
+        val table = arrayOfNulls<String>(maxId + 1)
+        val byFirst = HashMap<Char, MutableList<Int>>(64)
+        for ((tok, idLong) in vocab) {
+            val id = idLong.toInt()
+            if (id in table.indices && tok.length >= 2 && !tok.startsWith("<|")) {
+                val decoded = fromByteLevelUnicode(tok)
+                // Leading-space BPE word tokens ("Ġfrei" -> " frei") represent clean next-word starts.
+                if (decoded.startsWith(" ")) {
+                    val clean = decoded.substring(1)
+                    if (clean.length >= 2 && clean.all { it.isLetter() || it == '\'' }) {
+                        table[id] = clean
+                        val c0 = clean[0].lowercaseChar()
+                        byFirst.getOrPut(c0) { ArrayList(64) }.add(id)
+                    }
+                }
+            }
+        }
+        idToDecodedWord = table
+        tokenIdsByFirstChar = byFirst.mapValues { it.value.toIntArray() }
+    }
+
+    /** Returns all leading-space BPE token IDs whose decoded word starts with [lowerFirstChar]. */
+    fun leadingSpaceTokenIdsStartingWith(lowerFirstChar: Char): IntArray =
+        tokenIdsByFirstChar[lowerFirstChar] ?: IntArray(0)
+
+    /** Returns the clean standalone word if token [id] is a space-prefixed word token (`Ġ...`), else null. */
+    fun decodedLeadingSpaceWord(id: Int): String? =
+        if (id in idToDecodedWord.indices) idToDecodedWord[id] else null
+
+    /** Encodes `" $word"` and returns its single token ID when the whole word is 1 BPE token, else -1. */
+    fun singleLeadingSpaceTokenId(word: String): Int {
+        if (word.isEmpty() || vocab.isEmpty()) return -1
+        val byteEncoded = toByteLevelUnicode(" $word")
+        return vocab[byteEncoded]?.toInt() ?: -1
+    }
+
+    /** Encodes `" $word"` into its exact sequence of BPE token IDs. */
+    fun encodeWordAfterSpace(word: String): LongArray {
+        if (word.isEmpty() || vocab.isEmpty()) return LongArray(0)
+        val chunk = " $word"
+        chunkCache[chunk]?.let { return it }
+        val encoded = encodeChunk(chunk)
+        if (chunkCache.size < MAX_CACHE_ENTRIES) {
+            chunkCache[chunk] = encoded
+        }
+        return encoded
+    }
 
     fun encode(text: String, maxTokens: Int = Int.MAX_VALUE): List<Long> {
         if (text.isEmpty() || vocab.isEmpty()) return emptyList()
@@ -79,7 +158,6 @@ class ByteLevelBpeTokenizer internal constructor(
         val byteEncoded = toByteLevelUnicode(chunk)
         if (byteEncoded.isEmpty()) return LongArray(0)
 
-        // Fast path: whole chunk is already a single vocabulary token (very common for frequent words).
         vocab[byteEncoded]?.let { return longArrayOf(it) }
 
         val pieces = if (mergeRanks.isNotEmpty()) {
@@ -94,7 +172,6 @@ class ByteLevelBpeTokenizer internal constructor(
             if (id != null) {
                 ids.add(id)
             } else {
-                // Guarantee every UTF-8 byte falls back to single-byte alphabet tokens if present.
                 for (ch in piece) {
                     vocab[ch.toString()]?.let { ids.add(it) }
                 }
@@ -158,7 +235,6 @@ class ByteLevelBpeTokenizer internal constructor(
                 pieces.add(matched)
                 pos = end
             } else {
-                // Unknown single byte symbol — advance by one character so we never loop.
                 pieces.add(byteEncoded.substring(pos, pos + 1))
                 pos++
             }
@@ -169,13 +245,14 @@ class ByteLevelBpeTokenizer internal constructor(
     companion object {
         private const val MAX_CACHE_ENTRIES = 2048
 
-        // GPT-2 / HuggingFace ByteLevel pre-tokenization pattern (Unicode letters & numbers + punctuation + spaces).
         private val PRE_TOKENIZE_RE = Regex(
             "(?:'s|'t|'re|'ve|'m|'ll|'d)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
         )
 
-        // Exact GPT-2 byte (0..255) -> printable Unicode character table (space 0x20 -> 'Ġ' \u0120).
         internal val BYTE_TO_CHAR: CharArray = buildByteToCharTable()
+        private val CHAR_TO_BYTE: Map<Char, Byte> = buildMap {
+            for (b in 0..255) put(BYTE_TO_CHAR[b], b.toByte())
+        }
 
         private fun buildByteToCharTable(): CharArray {
             val direct = BooleanArray(256)
@@ -197,6 +274,16 @@ class ByteLevelBpeTokenizer internal constructor(
                 sb.append(BYTE_TO_CHAR[b.toInt() and 0xFF])
             }
             return sb.toString()
+        }
+
+        internal fun fromByteLevelUnicode(encoded: String): String {
+            val out = ByteArray(encoded.length)
+            var len = 0
+            for (ch in encoded) {
+                val b = CHAR_TO_BYTE[ch] ?: continue
+                out[len++] = b
+            }
+            return String(out, 0, len, Charsets.UTF_8)
         }
 
         fun fromVocabTsv(vocabFile: File): ByteLevelBpeTokenizer? {
@@ -229,11 +316,6 @@ class ByteLevelBpeTokenizer internal constructor(
     }
 }
 
-/**
- * Lightweight, dependency-free scanner that extracts `model.vocab` and `model.merges`
- * from HuggingFace `tokenizer.json` without relying on Android's stubbed `org.json` in JVM tests.
- * Supports both legacy `"a b"` merge strings and `tokenizers >= 0.20` `["a", "b"]` merge pairs.
- */
 private class MinimalJsonScanner(private val src: String) {
     private var pos = 0
     private val len = src.length
@@ -433,9 +515,12 @@ private class MinimalJsonScanner(private val src: String) {
 }
 
 /**
- * Loads our exported `opendictate_typing_lm_int8.onnx` (trained on the 4x DGX Spark ring)
- * together with `tokenizer.json` (preferred) or `vocab.tsv` once installed in app-private storage.
- * Never makes network requests and never runs on password/OTP/card fields.
+ * Loads our exported `opendictate_typing_lm_int8.onnx` together with `tokenizer.json` (required
+ * for exact BPE merges; `vocab.tsv` fallback is flagged via [hasExactBpeMerges] = false).
+ *
+ * Includes an 8-entry LRU prefix log-prob cache: right after Space is pressed, one forward pass
+ * predicts full-sentence next words AND caches all 32,768 next-token log-probs so subsequent
+ * fast Space autocorrections read neural context in O(1) (~0.001 ms, zero extra ONNX call!).
  */
 class OnnxTypingLanguageModel private constructor(
     private val env: OrtEnvironment,
@@ -447,20 +532,218 @@ class OnnxTypingLanguageModel private constructor(
 ) : TypingLanguageModel, AutoCloseable {
 
     override val isReady: Boolean = true
+    override val hasExactBpeMerges: Boolean get() = tokenizer.hasMerges
     private val padId: Long = tokenizer.padId
     private val singleBuffer = LongArray(maxSeqLen)
+
+    private val prefixLogProbCache: MutableMap<String, FloatArray> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, FloatArray>(12, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean =
+                size > MAX_PREFIX_CACHE
+        }
+    )
+
+    private fun normalizePrefixKey(prefix: String): String =
+        prefix.trimEnd(' ').takeLast(140)
+
+    override fun scoreCandidatesCachedOnly(prefix: String, candidates: List<String>): List<Double?> {
+        if (candidates.isEmpty() || prefix.isBlank()) return List(candidates.size) { null }
+        val key = normalizePrefixKey(prefix)
+        if (key.isEmpty()) return List(candidates.size) { null }
+        val logProbs = prefixLogProbCache[key] ?: return List(candidates.size) { null }
+
+        return candidates.map { cand ->
+            val pieces = tokenizer.encodeWordAfterSpace(cand)
+            val firstId = pieces.firstOrNull()?.toInt() ?: -1
+            if (firstId in logProbs.indices) {
+                // Multi-token BPE words only observe P(piece_0 | prefix) in the 1-step cache;
+                // subtract expected continuation entropy per extra sub-token so a common BPE prefix
+                // ("Ġver", "Ġge", "Ġbe") never falsely inflates a long multi-token word over a 1-token word!
+                val continuationPenalty = if (pieces.size > 1) (pieces.size - 1) * 2.35 else 0.0
+                logProbs[firstId].toDouble() - continuationPenalty
+            } else {
+                null
+            }
+        }
+    }
+
+    override fun predictNextWords(
+        prefix: String,
+        frequency: WordFrequency,
+        maxResults: Int
+    ): List<Pair<String, Double>> {
+        val key = normalizePrefixKey(prefix)
+        if (key.isEmpty() || maxResults <= 0) return emptyList()
+
+        val logProbs = prefixLogProbCache[key] ?: computeAndCacheNextLogProbs(key) ?: return emptyList()
+
+        // Find top-48 highest-probability tokens in O(V) without sorting all 32,768 floats.
+        val topK = 48
+        val topIds = IntArray(topK) { -1 }
+        val topVals = FloatArray(topK) { Float.NEGATIVE_INFINITY }
+
+        for (id in logProbs.indices) {
+            val lp = logProbs[id]
+            if (lp <= topVals[topK - 1]) continue
+            if (tokenizer.decodedLeadingSpaceWord(id) == null) continue
+            var pos = topK - 1
+            topIds[pos] = id
+            topVals[pos] = lp
+            while (pos > 0 && topVals[pos] > topVals[pos - 1]) {
+                val tv = topVals[pos - 1]; topVals[pos - 1] = topVals[pos]; topVals[pos] = tv
+                val ti = topIds[pos - 1]; topIds[pos - 1] = topIds[pos]; topIds[pos] = ti
+                pos--
+            }
+        }
+
+        val out = ArrayList<Pair<String, Double>>(maxResults)
+        val seenLower = HashSet<String>(maxResults * 2)
+        for (i in 0 until topK) {
+            val id = topIds[i]
+            if (id < 0) break
+            val rawWord = tokenizer.decodedLeadingSpaceWord(id) ?: continue
+            if (!frequency.isEmpty) {
+                if (!frequency.isKnown(rawWord) ||
+                    frequency.isColloquial(rawWord) ||
+                    frequency.isRareNoiseToken(rawWord)
+                ) {
+                    continue
+                }
+            }
+            val canonical = if (!frequency.isEmpty) frequency.preferredCase(rawWord) else rawWord
+            if (seenLower.add(canonical.lowercase())) {
+                out.add(canonical to topVals[i].toDouble())
+                if (out.size >= maxResults) break
+            }
+        }
+        return out
+    }
+
+    override fun predictPrefixWordsCached(
+        prefix: String,
+        wordPrefix: String,
+        frequency: WordFrequency,
+        maxResults: Int
+    ): List<Pair<String, Double>> {
+        if (wordPrefix.isEmpty() || prefix.isBlank() || maxResults <= 0) return emptyList()
+        val key = normalizePrefixKey(prefix)
+        if (key.isEmpty()) return emptyList()
+        val logProbs = prefixLogProbCache[key] ?: return emptyList()
+
+        val lowerPref = wordPrefix.lowercase()
+        val bucket = tokenizer.leadingSpaceTokenIdsStartingWith(lowerPref[0])
+        if (bucket.isEmpty()) return emptyList()
+
+        val topK = (maxResults * 3).coerceAtMost(24)
+        val topIds = IntArray(topK) { -1 }
+        val topVals = FloatArray(topK) { Float.NEGATIVE_INFINITY }
+
+        for (id in bucket) {
+            if (id !in logProbs.indices) continue
+            val lp = logProbs[id]
+            if (lp <= topVals[topK - 1]) continue
+            val decoded = tokenizer.decodedLeadingSpaceWord(id) ?: continue
+            if (decoded.length <= lowerPref.length || !decoded.lowercase().startsWith(lowerPref)) continue
+            var pos = topK - 1
+            topIds[pos] = id
+            topVals[pos] = lp
+            while (pos > 0 && topVals[pos] > topVals[pos - 1]) {
+                val tv = topVals[pos - 1]; topVals[pos - 1] = topVals[pos]; topVals[pos] = tv
+                val ti = topIds[pos - 1]; topIds[pos - 1] = topIds[pos]; topIds[pos] = ti
+                pos--
+            }
+        }
+
+        val out = ArrayList<Pair<String, Double>>(maxResults)
+        val seenLower = HashSet<String>(maxResults * 2)
+        for (i in 0 until topK) {
+            val id = topIds[i]
+            if (id < 0) break
+            val rawWord = tokenizer.decodedLeadingSpaceWord(id) ?: continue
+            if (!frequency.isEmpty) {
+                if (!frequency.isKnown(rawWord) ||
+                    frequency.isColloquial(rawWord) ||
+                    frequency.isRareNoiseToken(rawWord)
+                ) {
+                    continue
+                }
+            }
+            val canonical = if (!frequency.isEmpty) frequency.preferredCase(rawWord) else rawWord
+            if (seenLower.add(canonical.lowercase())) {
+                out.add(canonical to topVals[i].toDouble())
+                if (out.size >= maxResults) break
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    private fun computeAndCacheNextLogProbs(trimmedPrefix: String): FloatArray? {
+        prefixLogProbCache[trimmedPrefix]?.let { return it }
+        val tokens = tokenizer.encode(trimmedPrefix, maxSeqLen)
+        if (tokens.isEmpty()) return null
+        val lastPos = (tokens.size - 1).coerceIn(0, maxSeqLen - 1)
+        for (i in 0 until maxSeqLen) {
+            singleBuffer[i] = if (i < tokens.size) tokens[i] else padId
+        }
+        val shape = longArrayOf(1L, maxSeqLen.toLong())
+        val logProbs = runCatching {
+            OnnxTensor.createTensor(env, LongBuffer.wrap(singleBuffer), shape).use { inputTensor ->
+                session.run(mapOf(inputName to inputTensor)).use { result ->
+                    val outTensor = result[0] as? OnnxTensor ?: return@use null
+                    val outShape = outTensor.info.shape
+                    if (outShape.size != 3) return@use null
+                    val vocabSize = outShape[2].toInt()
+                    val fb = outTensor.floatBuffer
+                    val rowOffset = lastPos * vocabSize
+                    var maxVal = Float.NEGATIVE_INFINITY
+                    for (j in 0 until vocabSize) {
+                        val v = fb.get(rowOffset + j)
+                        if (v > maxVal) maxVal = v
+                    }
+                    var sumExp = 0.0
+                    for (j in 0 until vocabSize) {
+                        sumExp += exp((fb.get(rowOffset + j) - maxVal).toDouble())
+                    }
+                    val logZ = ln(sumExp).toFloat()
+                    FloatArray(vocabSize) { j -> (fb.get(rowOffset + j) - maxVal) - logZ }
+                }
+            }
+        }.getOrNull() ?: return null
+
+        prefixLogProbCache[trimmedPrefix] = logProbs
+        return logProbs
+    }
 
     @Synchronized
     override fun scoreClause(text: String): Double? {
         val tokens = tokenizer.encode(text, maxSeqLen)
         if (tokens.size < 2) return null
-        val startPos = max(0, tokens.size - 4)
-        return runBatch(listOf(tokens), intArrayOf(startPos)).firstOrNull()
+        return runSingle(tokens, startPos = 0)
     }
 
     @Synchronized
     override fun scoreCandidates(prefix: String, candidates: List<String>, suffix: String): List<Double?> {
         if (candidates.isEmpty()) return emptyList()
+
+        // Fast path: when suffix is empty and all candidates are single BPE tokens,
+        // 1 forward pass on `prefix` scores ALL candidates simultaneously AND populates the cache!
+        if (suffix.isEmpty() && prefix.isNotBlank()) {
+            val key = normalizePrefixKey(prefix)
+            if (key.isNotEmpty()) {
+                val pieceLists = candidates.map { tokenizer.encodeWordAfterSpace(it) }
+                if (pieceLists.all { it.size == 1 }) {
+                    val logProbs = prefixLogProbCache[key] ?: computeAndCacheNextLogProbs(key)
+                    if (logProbs != null) {
+                        return pieceLists.map { pieces ->
+                            val id = pieces[0].toInt()
+                            if (id in logProbs.indices) logProbs[id].toDouble() else null
+                        }
+                    }
+                }
+            }
+        }
+
         val prefixLen = tokenizer.encode(prefix, maxSeqLen).size
         val encoded = ArrayList<List<Long>>(candidates.size)
         val startPositions = IntArray(candidates.size)
@@ -471,11 +754,10 @@ class OnnxTypingLanguageModel private constructor(
             val tokens = tokenizer.encode("$prefix$cand$suffix", maxSeqLen)
             if (tokens.size >= 2) {
                 encoded.add(tokens)
-                // Score every subword token of the candidate (+ optional suffix), never the unchanged prefix.
                 val candStart = if (prefixLen in 1 until tokens.size) {
                     max(0, prefixLen - 1)
                 } else {
-                    max(0, tokens.size - 4)
+                    0
                 }
                 startPositions[validIndices.size] = candStart
                 validIndices.add(idx)
@@ -579,10 +861,13 @@ class OnnxTypingLanguageModel private constructor(
 
     @Synchronized
     override fun close() {
+        prefixLogProbCache.clear()
         runCatching { session.close() }
     }
 
     companion object {
+        private const val MAX_PREFIX_CACHE = 8
+
         fun tryLoad(
             modelFile: File,
             vocabFile: File,

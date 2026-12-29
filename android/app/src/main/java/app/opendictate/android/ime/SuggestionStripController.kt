@@ -514,6 +514,23 @@ class SuggestionStripController(
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), context.resources.displayMetrics).toInt()
 
+    internal fun visibleChipsForTest(): List<String> =
+        listOf(slotTyped, slotBest, slotSecond)
+            .filter { it.visibility == View.VISIBLE && it.text.isNotBlank() }
+            .map { it.text.toString() }
+
+    internal fun tapSlotForTest(slotIndex: Int) {
+        val target = when (slotIndex) {
+            0 -> slotTyped
+            1 -> slotBest
+            2 -> slotSecond
+            else -> return
+        }
+        if (target.visibility == View.VISIBLE && target.isEnabled) {
+            target.performClick()
+        }
+    }
+
     companion object {
         internal const val AUTOFILL_LOG_TAG = "OpenDictateAutofill"
         private const val MAX_INLINE_SUGGESTIONS = 6

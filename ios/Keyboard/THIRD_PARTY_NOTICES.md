@@ -8,8 +8,11 @@ formatting; `KeyboardShared/KeyboardBridge.swift` and
 `KeyboardShared/Autocorrect.swift` after Hex's `AutocorrectEngine.swift`.
 
 `emoji.txt` lists the emoji of Unicode's emoji-test.txt 18.0 by category,
-taken from Hex's `emoji-index-de.txt`; Unicode's data is under the Unicode
-License v3 in `LICENSE-Unicode.txt`.
+taken from Hex's `emoji-index-de.txt`, and `emoji-cldr-de.tsv.gz` adds localized
+German (`de`, `de_CH`) and English (`en`) names, search keywords, and skin-tone
+variant groupings compiled by `scripts/build_dach_emoji_catalog.py` from the
+Unicode Common Locale Data Repository (CLDR) and `emoji-test.txt`; Unicode's
+data is under the Unicode License v3 in `LICENSE-Unicode.txt`.
 
 Source: https://github.com/anomalyco/hex (folder `ios/`, commit
 `339a5caa56a22223d126ba0a98b944f66123bbc2`)

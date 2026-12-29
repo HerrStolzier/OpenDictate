@@ -164,6 +164,12 @@ class LocalTextBuffer {
         recentAutoCorrections.remove(replacementWord.lowercase())
     }
 
+    /** Peeks the pending immediate autocorrection undo if the buffer still ends with it. */
+    fun peekAutoCorrectionUndo(): PendingUndo? {
+        val pending = lastAutoCorrection ?: return null
+        return if (sb.endsWith(pending.replacementWithSpace)) pending else null
+    }
+
     /** Returns and clears the pending immediate autocorrection undo if the buffer still ends with it. */
     fun consumeAutoCorrectionUndo(): PendingUndo? {
         val pending = lastAutoCorrection ?: return null

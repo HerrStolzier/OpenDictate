@@ -9,6 +9,11 @@ struct WordFrequency: Sendable {
     private var words: [String: Int] = [:]
     /// The most common spelling of each word ("Haus", "nicht").
     private var spellings: [String: String] = [:]
+    /// Lowercase spelling and per-case frequency totals so words often written lowercase
+    /// ("scheiße") stay lowercase when typed mid-sentence while true nouns ("Haus") keep capitals.
+    private var lowerSpellings: [String: String] = [:]
+    private var lowerCounts: [String: Int] = [:]
+    private var upperCounts: [String: Int] = [:]
     /// "first second" in lower case.
     private var pairs: [String: Int] = [:]
     /// Words the list writes only with a capital ("Stunde"), by lower case.
@@ -20,7 +25,24 @@ struct WordFrequency: Sendable {
     static let nearbyMinimum = 20
     /// From this count a word the list writes only with a capital is a noun
     /// whatever is typed ("stunde" → "Stunde").
-    static let nounMinimum = 100
+    static let nounMinimum = 45
+    private static let strictNounSuffixes = [
+        "ung", "heit", "keit", "schaft", "tion", "tät", "fahrt", "kunft", "abend", "urlaub", "termin"
+    ]
+    private static let typoShortcuts: Set<String> = ["nich", "is", "ma"]
+    private static let clippedApocopes: Set<String> = [
+        "nehm", "hab", "mach", "geh", "komm", "glaub", "denk", "brauch", "schreib",
+        "schlaf", "fahr", "bleib", "geb", "ess", "les", "hol", "frag", "find", "sag",
+        "kuck", "kucken", "hätt", "würd", "wär",
+        "ne", "nen", "nem", "ner", "nix", "vllt", "bissl", "wat", "dat", "ick", "jut", "net", "ned"
+    ]
+    private static let englishProseFilter: Set<String> = [
+        "the", "of", "and", "to", "for", "with", "from", "have", "has", "had", "are", "were",
+        "been", "be", "by", "or", "as", "at", "on", "it", "we", "you", "they", "their", "this",
+        "that", "which", "more", "most", "some", "many", "much", "other", "than", "then",
+        "into", "about", "after", "before", "between", "through", "during", "without",
+        "new", "free", "past", "school", "morning", "because", "would", "could", "should", "diga"
+    ]
     private static let letters = Array("abcdefghijklmnopqrstuvwxyzäöüß")
 
     init() {}
@@ -30,26 +52,52 @@ struct WordFrequency: Sendable {
     init(words: String, pairs: String, extraWords: String = "") {
         var best: [String: Int] = [:]
         var writtenLower: Set<String> = []
+        var standardKeys: Set<String> = []
 
         func ingest(_ text: String, count: Int, isExtra: Bool) {
             let key = Self.normalizedKey(text)
+            guard key.count >= 2 else { return }
+            if !isExtra && Self.englishProseFilter.contains(key) {
+                return
+            }
+            if isExtra && Self.typoShortcuts.contains(key) {
+                return
+            }
+            let effectiveCount: Int
             if isExtra {
-                self.words[key] = max(self.words[key, default: 0], count)
+                let isClipped = Self.clippedApocopes.contains(key)
+                if isClipped {
+                    effectiveCount = min(max(count / 12, 400), 1800)
+                    self.words[key] = max(self.words[key, default: 0], effectiveCount)
+                } else {
+                    effectiveCount = min(max(count / 4, 800), 18000)
+                    self.words[key, default: 0] += effectiveCount
+                }
                 self.colloquial.insert(key)
             } else {
-                self.words[key, default: 0] += count
+                effectiveCount = count
+                standardKeys.insert(key)
+                self.words[key, default: 0] += effectiveCount
             }
-            if text.first?.isLowercase == true { writtenLower.insert(key) }
+            if text.first?.isLowercase == true {
+                writtenLower.insert(key)
+                lowerCounts[key, default: 0] += effectiveCount
+                if lowerSpellings[key] == nil {
+                    lowerSpellings[key] = text
+                }
+            } else if !Self.isShouted(text) {
+                upperCounts[key, default: 0] += effectiveCount
+            }
             // A word in capitals only wins when no other spelling is listed:
             // "gründet" (86) over "GRÜNDET" (93), but "SEA" stays "SEA".
             let replaces: Bool
             if let current = spellings[key], Self.isShouted(current) == Self.isShouted(text) {
-                replaces = count > best[key, default: 0]
+                replaces = effectiveCount > best[key, default: 0]
             } else {
                 replaces = spellings[key].map(Self.isShouted) ?? true
             }
             if replaces {
-                best[key] = count
+                best[key] = effectiveCount
                 spellings[key] = text
             }
         }
@@ -57,7 +105,11 @@ struct WordFrequency: Sendable {
         for (text, count) in Self.lines(words) { ingest(text, count: count, isExtra: false) }
         for (text, count) in Self.lines(extraWords) { ingest(text, count: count, isExtra: true) }
         for (text, count) in Self.lines(pairs) {
-            self.pairs[Self.normalizedKey(text), default: 0] += count
+            let normPair = Self.normalizedKey(text)
+            let parts = normPair.split(separator: " ", maxSplits: 1)
+            if parts.count == 2 && parts[0] != parts[1] {
+                self.pairs[normPair, default: 0] += count
+            }
         }
         capitalOnly = Set(
             spellings.filter { key, spelling in
@@ -119,8 +171,16 @@ struct WordFrequency: Sendable {
             }
         }
         edits.remove(String(typed))
-        return edits.filter { (words[$0] ?? 0) >= Self.nearbyMinimum }.sorted().compactMap { spellings[$0] }
-            .filter { !Self.isShouted($0) }
+        let typedLower = word.first?.isLowercase == true
+        return edits.filter { (words[$0] ?? 0) >= Self.nearbyMinimum }.sorted().compactMap { key in
+            if typedLower, let lower = lowerSpellings[key],
+                lowerCounts[key, default: 0] * 2 >= upperCounts[key, default: 0]
+            {
+                return lower
+            }
+            return spellings[key]
+        }
+        .filter { !Self.isShouted($0) }
     }
 
     /// Written in capitals only, as abbreviations are ("SEA", "PDF").

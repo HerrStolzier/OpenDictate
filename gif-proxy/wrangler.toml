@@ -1,0 +1,14 @@
+# Zero-log privacy proxy for OpenDictate opt-in GIF search (gifs.opendictate.app).
+# Workers Logs / observability MUST stay disabled so neither IP addresses nor queries are recorded.
+name = "opendictate-gif-proxy"
+main = "worker.js"
+compatibility_date = "2026-10-01"
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = false
+
+routes = [
+  { pattern = "gifs.opendictate.app", custom_domain = true },
+]

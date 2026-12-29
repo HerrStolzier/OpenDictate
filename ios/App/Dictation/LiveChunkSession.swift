@@ -13,6 +13,7 @@ final class LiveChunkSession: @unchecked Sendable {
     private var rollingSamples: [Float] = []
     private var bufferOriginSample: Int = 0
     private var dispatchedDuringRecording: Int = 0
+    private var pendingEnqueues: [Task<Void, Never>] = []
     private var finished = false
     private let coordinator: ChunkedDictationCoordinator
 
@@ -42,7 +43,10 @@ final class LiveChunkSession: @unchecked Sendable {
         }
         if let chunkToRun, !chunkToRun.isEmpty {
             let coordinator = self.coordinator
-            Task { await coordinator.enqueue(samples: chunkToRun) }
+            let task = Task { await coordinator.enqueue(samples: chunkToRun) }
+            lock.withLock {
+                pendingEnqueues.append(task)
+            }
         }
     }
 
@@ -52,13 +56,18 @@ final class LiveChunkSession: @unchecked Sendable {
     /// the standard full-file path) or if any chunk failed, so the caller falls
     /// back transparently to the full saved recording.
     func finish() async -> ChunkedDictationResult? {
-        let state: (hadLiveChunks: Bool, finalSamples: [Float]?) = lock.withLock {
-            guard !finished else { return (false, nil) }
+        let state: (hadLiveChunks: Bool, finalSamples: [Float]?, enqueues: [Task<Void, Never>]) = lock.withLock {
+            guard !finished else { return (false, nil, []) }
             finished = true
             let hadLive = dispatchedDuringRecording > 0
             let tail = hadLive ? planner.finish().flatMap { extractLocked(span: $0) } : nil
+            let tasks = pendingEnqueues
+            pendingEnqueues.removeAll(keepingCapacity: false)
             rollingSamples.removeAll(keepingCapacity: false)
-            return (hadLive, tail)
+            return (hadLive, tail, tasks)
+        }
+        for task in state.enqueues {
+            await task.value
         }
         guard state.hadLiveChunks else {
             await coordinator.cancel()
@@ -68,9 +77,15 @@ final class LiveChunkSession: @unchecked Sendable {
     }
 
     func cancel() {
-        lock.withLock {
+        let tasks: [Task<Void, Never>] = lock.withLock {
             finished = true
+            let current = pendingEnqueues
+            pendingEnqueues.removeAll(keepingCapacity: false)
             rollingSamples.removeAll(keepingCapacity: false)
+            return current
+        }
+        for task in tasks {
+            task.cancel()
         }
         let coordinator = self.coordinator
         Task { await coordinator.cancel() }

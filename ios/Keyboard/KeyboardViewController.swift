@@ -13,7 +13,11 @@ final class KeyboardViewController: UIInputViewController {
         case letters
         case symbols
         case emoji
+        case emojiSearch
     }
+
+    private var activeMediaMode: EmojiPanel.Mode = .emoji
+    private var mediaSearchQuery: String = ""
 
     private let bridge = KeyboardBridge()
     private let rows = KeyArea()
@@ -220,10 +224,28 @@ final class KeyboardViewController: UIInputViewController {
             addRow(row("-/:;()€&@\""))
             addRow(row(".,?!'%+=#", delete: true))
         case .emoji:
-            let panel = EmojiPanel()
+            let panel = EmojiPanel(
+                initialMode: activeMediaMode,
+                initialQuery: mediaSearchQuery,
+                hasFullAccess: hasFullAccess
+            )
             panel.onPick = { [weak self] emoji in self?.insert(emoji) }
+            panel.onStatusNote = { [weak self] msg in self?.show(msg) }
+            panel.onRequestSearch = { [weak self, weak panel] in
+                guard let self else { return }
+                if let currentMode = panel?.mode {
+                    self.activeMediaMode = currentMode
+                }
+                self.layout = .emojiSearch
+                self.rebuildKeys()
+            }
             // As tall as the three key rows it replaces.
             addRow(panel, rows: 3)
+        case .emojiSearch:
+            addRow(buildMediaSearchHeaderRow())
+            addRow(row("qwertzuiopü"))
+            addRow(row("asdfghjklöä"))
+            addRow(row("yxcvbnmß", delete: true))
         }
         addRow(bottomRow())
         updateLetterTitles()
@@ -297,6 +319,16 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func deleteOnce() {
+        if layout == .emojiSearch {
+            if !mediaSearchQuery.isEmpty {
+                mediaSearchQuery.removeLast()
+                rebuildKeys()
+            } else {
+                layout = .emoji
+                rebuildKeys()
+            }
+            return
+        }
         lastShiftTap = 0
         assistant.deleteBackward(textDocumentProxy)
         updateShiftForContext()
@@ -339,17 +371,24 @@ final class KeyboardViewController: UIInputViewController {
     private func bottomRow() -> UIStackView {
         let bottom = UIStackView()
         bottom.spacing = 5
-        let modeKey = key(layout == .letters ? "123" : "ABC", identifier: "openDictate.mode", system: true) {
+        let modeTitle = (layout == .emojiSearch) ? "Fertig" : (layout == .letters ? "123" : "ABC")
+        let modeKey = key(modeTitle, identifier: "openDictate.mode", system: true) {
             [weak self] in
             guard let self else { return }
-            layout = layout == .letters ? .symbols : .letters
+            if layout == .emojiSearch {
+                layout = .emoji
+            } else {
+                mediaSearchQuery = ""
+                layout = layout == .letters ? .symbols : .letters
+            }
             rebuildKeys()
         }
-        modeKey.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        modeKey.widthAnchor.constraint(equalToConstant: layout == .emojiSearch ? 58 : 48).isActive = true
         bottom.addArrangedSubview(modeKey)
-        if layout != .emoji {
+        if layout != .emoji && layout != .emojiSearch {
             let emojiKey = key("😊", identifier: "openDictate.emojiKey", system: true) { [weak self] in
                 guard let self else { return }
+                mediaSearchQuery = ""
                 layout = .emoji
                 rebuildKeys()
             }
@@ -368,6 +407,11 @@ final class KeyboardViewController: UIInputViewController {
         if layout == .letters { bottom.addArrangedSubview(periodKey()) }
         let space = key(Self.pick("space", "Leerzeichen"), identifier: "openDictate.space") { [weak self] in
             guard let self else { return }
+            if layout == .emojiSearch {
+                mediaSearchQuery.append(" ")
+                rebuildKeys()
+                return
+            }
             assistant.space(textDocumentProxy)
             afterInput()
         }
@@ -378,8 +422,15 @@ final class KeyboardViewController: UIInputViewController {
         space.addGestureRecognizer(slide)
         bottom.addArrangedSubview(space)
         if layout == .emoji { bottom.addArrangedSubview(deleteKey()) }
-        let enter = key("↵", identifier: "openDictate.return", system: true) { [weak self] in
-            self?.insert("\n")
+        let enterTitle = (layout == .emojiSearch) ? "🔍" : "↵"
+        let enter = key(enterTitle, identifier: "openDictate.return", system: true) { [weak self] in
+            guard let self else { return }
+            if layout == .emojiSearch {
+                layout = .emoji
+                rebuildKeys()
+                return
+            }
+            insert("\n")
         }
         enter.accessibilityLabel = Self.pick("Return", "Zeilenumbruch")
         enter.widthAnchor.constraint(equalToConstant: 84).isActive = true
@@ -510,6 +561,11 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func type(_ value: String) {
+        if layout == .emojiSearch {
+            mediaSearchQuery.append(value.lowercased())
+            rebuildKeys()
+            return
+        }
         insert(shifted(value))
         if isShifted, !capsLocked, layout == .letters {
             isShifted = false
@@ -523,6 +579,63 @@ final class KeyboardViewController: UIInputViewController {
     private func insert(_ text: String) {
         if !assistant.attach(text, in: textDocumentProxy) { textDocumentProxy.insertText(text) }
         afterInput()
+    }
+
+    private func buildMediaSearchHeaderRow() -> UIView {
+        let bar = UIStackView()
+        bar.axis = .horizontal
+        bar.spacing = 6
+        bar.alignment = .center
+
+        let queryBtn = UIButton(type: .system)
+        let title = mediaSearchQuery.isEmpty ? "🔍 Stichwort tippen …" : "🔍 \(mediaSearchQuery)"
+        queryBtn.setTitle(title, for: .normal)
+        queryBtn.setTitleColor(mediaSearchQuery.isEmpty ? .secondaryLabel : .label, for: .normal)
+        queryBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        queryBtn.backgroundColor = .systemGray5
+        queryBtn.layer.cornerRadius = 7
+        queryBtn.contentEdgeInsets = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        queryBtn.setContentHuggingPriority(.required, for: .horizontal)
+        queryBtn.addAction(
+            UIAction { [weak self] _ in
+                self?.layout = .emoji
+                self?.rebuildKeys()
+            }, for: .touchUpInside)
+        bar.addArrangedSubview(queryBtn)
+
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        let hitsStack = UIStackView()
+        hitsStack.axis = .horizontal
+        hitsStack.spacing = 4
+        hitsStack.translatesAutoresizingMaskIntoConstraints = false
+        let sticky = EmojiStickyVariants.load()
+        let hits =
+            mediaSearchQuery.isEmpty
+            ? (EmojiRecents.load().isEmpty ? ["😀", "😂", "❤️", "👍", "🔥", "🙏", "🍻", "☕️", "🙄", "🥳"] : EmojiRecents.load())
+            : EmojiCatalog.search(mediaSearchQuery, limit: 20).map { sticky[$0] ?? $0 }
+        for emoji in hits.prefix(18) {
+            let b = UIButton(type: .system)
+            b.setTitle(emoji, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 24)
+            b.widthAnchor.constraint(equalToConstant: 36).isActive = true
+            b.addAction(
+                UIAction { [weak self] _ in
+                    EmojiRecents.add(emoji)
+                    self?.insert(emoji)
+                }, for: .touchUpInside)
+            hitsStack.addArrangedSubview(b)
+        }
+        scroll.addSubview(hitsStack)
+        NSLayoutConstraint.activate([
+            hitsStack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            hitsStack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            hitsStack.topAnchor.constraint(equalTo: scroll.frameLayoutGuide.topAnchor),
+            hitsStack.bottomAnchor.constraint(equalTo: scroll.frameLayoutGuide.bottomAnchor),
+            hitsStack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
+        ])
+        bar.addArrangedSubview(scroll)
+        return bar
     }
 
     private func afterInput() {

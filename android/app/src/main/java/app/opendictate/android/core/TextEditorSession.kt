@@ -68,6 +68,7 @@ class TextEditorSession(
     fun previousWordBeforeCursor(): String? = AutocorrectEngine.previousWordBefore(buffer.text)
     fun shouldAutoCapitalize(): Boolean = buffer.shouldAutoCapitalize()
     fun originalForReplacement(word: String): String? = buffer.originalForReplacement(word)
+    fun peekPendingAutoCorrectionUndo(): LocalTextBuffer.PendingUndo? = buffer.peekAutoCorrectionUndo()
     fun consumeRecentAutoCorrection(word: String) = buffer.consumeRecentAutoCorrection(word)
     fun isAutoCorrectSuppressed(word: String): Boolean = buffer.isAutoCorrectSuppressed(word)
 

@@ -1,6 +1,5 @@
 @preconcurrency import AVFoundation
 import Foundation
-
 import OpenDictateCore
 
 /// Holds the microphone open with `AVAudioEngine` while a warm session runs,

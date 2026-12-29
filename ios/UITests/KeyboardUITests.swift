@@ -501,6 +501,71 @@ final class KeyboardUITests: XCTestCase {
         XCTAssertEqual(after, before, "Taps beside the category bar changed “\(before)” to “\(after)”")
     }
 
+    /// Emoji, DACH Sticker, 0-Log GIF tab, and German CLDR search ("brezel" → "🥨")
+    /// in both Light (Settings search) and Dark (OpenDictate Nacht theme) mode without
+    /// keyboard height jumps or overlapping controls.
+    func testEmojiStickerAndGifTabsAndSearch() throws {
+        try addKeyboard()
+
+        func verifyMediaPanels(in host: XCUIApplication, field: XCUIElement, modeLabel: String, clearTyped: Bool) throws
+        {
+            XCTAssertTrue(field.waitForExistence(timeout: 10))
+            field.tap()
+            try switchToOpenDictate(in: host)
+
+            host.buttons["openDictate.emojiKey"].tap()
+            let grid = host.collectionViews["openDictate.emoji"]
+            XCTAssertTrue(grid.waitForExistence(timeout: 3), "No emoji grid")
+            snapshot("Medien Emoji \(modeLabel)", of: host)
+
+            let stickerTab = host.buttons["openDictate.media.sticker"]
+            XCTAssertTrue(stickerTab.waitForExistence(timeout: 3), "No sticker tab")
+            stickerTab.tap()
+            XCTAssertGreaterThan(grid.cells.count, 0, "No local DACH stickers rendered")
+            snapshot("Medien Sticker \(modeLabel)", of: host)
+
+            let gifTab = host.buttons["openDictate.media.gif"]
+            XCTAssertTrue(gifTab.waitForExistence(timeout: 3), "No GIF tab")
+            gifTab.tap()
+            snapshot("Medien GIF \(modeLabel)", of: host)
+
+            host.buttons["openDictate.media.emoji"].tap()
+            let searchBtn = host.buttons["openDictate.media.search"]
+            XCTAssertTrue(searchBtn.waitForExistence(timeout: 3), "No emoji search button")
+            searchBtn.tap()
+            for letter in "brezel" { host.buttons["openDictate.key.\(letter)"].tap() }
+            snapshot("Medien Suche Eingabe \(modeLabel)", of: host)
+            host.buttons["openDictate.return"].tap()
+            XCTAssertTrue(grid.waitForExistence(timeout: 3), "Filtered emoji grid did not return")
+            snapshot("Medien Suche Ergebnis \(modeLabel)", of: host)
+            grid.cells.firstMatch.tap()
+            let typed = field.value as? String ?? ""
+            XCTAssertTrue(typed.contains("🥨"), "Expected 🥨 after searching 'brezel', got “\(typed)”")
+            if clearTyped {
+                host.buttons["openDictate.delete"].tap()
+            }
+        }
+
+        // 1. Light mode ("Papier" / iOS light Settings search):
+        XCUIDevice.shared.appearance = .light
+        settings.terminate()
+        settings.launch()
+        try verifyMediaPanels(
+            in: settings, field: settings.searchFields.firstMatch, modeLabel: "hell", clearTyped: false)
+        settings.terminate()
+
+        // 2. True Dark mode ("Nacht" inside OpenDictate's dark Settings sheet):
+        app.terminate()
+        app.launch()
+        let openSettings = app.buttons["settings"].exists ? app.buttons["settings"] : app.buttons["Einstellungen"]
+        XCTAssertTrue(openSettings.waitForExistence(timeout: 10), "No Settings button in OpenDictate")
+        openSettings.tap()
+        app.swipeUp()
+        let serverField = app.textFields.firstMatch
+        try verifyMediaPanels(in: app, field: serverField, modeLabel: "dunkel", clearTyped: true)
+        if app.buttons["Fertig"].exists { app.buttons["Fertig"].tap() }
+    }
+
     // MARK: Helpers
 
     /// Warms the microphone in the app, then starts a keyboard dictation in a new note.
