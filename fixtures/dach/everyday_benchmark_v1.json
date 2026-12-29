@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "description": "Everyday DACH WhatsApp, chat, email, and dictation benchmark covering Basti's live Pixel regressions, slang vs. standard balance, strict German nouns, conversational next-word predictions, and ASR grammar/case confusions.",
+  "standard_never_hijacked_by_slang": [
+    {"typed": "nehme", "prev": "ich", "forbidden_best": ["nehm"]},
+    {"typed": "mache", "prev": "ich", "forbidden_best": ["mach"]},
+    {"typed": "gehe", "prev": "ich", "forbidden_best": ["geh"]},
+    {"typed": "komme", "prev": "ich", "forbidden_best": ["komm"]},
+    {"typed": "habe", "prev": "ich", "forbidden_best": ["hab"]},
+    {"typed": "schreibe", "prev": "ich", "forbidden_best": ["schreib"]},
+    {"typed": "brauche", "prev": "ich", "forbidden_best": ["brauch"]},
+    {"typed": "glaube", "prev": "ich", "forbidden_best": ["glaub"]},
+    {"typed": "denke", "prev": "ich", "forbidden_best": ["denk"]},
+    {"typed": "finde", "prev": "ich", "forbidden_best": ["find"]},
+    {"typed": "sage", "prev": "ich", "forbidden_best": ["sag"]},
+    {"typed": "frage", "prev": "ich", "forbidden_best": ["frag"]},
+    {"typed": "hole", "prev": "ich", "forbidden_best": ["hol"]},
+    {"typed": "gebe", "prev": "ich", "forbidden_best": ["geb", "gib"]},
+    {"typed": "lasse", "prev": "ich", "forbidden_best": ["lass"]},
+    {"typed": "bleibe", "prev": "ich", "forbidden_best": ["bleib"]},
+    {"typed": "fahre", "prev": "ich", "forbidden_best": ["fahr"]},
+    {"typed": "schlafe", "prev": "ich", "forbidden_best": ["schlaf"]},
+    {"typed": "esse", "prev": "ich", "forbidden_best": ["ess", "iss"]},
+    {"typed": "lese", "prev": "ich", "forbidden_best": ["les", "lies"]},
+    {"typed": "nicht", "prev": "das", "forbidden_best": ["nich", "nix"]},
+    {"typed": "nichts", "prev": "gar", "forbidden_best": ["nix"]},
+    {"typed": "ist", "prev": "das", "forbidden_best": ["is"]},
+    {"typed": "eine", "prev": "noch", "forbidden_best": ["ne"]},
+    {"typed": "einen", "prev": "auf", "forbidden_best": ["nen"]},
+    {"typed": "einem", "prev": "mit", "forbidden_best": ["nem"]},
+    {"typed": "mal", "prev": "warte", "forbidden_best": ["ma"]}
+  ],
+  "colloquial_accepted_when_typed": [
+    "nehm", "hab", "mach", "geh", "komm", "schau", "guck", "sag", "glaub", "denk",
+    "brauch", "lass", "bleib", "fahr", "schreib", "nix", "ne", "nen", "nem", "ner",
+    "okay", "ok", "jup", "nope", "vllt", "moin", "servus", "grüezi", "tschüss",
+    "digga", "krass", "geil", "bock", "chillen", "mega", "stabil", "cringe", "safe",
+    "nice", "brudi", "bro", "leiwand", "oida", "bissl", "schmarrn", "deppert", "velo",
+    "scheiße", "scheisse", "ficken", "fick", "gefickt", "verfickt", "abgefuckt",
+    "arsch", "arschloch", "kacke", "verkackt", "verdammt", "wichser", "hurensohn",
+    "depp", "trottel", "vollpfosten", "bullshit", "fuck", "fucking", "shit",
+    "WhatsApp", "feedback", "update", "meeting", "smooth", "laggy"
+  ],
+  "typo_shortcuts_and_contractions": [
+    {"typed": "nich", "prev": "ich", "expected": "nicht"},
+    {"typed": "Nich", "prev": null, "expected": "Nicht"},
+    {"typed": "is", "prev": "das", "expected": "ist"},
+    {"typed": "Is", "prev": null, "expected": "Ist"},
+    {"typed": "ma", "prev": "warte", "expected": "mal"},
+    {"typed": "gehts", "prev": "wie", "expected": "geht's"},
+    {"typed": "gibts", "prev": "was", "expected": "gibt's"},
+    {"typed": "habs", "prev": "ich", "expected": "hab's"},
+    {"typed": "machs", "prev": "ich", "expected": "mach's"},
+    {"typed": "kanns", "prev": "ich", "expected": "kann's"},
+    {"typed": "wirds", "prev": "wann", "expected": "wird's"},
+    {"typed": "wars", "prev": "das", "expected": "war's"},
+    {"typed": "klappts", "prev": "hoffentlich", "expected": "klappt's"},
+    {"typed": "passts", "prev": "mir", "expected": "passt's"},
+    {"typed": "dont", "prev": "i", "expected": "don't"},
+    {"typed": "cant", "prev": "i", "expected": "can't"},
+    {"typed": "thats", "prev": null, "expected": "that's"},
+    {"typed": "youre", "prev": null, "expected": "you're"}
+  ],
+  "everyday_typos": [
+    {"typed": "nciht", "prev": "das", "expected": "nicht"},
+    {"typed": "vileicht", "prev": "ja", "expected": "vielleicht"},
+    {"typed": "wahrschinlich", "prev": "sehr", "expected": "wahrscheinlich"},
+    {"typed": "eigntlich", "prev": "was", "expected": "eigentlich"},
+    {"typed": "beranrwortung", "prev": "die", "expected": "Verantwortung"},
+    {"typed": "entschuldigug", "prev": "um", "expected": "Entschuldigung"},
+    {"typed": "wochenedne", "prev": "am", "expected": "Wochenende"},
+    {"typed": "Wochenendr", "prev": "am", "expected": "Wochenende"},
+    {"typed": "Nachrichr", "prev": "deine", "expected": "Nachricht"},
+    {"typed": "Entwicklumg", "prev": "die", "expected": "Entwicklung"},
+    {"typed": "spazueren", "prev": "wir", "expected": "spazieren"},
+    {"typed": "proboeren", "prev": "mal", "expected": "probieren"},
+    {"typed": "schreuben", "prev": "dir", "expected": "schreiben"},
+    {"typed": "komen", "prev": "wir", "expected": "kommen"},
+    {"typed": "fuer", "prev": "danke", "expected": "für"},
+    {"typed": "ueber", "prev": "morgen", "expected": "über"},
+    {"typed": "koennen", "prev": "wir", "expected": "können"},
+    {"typed": "muessen", "prev": "wir", "expected": "müssen"},
+    {"typed": "strasse", "prev": "die", "expected": "Straße"},
+    {"typed": "ausserdem", "prev": "und", "expected": "außerdem"},
+    {"typed": "groesser", "prev": "viel", "expected": "größer"},
+    {"typed": "heutw", "prev": "noch", "expected": "heute"},
+    {"typed": "morgwn", "prev": "bis", "expected": "morgen"},
+    {"typed": "wichtug", "prev": "echt", "expected": "wichtig"},
+    {"typed": "zusammem", "prev": "machen", "expected": "zusammen"}
+  ],
+  "strict_german_nouns": [
+    {"typed": "abfahrt", "prev": "Uhr", "expected": "Abfahrt"},
+    {"typed": "ankunft", "prev": "die", "expected": "Ankunft"},
+    {"typed": "feierabend", "prev": "schönen", "expected": "Feierabend"},
+    {"typed": "urlaub", "prev": "im", "expected": "Urlaub"},
+    {"typed": "wochenende", "prev": "nächstes", "expected": "Wochenende"},
+    {"typed": "termin", "prev": "den", "expected": "Termin"},
+    {"typed": "nachricht", "prev": "kurze", "expected": "Nachricht"},
+    {"typed": "tastatur", "prev": "neue", "expected": "Tastatur"},
+    {"typed": "stunde", "prev": "halbe", "expected": "Stunde"},
+    {"typed": "haus", "prev": "zu", "expected": "Haus"},
+    {"typed": "auto", "prev": "mein", "expected": "Auto"},
+    {"typed": "kaffee", "prev": "einen", "expected": "Kaffee"},
+    {"typed": "problem", "prev": "kein", "expected": "Problem"},
+    {"typed": "bahnhof", "prev": "am", "expected": "Bahnhof"},
+    {"typed": "flughafen", "prev": "zum", "expected": "Flughafen"},
+    {"typed": "geburtstag", "prev": "zum", "expected": "Geburtstag"},
+    {"typed": "frühstück", "prev": "zum", "expected": "Frühstück"},
+    {"typed": "rechnung", "prev": "die", "expected": "Rechnung"},
+    {"typed": "entscheidung", "prev": "gute", "expected": "Entscheidung"},
+    {"typed": "antwort", "prev": "deine", "expected": "Antwort"}
+  ],
+  "valid_compounds_preserved": [
+    "Parkplatzproblem",
+    "Fahrradkeller",
+    "Wochenendplanung",
+    "Krankenkassenkarte",
+    "Feierabendbier",
+    "Urlaubsantrag",
+    "Spracherkennung",
+    "Autokorrektur",
+    "Wortvorschläge"
+  ],
+  "conversational_next_words": [
+    {"context": "Das trifft sich gut, ich nehme mir auch", "expected_any": ["frei", "Urlaub", "Zeit"]},
+    {"context": "Passt", "expected_any": ["dir", "das", "es", "euch", "gut"]},
+    {"context": "Ich nehme", "expected_any": ["mir", "das", "es", "an", "mal"]},
+    {"context": "Vielen", "expected_any": ["Dank", "dank"]},
+    {"context": "Liebe", "expected_any": ["Grüße"]},
+    {"context": "Bis", "expected_any": ["morgen", "gleich", "später", "bald", "dann"]},
+    {"context": "Wie geht", "expected_any": ["es", "dir"]},
+    {"context": "Hast", "expected_any": ["du"]},
+    {"context": "Kannst", "expected_any": ["du"]},
+    {"context": "Um 18", "expected_any": ["Uhr"]}
+  ],
+  "dictation_grammar_and_orthography": [
+    {
+      "spoken_1best": "Passt ihr um 18 Uhr abfahrt?",
+      "beam_alternatives": ["Passt dir um 18 Uhr Abfahrt?", "Passt ihr um 18 Uhr Abfahrt?"],
+      "expected": "Passt dir um 18 Uhr Abfahrt?"
+    },
+    {
+      "spoken_1best": "Passt ihr um 18 Uhr abfahrt?",
+      "beam_alternatives": [],
+      "expected": "Passt dir um 18 Uhr Abfahrt?"
+    },
+    {
+      "spoken_1best": "Das trifft sich gut, ich nehme mich auch frei.",
+      "beam_alternatives": ["Das trifft sich gut, ich nehme mir auch frei."],
+      "expected": "Das trifft sich gut, ich nehme mir auch frei."
+    },
+    {
+      "spoken_1best": "Das trifft sich gut, ich nehme mich auch frei.",
+      "beam_alternatives": [],
+      "expected": "Das trifft sich gut, ich nehme mir auch frei."
+    },
+    {
+      "spoken_1best": "Ich weiß das du heute noch frei hast.",
+      "beam_alternatives": [],
+      "expected": "Ich weiß dass du heute noch frei hast."
+    },
+    {
+      "spoken_1best": "Seid gestern funktioniert die Tastatur viel besser.",
+      "beam_alternatives": [],
+      "expected": "Seit gestern funktioniert die Tastatur viel besser."
+    },
+    {
+      "spoken_1best": "Wir fahren mit den Auto direkt zum Bahnhof.",
+      "beam_alternatives": [],
+      "expected": "Wir fahren mit dem Auto direkt zum Bahnhof."
+    },
+    {
+      "spoken_1best": "Kannst du ihn bitte kurz Bescheid sagen?",
+      "beam_alternatives": [],
+      "expected": "Kannst du ihm bitte kurz Bescheid sagen?"
+    },
+    {
+      "spoken_1best": "Treffen wir uns um 19 Uhr ankunft am Hauptbahnhof?",
+      "beam_alternatives": [],
+      "expected": "Treffen wir uns um 19 Uhr Ankunft am Hauptbahnhof?"
+    },
+    {
+      "spoken_1best": "Ich gehe jetzt schnell was zum essen holen.",
+      "beam_alternatives": [],
+      "expected": "Ich gehe jetzt schnell was zum Essen holen."
+    }
+  ]
+}

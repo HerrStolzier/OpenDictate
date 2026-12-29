@@ -116,17 +116,17 @@ class SwipeDecoder(
             val lenDiff = (idealLen - pathLength) / max(max(idealLen, pathLength), 1.0)
             val lenErr = lenDiff * lenDiff
 
-            val geomNll = 1.60 * wpSq +
+            val geomNll = 1.65 * wpSq +
                 1.35 * cornerSq +
                 0.95 * locSq +
                 1.40 * dirErr +
-                0.95 * (sp2 + ep2) +
-                1.40 * lenErr
+                1.40 * (sp2 + ep2) +
+                1.45 * lenErr
 
             val count = max(frequency.count(word), if (word in ownWords) 2_000 else 1)
             val pair = if (!previousWord.isNullOrBlank()) frequency.pairCount(word, previousWord) else 0
-            val lmPrior = 0.18 * ln(1.0 + count.toDouble()) +
-                0.16 * ln(1.0 + pair.toDouble())
+            val lmPrior = 0.17 * ln(1.0 + count.toDouble()) +
+                0.18 * ln(1.0 + pair.toDouble())
 
             scored.add(ScoredSwipe(word, geomNll - lmPrior))
         }
@@ -134,15 +134,16 @@ class SwipeDecoder(
         if (scored.isEmpty()) return emptyList()
         scored.sortBy { it.score }
 
-        // Optional Stage-2 neural LM reranking over top-5 swipe candidates in one batched call.
+        // Optional Stage-2 neural LM reranking over top-8 swipe candidates (cached O(1) first, batched ONNX fallback).
         if (typingLM.isReady && !leftContext.isNullOrBlank() && scored.size > 1) {
-            val limit = min(5, scored.size)
+            val limit = min(8, scored.size)
             val topWords = List(limit) { scored[it].word }
-            val llScores = typingLM.scoreCandidates(leftContext, topWords)
+            val cachedScores = typingLM.scoreCandidatesCachedOnly(leftContext, topWords)
+            val llScores = if (cachedScores.any { it != null }) cachedScores else typingLM.scoreCandidates(leftContext, topWords)
             for (i in 0 until limit) {
                 val ll = llScores.getOrNull(i)
                 if (ll != null) {
-                    scored[i] = ScoredSwipe(scored[i].word, scored[i].score - 0.18 * ll.coerceIn(-12.0, 0.0))
+                    scored[i] = ScoredSwipe(scored[i].word, scored[i].score - 0.22 * ll.coerceIn(-12.0, 0.0))
                 }
             }
             scored.subList(0, limit).sortBy { it.score }
@@ -338,7 +339,7 @@ class SwipeDecoder(
         private const val ROW_WEIGHT = 1.15
         private const val MIN_PATH_LENGTH = 0.45
         private const val ENDPOINT_KEY_RADIUS = 1.55
-        private const val MAX_CANDIDATES = 450
+        private const val MAX_CANDIDATES = 620
         private const val MAX_ENDPOINT_SQ = 2.9
         private const val MAX_WAYPOINT_SQ = 2.6
         private const val MAX_CORNER_SQ = 3.2

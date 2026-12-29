@@ -5,10 +5,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
@@ -17,10 +20,13 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -32,9 +38,18 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
 import app.opendictate.android.R
+import app.opendictate.android.core.AutocorrectEngine
+import app.opendictate.android.core.KeyboardHealthMonitor
 import app.opendictate.android.core.KeyboardPreferences
+import app.opendictate.android.core.LearnedCorrectionsStore
+import app.opendictate.android.core.LocalStickerStore
 import app.opendictate.android.core.RecoveryStore
+import app.opendictate.android.core.WordFrequency
+import app.opendictate.android.ime.OpenDictateImeService
+import app.opendictate.android.ime.RichContentCommitter
 import app.opendictate.android.speech.ModelManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,7 +62,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Companion setup, keyboard settings, and live test screen for OpenDictate Android
+ * Companion setup, keyboard settings, diagnostics, and live test screen for OpenDictate Android
  * (100% local, zero API keys, zero cloud sync).
  */
 class MainActivity : AppCompatActivity() {
@@ -56,12 +71,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: KeyboardPreferences
     private lateinit var modelManager: ModelManager
     private lateinit var recoveryStore: RecoveryStore
+    private lateinit var healthMonitor: KeyboardHealthMonitor
+    private lateinit var stickerStore: LocalStickerStore
 
     private lateinit var micStatus: TextView
     private lateinit var micBtn: Button
     private lateinit var imeStatus: TextView
     private lateinit var speechModelStatus: TextView
     private lateinit var typingLmStatus: TextView
+    private lateinit var healthStatus: TextView
+    private lateinit var stickerStatus: TextView
+    private lateinit var deleteCustomStickersBtn: Button
+    private lateinit var onlineGifToggle: CheckBox
     private lateinit var recoveryStatus: TextView
     private lateinit var recoveryDeleteBtn: Button
     private lateinit var learnedStatus: TextView
@@ -78,11 +99,21 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { refreshState() }
 
+    private val pickStickerMediaLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            importUserStickerUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = KeyboardPreferences(applicationContext)
         modelManager = ModelManager(applicationContext)
         recoveryStore = RecoveryStore(File(filesDir, "recovery"))
+        healthMonitor = KeyboardHealthMonitor(applicationContext)
+        stickerStore = LocalStickerStore(File(filesDir, "stickers"))
 
         val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
@@ -151,7 +182,7 @@ class MainActivity : AppCompatActivity() {
         speechModelStatus = statusLabel()
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
-            visibility = ProgressBar.GONE
+            visibility = View.GONE
         }
         downloadBtn = primaryButton("Parakeet laden (~670 MB)") { startSpeechDownload() }
         deleteModelBtn = secondaryButton("Sprachmodell löschen") {
@@ -178,8 +209,11 @@ class MainActivity : AppCompatActivity() {
         settingsGroup.addView(settingToggle("Wisch-Tippen (über Tasten gleiten)", prefs.swipeTypingEnabled) {
             prefs.swipeTypingEnabled = it
         })
-        settingsGroup.addView(settingToggle("Adaptives Tippen lernen (nur lokal)", prefs.adaptiveTouchEnabled) {
+        settingsGroup.addView(settingToggle("Adaptives Tippen lernen (Gummiband-Schutz ±8 %)", prefs.adaptiveTouchEnabled) {
             prefs.adaptiveTouchEnabled = it
+        })
+        settingsGroup.addView(settingToggle("Aus deinen Korrekturen lernen (nur lokal)", prefs.learnFromCorrectionsEnabled) {
+            prefs.learnFromCorrectionsEnabled = it
         })
         settingsGroup.addView(settingToggle("Lokale Zwischenablage-Leiste (60 Min.)", prefs.clipboardStripEnabled) {
             prefs.clipboardStripEnabled = it
@@ -190,6 +224,10 @@ class MainActivity : AppCompatActivity() {
         settingsGroup.addView(settingToggle("Füllwörter beim Diktieren entfernen („ähm“)", prefs.fillerCleanupEnabled) {
             prefs.fillerCleanupEnabled = it
         })
+        onlineGifToggle = settingToggle("Online-GIF-Suche (0-Log-Proxy gifs.opendictate.app)", prefs.onlineGifSearchEnabled) {
+            prefs.onlineGifSearchEnabled = it
+        }
+        settingsGroup.addView(onlineGifToggle)
 
         heightBtn = secondaryButton("") {
             val presets = KeyboardPreferences.HeightPreset.entries
@@ -221,7 +259,7 @@ class MainActivity : AppCompatActivity() {
         }
         val customWordInput = EditText(this).apply {
             contentDescription = "personal_word_input"
-            hint = "Eigenes Wort (z. B. OpenDictate)"
+            hint = "Eigenes Wort eintragen …"
             isSingleLine = true
             setTextColor(ink)
             setHintTextColor(muted)
@@ -265,15 +303,18 @@ class MainActivity : AppCompatActivity() {
             val ownCount = prefs.loadPersonalWords().size
             val blockedCount = prefs.loadBlockedWords().size
             val hadAdaptive = !prefs.loadAdaptiveTouchData().isNullOrBlank()
+            val hadPairs = !prefs.loadSuppressedPairs().isNullOrBlank() ||
+                !prefs.loadDictationReplacements().isNullOrBlank()
             prefs.resetAllLearned()
             refreshState()
 
-            val summary = if (ownCount == 0 && blockedCount == 0 && !hadAdaptive) {
+            val summary = if (ownCount == 0 && blockedCount == 0 && !hadAdaptive && !hadPairs) {
                 "Bereits sauber — es waren keine gelernten Daten gespeichert."
             } else {
                 val parts = buildList {
                     if (ownCount > 0) add("$ownCount eigene Wörter")
                     if (blockedCount > 0) add("$blockedCount ausgeblendete Wörter")
+                    if (hadPairs) add("Korrektur-Regeln")
                     if (hadAdaptive) add("Tipp-Anpassung")
                 }
                 "Zurückgesetzt ✓ (${parts.joinToString(", ")} gelöscht)."
@@ -295,9 +336,54 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // Card 5: Optional DACH Typing LM
+        // Card 5: DACH Typing & Grammar Models + Zero-Text Health Diagnostics
         typingLmStatus = statusLabel()
-        container.addView(card("DACH-Tippmodell (Satzkontext)", typingLmStatus, emptyList()))
+        healthStatus = statusLabel().apply {
+            contentDescription = "health_diagnostics_status"
+            setPadding(0, dp(6), 0, 0)
+        }
+        val diagGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(typingLmStatus)
+            addView(healthStatus)
+        }
+        val cleanupBtn = secondaryButton("Speicher & Altlasten jetzt prüfen") {
+            scope.launch(Dispatchers.IO) {
+                val freed = modelManager.cleanupOrphans()
+                if (freed > 0L) {
+                    healthMonitor.recordOrphanBytesCleaned(freed)
+                }
+                withContext(Dispatchers.Main) {
+                    refreshState()
+                    val msg = if (freed >= 1024 * 1024) {
+                        "${freed / (1024 * 1024)} MB Altlasten entfernt ✓"
+                    } else {
+                        "Geprüft ✓ — keine Altlasten im Modellspeicher."
+                    }
+                    showToast(msg)
+                }
+            }
+        }
+        container.addView(card("Diagnose & DACH-Satzmodelle (0 Klartext)", diagGroup, listOf(cleanupBtn)))
+
+        // Card 5b: Local Stickers (wasticker 512x512) & Opt-in 0-Log GIFs
+        stickerStatus = statusLabel()
+        val addStickerBtn = secondaryButton("+ Eigenes Foto oder GIF als Sticker importieren") {
+            pickStickerMediaLauncher.launch("image/*")
+        }
+        deleteCustomStickersBtn = secondaryButton("Eigene Sticker löschen") {
+            val removed = stickerStore.deleteAllCustomStickers()
+            refreshState()
+            val msg = if (removed > 0) "$removed eigene Sticker gelöscht." else "Keine eigenen Sticker gespeichert."
+            showToast(msg)
+        }
+        container.addView(
+            card(
+                "Emoji, WhatsApp-Sticker & GIFs",
+                stickerStatus,
+                listOf(addStickerBtn, deleteCustomStickersBtn)
+            )
+        )
 
         // Card 6: Bounded Audio Recovery (max 5 / 24h)
         recoveryStatus = statusLabel()
@@ -310,11 +396,70 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(card("Gesicherte Aufnahmen (max. 5 / 24 Std.)", recoveryStatus, listOf(recoveryDeleteBtn)))
 
-        // Card 7: Direct test input boxes (normal + password for E2E privacy verification)
+        // Card 7: Direct test input boxes (normal with RichContent Sticker/GIF receiver + password)
         val testGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val testBox = EditText(this).apply {
+        val receivedMediaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            background = cardDrawable(
+                ContextCompat.getColor(this@MainActivity, R.color.od_surface_sunken),
+                strokeColor = ContextCompat.getColor(this@MainActivity, R.color.od_signal)
+            )
+        }
+        val receivedMediaImg = ImageView(this).apply {
+            contentDescription = "received_rich_media_preview"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(10) }
+        }
+        val receivedMediaLabel = TextView(this).apply {
+            setTextColor(ink)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        receivedMediaRow.addView(receivedMediaImg)
+        receivedMediaRow.addView(receivedMediaLabel)
+
+        val testBox = object : androidx.appcompat.widget.AppCompatEditText(this) {
+            override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+                val ic = super.onCreateInputConnection(outAttrs) ?: return null
+                EditorInfoCompat.setContentMimeTypes(
+                    outAttrs,
+                    arrayOf(
+                        RichContentCommitter.MIME_WASTICKER,
+                        RichContentCommitter.MIME_WEBP,
+                        RichContentCommitter.MIME_GIF,
+                        RichContentCommitter.MIME_PNG
+                    )
+                )
+                return InputConnectionCompat.createWrapper(ic, outAttrs) { inputContentInfo, flags, _ ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1 &&
+                        (flags and InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0
+                    ) {
+                        runCatching { inputContentInfo.requestPermission() }
+                    }
+                    val mime = inputContentInfo.description.getMimeType(0)
+                    val bmp = runCatching {
+                        contentResolver.openInputStream(inputContentInfo.contentUri)?.use {
+                            BitmapFactory.decodeStream(it)
+                        }
+                    }.getOrNull()
+                    if (bmp != null) {
+                        receivedMediaImg.setImageBitmap(bmp)
+                        receivedMediaLabel.text = "Sticker/GIF empfangen ✓ ($mime · ${bmp.width}×${bmp.height} px)"
+                        receivedMediaRow.visibility = View.VISIBLE
+                    }
+                    true
+                }
+            }
+        }.apply {
             contentDescription = "test_input_normal"
-            hint = "Hier tippen, wischen oder per Mikro-Taste testen …"
+            hint = "Hier tippen, wischen, diktieren oder Sticker testen …"
             setTextColor(ink)
             setHintTextColor(muted)
             minLines = 3
@@ -326,8 +471,6 @@ class MainActivity : AppCompatActivity() {
             setOnFocusChangeListener { v, hasFocus ->
                 if (hasFocus) {
                     scroll.postDelayed({
-                        // Never use ScrollView.fullScroll(FOCUS_DOWN): Android steals focus to
-                        // test_input_password below! smoothScrollTo keeps focus on test_input_normal.
                         if (v.hasFocus()) {
                             scroll.smoothScrollTo(0, container.bottom)
                         }
@@ -354,16 +497,72 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(8) }
         }
         testGroup.addView(testBox)
+        testGroup.addView(receivedMediaRow)
         testGroup.addView(passwordBox)
         container.addView(card("Direkt ausprobieren", testGroup, emptyList()))
 
         scroll.addView(container)
         setContentView(scroll)
         ViewCompat.requestApplyInsets(scroll)
+        handleIncomingStickerIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingStickerIntent(intent)
+    }
+
+    private fun handleIncomingStickerIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(OpenDictateImeService.EXTRA_PICK_STICKER_IMAGE, false) == true) {
+            intent.removeExtra(OpenDictateImeService.EXTRA_PICK_STICKER_IMAGE)
+            pickStickerMediaLauncher.launch("image/*")
+        }
+    }
+
+    private fun importUserStickerUri(uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            val mime = contentResolver.getType(uri)
+            val imported = runCatching {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    stickerStore.importCustomSticker(input, mime)
+                }
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                refreshState()
+                if (imported != null) {
+                    showToast("Sticker gespeichert ✓ — sofort im ✨ Sticker-Tab der Tastatur bereit.")
+                } else {
+                    showToast("Bild konnte nicht als Sticker gelesen werden.")
+                }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        scope.launch(Dispatchers.IO) {
+            val freed = modelManager.cleanupOrphans()
+            if (freed > 0L) {
+                healthMonitor.recordOrphanBytesCleaned(freed)
+            }
+            val oddictFile = WordFrequency.ensureExtractedAssetOddict(filesDir) { name -> assets.open(name) }
+            if (oddictFile != null) {
+                runCatching {
+                    val mapped = WordFrequency.loadMapped(oddictFile)
+                    healthMonitor.recordLexiconLoaded(KeyboardHealthMonitor.LexiconState.ODDICT_V3_MMAP, mapped.size)
+                    val tmpEngine = AutocorrectEngine(frequency = mapped, ownWords = prefs.loadPersonalWords())
+                    prefs.migrateAndScrubPersonalWordsIfNeeded(mapped, tmpEngine)
+                }
+            }
+            healthMonitor.recordTypingLmState(modelManager.inspectTypingLmHealth())
+            if (modelManager.isSpeechModelReady() && healthMonitor.speechState == KeyboardHealthMonitor.SpeechState.NOT_INSTALLED) {
+                healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.READY_IDLE_UNLOADED)
+            }
+            withContext(Dispatchers.Main) {
+                refreshState()
+            }
+        }
         refreshState()
     }
 
@@ -392,7 +591,7 @@ class MainActivity : AppCompatActivity() {
 
         val speechReady = modelManager.isSpeechModelReady()
         speechModelStatus.text = if (speechReady) {
-            "Installiert (SHA-256 geprüft, offline bereit)."
+            "Installiert (SHA-256 geprüft, Confidence-Pruned Beam=4 & RAM-Schonmodus aktiv)."
         } else {
             "Noch nicht geladen. Einmalig per WLAN laden (~670 MB, CC BY 4.0)."
         }
@@ -402,7 +601,11 @@ class MainActivity : AppCompatActivity() {
         oneHandBtn.text = "Einhand-Modus: ${prefs.oneHandedMode.labelDe} (tippen zum Wechseln)"
         val ownWords = prefs.loadPersonalWords().sorted()
         val blockedCount = prefs.loadBlockedWords().size
-        val hasAdaptive = !prefs.loadAdaptiveTouchData().isNullOrBlank()
+        val learnedStore = LearnedCorrectionsStore().apply {
+            loadSuppressedPairs(prefs.loadSuppressedPairs())
+            loadDictationReplacements(prefs.loadDictationReplacements())
+        }
+        val hasAdaptive = prefs.loadAdaptiveTouchData()?.trimStart()?.startsWith("#od_touch_v2") == true
         val preview = if (ownWords.isNotEmpty()) {
             val head = ownWords.take(4).joinToString(", ")
             val suffix = if (ownWords.size > 4) ", …" else ""
@@ -412,14 +615,38 @@ class MainActivity : AppCompatActivity() {
         }
         learnedStatus.text =
             "Eigene Wörter: ${ownWords.size}$preview · Ausgeblendet: $blockedCount · " +
-                "Tipp-Anpassung: ${if (hasAdaptive) "aktiv" else "leer"} (100 % lokal)"
+                "Paar-Regeln: ${learnedStore.suppressedPairCount + learnedStore.learnedReplacementCount} · " +
+                "Tipp-Anpassung: ${if (hasAdaptive) "aktiv (±8 %)" else "neutral"} (100 % lokal)"
 
-        typingLmStatus.text = if (modelManager.isTypingLmReady()) {
-            "OpenDictate-DE-38M (ONNX int8) aktiv."
-        } else {
-            "Standard aktiv: Wortschatz-50k + Schutzregeln + Rückwärts-Korrektur. " +
-                "Lege später opendictate_typing_lm_int8.onnx + vocab.tsv in ${modelManager.typingLmDir.name} ab."
+        val lmDiskState = modelManager.inspectTypingLmHealth()
+        val bideReady = modelManager.isBiDeRescorerReady()
+        healthMonitor.bideRescorerActive = bideReady
+        val bideBadge = if (bideReady) " + BiDE-48M (P-ELECTRA)" else ""
+        typingLmStatus.text = when (lmDiskState) {
+            KeyboardHealthMonitor.TypingLmState.READY_EXACT_BPE ->
+                "OpenDictate-DE-38M v2$bideBadge (ONNX int8 + exakter 32k-BPE-Tokenizer) aktiv ✓"
+            KeyboardHealthMonitor.TypingLmState.DEGRADED_MISSING_MERGES ->
+                "⚠️ Satzmodell gefunden, aber tokenizer.json fehlt (bitte mitliefern für exakte Wortstücke!)."
+            KeyboardHealthMonitor.TypingLmState.NOT_INSTALLED ->
+                "210k-Alltags-Lexikon + Trigramme aktiv (optionales Satzmodell nicht installiert)."
+            KeyboardHealthMonitor.TypingLmState.LOAD_FAILED ->
+                "⚠️ Satzmodell-Dateien unvollständig."
         }
+        val colorRes = if (lmDiskState.healthy) R.color.od_ink_muted else R.color.od_rec
+        typingLmStatus.setTextColor(ContextCompat.getColor(this, colorRes))
+
+        healthStatus.text = healthMonitor.formatSummaryDe()
+
+        if (::onlineGifToggle.isInitialized && onlineGifToggle.isChecked != prefs.onlineGifSearchEnabled) {
+            onlineGifToggle.isChecked = prefs.onlineGifSearchEnabled
+        }
+        val customStickers = stickerStore.listCustomStickers()
+        stickerStatus.text =
+            "1.923 Emojis (21.800+ deutsche/DACH-Suchwörter & Hauttöne) · " +
+                "20 DACH-Sticker + Emoji-Mixer · Eigene Sticker: ${customStickers.size} · " +
+                "GIF-Proxy: ${if (prefs.onlineGifSearchEnabled) "An (0-Log)" else "Aus (100 % offline)"}"
+        deleteCustomStickersBtn.isEnabled = customStickers.isNotEmpty()
+        deleteCustomStickersBtn.alpha = if (customStickers.isNotEmpty()) 1.0f else 0.45f
 
         val saved = recoveryStore.listValid()
         recoveryStatus.text = if (saved.isEmpty()) {
@@ -488,7 +715,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startSpeechDownload() {
         updateSpeechModelButtons(ready = false, downloading = true)
-        progressBar.visibility = ProgressBar.VISIBLE
+        progressBar.visibility = View.VISIBLE
         progressBar.progress = 0
         speechModelStatus.text = "Lade Parakeet (SHA-256 geprüft) …"
 
@@ -504,13 +731,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 withContext(Dispatchers.Main) {
-                    progressBar.visibility = ProgressBar.GONE
+                    progressBar.visibility = View.GONE
                     refreshState()
                     showToast("Sprachmodell bereit ✓")
                 }
             } catch (exc: Exception) {
                 withContext(Dispatchers.Main) {
-                    progressBar.visibility = ProgressBar.GONE
+                    progressBar.visibility = View.GONE
                     updateSpeechModelButtons(ready = modelManager.isSpeechModelReady(), downloading = false)
                     speechModelStatus.text = "Download abgebrochen: ${exc.message ?: "Unbekannter Fehler"}"
                 }

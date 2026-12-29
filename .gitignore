@@ -21,3 +21,4 @@ linux/target/
 *.local
 CLAUDE.local.md
 __pycache__/
+.e2e-android-artifacts/

@@ -276,7 +276,7 @@ class KeyboardPlaneView(context: Context) : View(context) {
 
     private fun numberRowHeightPx(): Float = dp(36f) * heightScale
 
-    private fun desiredHeightPx(): Int {
+    internal fun desiredHeightPx(): Int {
         val mainRows = 4
         val mainH = mainRows * baseRowHeightPx() + (mainRows - 1) * rowGapPx
         val numH = if (!isSymbolsMode && showNumberRow) numberRowHeightPx() + rowGapPx else 0f

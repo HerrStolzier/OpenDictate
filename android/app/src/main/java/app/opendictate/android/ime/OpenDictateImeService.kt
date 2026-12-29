@@ -28,14 +28,21 @@ import app.opendictate.android.R
 import app.opendictate.android.core.AdaptiveTouchModel
 import app.opendictate.android.core.AndroidEditorBridge
 import app.opendictate.android.core.AutocorrectEngine
+import app.opendictate.android.core.BidirectionalSentenceScorer
 import app.opendictate.android.core.DictationPostProcessor
 import app.opendictate.android.core.EditorBridge
 import app.opendictate.android.core.EmojiCatalog
+import app.opendictate.android.core.GifSearchClient
 import app.opendictate.android.core.InputFieldPolicy
+import app.opendictate.android.core.KeyboardHealthMonitor
 import app.opendictate.android.core.KeyboardModePolicy
 import app.opendictate.android.core.KeyboardPreferences
+import app.opendictate.android.core.LearnedCorrectionsStore
 import app.opendictate.android.core.LocalClipboardStore
+import app.opendictate.android.core.LocalStickerStore
+import app.opendictate.android.core.NoOpBidirectionalSentenceScorer
 import app.opendictate.android.core.NoOpTypingLanguageModel
+import app.opendictate.android.core.OnnxBiDeSentenceScorer
 import app.opendictate.android.core.OnnxTypingLanguageModel
 import app.opendictate.android.core.RecoveryStore
 import app.opendictate.android.core.RetroactiveRepair
@@ -59,14 +66,12 @@ import java.io.File
 import kotlin.math.max
 
 /**
- * OpenDictate Android Input Method — lean lifecycle coordinator wiring modular subsystems:
- * - [KeyboardPlaneView]: hardware-accelerated single-Canvas QWERTZ/Symbols plane with swipe & rollover
- * - [TextEditorSession]: Android composing-region (`setComposingText` + atomic `commitText`) & undo stack
- * - [InputFieldPolicy]: crisp separation of sensitive, numeric, address, suggestion, swipe & auto-replace modes
- * - [SuggestionStripController]: deterministic top strip (Status > Inline Autofill > Suggestion chips)
- * - [WordFrequency] + [AutocorrectEngine] + [SwipeDecoder] + [RetroactiveRepair]: offline DACH engines
- * - [KeyboardPanels]: Emoji picker/search & RAM-only local clipboard drawer
- * - [DictationController]: 100% local Parakeet ONNX dictation with bounded recovery (max 5 / 24h)
+ * OpenDictate Android Input Method — Stage 0-3 architecture wiring:
+ * - Zero-copy `mmap` 210k DACH everyday lexicon (`dach-v3.oddict`)
+ * - Bayesian Shrinkage-Regularized `AdaptiveTouchModel` (`±8%` max shift, clean-word gated)
+ * - `LearnedCorrectionsStore` (pair-suppression on Undo + 4-gate post-dictation learning)
+ * - `KeyboardHealthMonitor` (zero-text/zero-audio diagnostics, model-parity & RAM/latency telemetry)
+ * - Automatic orphan cleanup, schema v2 personal-word scrubbing, and 3-minute idle Parakeet RAM unload
  */
 class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
@@ -77,16 +82,21 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private lateinit var prefs: KeyboardPreferences
     private lateinit var modelManager: ModelManager
     private lateinit var recoveryStore: RecoveryStore
+    private lateinit var healthMonitor: KeyboardHealthMonitor
     private lateinit var dictation: DictationController
+    private lateinit var stickerStore: LocalStickerStore
+    private lateinit var gifClient: GifSearchClient
 
     private val editor = TextEditorSession()
     private val clipboardStore = LocalClipboardStore()
     private val adaptiveTouch = AdaptiveTouchModel()
+    private val learnedCorrections = LearnedCorrectionsStore()
 
     private var wordFrequency = WordFrequency()
     private var dictionaryReady = false
     private var typingLm: OnnxTypingLanguageModel? = null
-    private var autocorrect = AutocorrectEngine()
+    private var bideScorer: OnnxBiDeSentenceScorer? = null
+    private var autocorrect = AutocorrectEngine(learnedCorrections = learnedCorrections)
     private var retroactive = RetroactiveRepair()
     private var dictationPostProcessor = DictationPostProcessor()
     private var swipeDecoder = SwipeDecoder()
@@ -94,6 +104,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private var fieldPolicy = InputFieldPolicy.fromEditorInfo(null)
     private var currentSuggestions = Suggestions.NONE
     private var activeRevertOriginal: String? = null
+    private var pendingDictationConfirm: LearnedCorrectionsStore.PostDictationCandidate? = null
     private var suggestionJob: Job? = null
     private var retroJob: Job? = null
 
@@ -108,7 +119,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private var panelMode = PanelMode.KEYBOARD
     private var emojiCategories: List<List<String>> = EmojiCatalog.FALLBACK_CATEGORIES
     private var emojiRecents: List<String> = emptyList()
-    private var selectedEmojiTab = 1
+    private var emojiStickyVariants: MutableMap<String, String> = LinkedHashMap()
+    private var requestedMediaTab: MediaDrawerController.MediaTab? = null
     private var emojiSearchQuery = ""
     private var emojiSearchActive = false
     private var lastAppliedBottomInsetPx = 0
@@ -118,9 +130,9 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private lateinit var strip: SuggestionStripController
     private lateinit var bodySlot: FrameLayout
     private lateinit var keyboardPlane: KeyboardPlaneView
+    private lateinit var mediaDrawer: MediaDrawerController
     private lateinit var bottomInsetSpacer: View
     private lateinit var popupOverlay: KeyPopupOverlayView
-    // Stores an API 30+ InlineSuggestionsResponse that arrives before onCreateInputView() initializes strip.
     private var pendingEarlyInlineResponse: Any? = null
     private var pendingEarlyInlineResponseAtMs: Long = 0L
 
@@ -134,11 +146,22 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         prefs = KeyboardPreferences(applicationContext)
         modelManager = ModelManager(applicationContext)
         recoveryStore = RecoveryStore(File(filesDir, "recovery"))
+        healthMonitor = KeyboardHealthMonitor(applicationContext)
+        stickerStore = LocalStickerStore(File(filesDir, "stickers"))
+        gifClient = GifSearchClient(File(cacheDir, "rich_media/gifs"))
         syncLearnedPreferencesFromStore(force = true)
 
-        emojiRecents = EmojiCatalog.deserializeRecents(
-            getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE).getString(KEY_EMOJI_RECENTS, null)
+        healthMonitor.recordSpeechState(
+            if (modelManager.isSpeechModelReady()) {
+                KeyboardHealthMonitor.SpeechState.READY_IDLE_UNLOADED
+            } else {
+                KeyboardHealthMonitor.SpeechState.NOT_INSTALLED
+            }
         )
+
+        val emojiPrefs = getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE)
+        emojiRecents = EmojiCatalog.deserializeRecents(emojiPrefs.getString(KEY_EMOJI_RECENTS, null))
+        emojiStickyVariants = EmojiCatalog.deserializePreferredVariants(emojiPrefs.getString(KEY_EMOJI_VARIANTS, null))
         clipboardManager = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
         runCatching { clipboardManager?.addPrimaryClipChangedListener(clipboardListener) }
 
@@ -148,6 +171,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             prefs = prefs,
             modelManager = modelManager,
             recoveryStore = recoveryStore,
+            healthMonitor = healthMonitor,
+            learnedCorrections = learnedCorrections,
             getPostProcessor = { dictationPostProcessor },
             allowPostProcessLm = { fieldPolicy.allowLearning },
             onStatus = { if (::strip.isInitialized) strip.showStatus(it) },
@@ -159,7 +184,11 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             onOpenSetupApp = { openSetupApp() },
             onDeliverText = { text ->
                 val bridge = activeBridge() ?: return@DictationController false
+                val prefixBefore = editor.textBeforeCursor
                 editor.commitRawText(bridge, "$text ")
+                if (fieldPolicy.allowLearning && prefs.learnFromCorrectionsEnabled) {
+                    learnedCorrections.recordFreshDictation(prefixBefore, text)
+                }
                 true
             },
             onFinished = {
@@ -168,20 +197,31 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             }
         )
 
-        // Load dictionary, emojis, and optional ONNX LM in 3 independent background tasks so
-        // emoji glyph checks or ONNX startup NEVER delay autocorrect, suggestions, or swipe!
+        runStorageHygieneAsync()
         loadDictionaryAsync()
         loadEmojisAsync()
         loadTypingLmAsync()
+        activeInstanceForTest = this
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::dictation.isInitialized) {
+            dictation.onTrimMemory(level)
+        }
     }
 
     override fun onDestroy() {
+        if (activeInstanceForTest === this) {
+            activeInstanceForTest = null
+        }
         super.onDestroy()
         runCatching { clipboardManager?.removePrimaryClipChangedListener(clipboardListener) }
         flushAdaptiveTouchIfDirty()
         dictation.close()
         scope.cancel()
         typingLm?.close()
+        bideScorer?.close()
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
@@ -234,14 +274,59 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             )
         }
         applyPreferencesToPlane()
+        mediaDrawer = MediaDrawerController(
+            context = this,
+            scope = scope,
+            prefs = prefs,
+            stickerStore = stickerStore,
+            gifClient = gifClient,
+            onHaptic = { triggerHaptic(it) },
+            onPickEmoji = { commitEmoji(it) },
+            onSaveStickyVariant = { base, chosen -> saveStickyEmojiVariant(base, chosen) },
+            onPickSticker = { commitSticker(it) },
+            onDeleteCustomSticker = { item ->
+                if (stickerStore.deleteCustomSticker(item.id)) {
+                    strip.showTransientStatus("Eigener Sticker gelöscht.")
+                }
+            },
+            onPickGifFile = { file, title -> commitGifFile(file, title) },
+            onOpenPhotoStickerImport = { openPhotoStickerImporter() },
+            onToggleSearchInput = { active ->
+                emojiSearchActive = active
+                if (!active) emojiSearchQuery = ""
+                renderPanelMode()
+            },
+            onClearSearchQuery = {
+                emojiSearchQuery = ""
+                renderPanelMode()
+            },
+            onSetSearchQuery = { q ->
+                emojiSearchQuery = q
+                emojiSearchActive = false
+                renderPanelMode()
+            },
+            onBackToKeyboard = {
+                emojiSearchActive = false
+                emojiSearchQuery = ""
+                panelMode = PanelMode.KEYBOARD
+                renderPanelMode()
+            },
+            onBackspaceChar = { onBackspaceChar() },
+            onBackspaceWord = { onBackspaceWord() }
+        )
         bodySlot.addView(keyboardPlane)
         mainColumn.addView(bodySlot)
 
+        val initialBottomInset = if (lastAppliedBottomInsetPx > 0) {
+            lastAppliedBottomInsetPx
+        } else {
+            fallbackBottomInsetPx()
+        }
         bottomInsetSpacer = View(this).apply {
             setBackgroundColor(bg)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                fallbackBottomInsetPx()
+                initialBottomInset
             )
         }
         mainColumn.addView(bottomInsetSpacer)
@@ -287,6 +372,11 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         fieldPolicy = InputFieldPolicy.fromEditorInfo(attribute)
+        if (!restarting) {
+            learnedCorrections.clearSessionWindow()
+            pendingDictationConfirm = null
+            adaptiveTouch.resetWordBoundary()
+        }
         if (::strip.isInitialized) {
             strip.onStartInput(restarting)
         }
@@ -299,6 +389,9 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             pendingEarlyInlineResponse = null
             pendingEarlyInlineResponseAtMs = 0L
         }
+        learnedCorrections.clearSessionWindow()
+        pendingDictationConfirm = null
+        adaptiveTouch.resetWordBoundary()
         editor.finishComposing(activeBridge())
         if (::strip.isInitialized) {
             strip.onFinishInput()
@@ -309,6 +402,12 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         super.onStartInputView(info, restarting)
         fieldPolicy = InputFieldPolicy.fromEditorInfo(info)
         syncLearnedPreferencesFromStore(force = false)
+        // Reload Typing LM dynamically if user just added/updated `tokenizer.json` or model files!
+        if (typingLm == null && modelManager.isTypingLmReady() ||
+            (typingLm?.hasExactBpeMerges == false && modelManager.hasExactTypingLmTokenizer())
+        ) {
+            loadTypingLmAsync()
+        }
         if (::strip.isInitialized) {
             strip.onStartInputView()
         }
@@ -365,6 +464,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (editor.onEditorSelectionUpdate(activeBridge(), newSelStart, newSelEnd)) {
             retroactive.clear()
+            adaptiveTouch.resetWordBoundary()
             updateAutoShiftFromBuffer()
             scheduleSuggestions()
         }
@@ -419,7 +519,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 pendingEarlyInlineResponse = response
                 pendingEarlyInlineResponseAtMs = System.currentTimeMillis()
             }
-            android.util.Log.i(
+            Log.i(
                 SuggestionStripController.AUTOFILL_LOG_TAG,
                 "early response buffered count=${response.inlineSuggestions.size}"
             )
@@ -439,6 +539,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val bridge = activeBridge() ?: return
         retroJob?.cancel()
         retroactive.clearUndo()
+        pendingDictationConfirm = null
         dismissAutofillForTyping()
 
         editor.typeCharacter(bridge, text)
@@ -446,16 +547,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             lastDigitTypedMs = System.currentTimeMillis()
         }
 
+        // Buffer tap offsets per word; only commit when a clean, un-backspaced word completes!
         if (fieldPolicy.allowLearning && prefs.adaptiveTouchEnabled && keyChar != null) {
-            adaptiveTouch.record(keyChar, offsetDx, offsetDy)
-            adaptiveSaveCounter++
-            if (adaptiveSaveCounter >= 25) {
-                flushAdaptiveTouchIfDirty()
-            }
+            adaptiveTouch.bufferTap(keyChar, offsetDx, offsetDy)
         }
 
         if (shiftState == ShiftState.ONCE) {
             shiftState = ShiftState.OFF
+            lastShiftTapMs = 0L
             syncShiftVisual()
         }
         scheduleSuggestions()
@@ -470,12 +569,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val bridge = activeBridge() ?: return
         retroJob?.cancel()
         retroactive.clearUndo()
+        adaptiveTouch.resetWordBoundary()
         dismissAutofillForTyping()
 
         editor.typePunctuation(bridge, mark)
         if (mark.length == 1 && mark[0].isDigit()) {
             lastDigitTypedMs = System.currentTimeMillis()
         }
+        checkPostDictationUserEdit()
         if (mark in SENTENCE_END_MARKS) {
             updateAutoShiftFromBuffer()
         }
@@ -491,10 +592,12 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val bridge = activeBridge() ?: return
         suggestionJob?.cancel()
         retroJob?.cancel()
+        pendingDictationConfirm = null
         dismissAutofillForTyping()
 
         if (editor.tryDoubleSpacePeriod(bridge, System.currentTimeMillis(), prefs.doubleSpacePeriod)) {
             retroactive.clear()
+            adaptiveTouch.resetWordBoundary()
             updateAutoShiftFromBuffer()
             scheduleSuggestions()
             return
@@ -507,8 +610,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val isMidWord = editor.isMidWord
         val wasSuppressed = editor.isAutoCorrectSuppressed(word)
 
-        // CRITICAL: Never trust stale/cancelled async suggestions on fast Space!
-        // Compute synchronously (< 1 ms) whenever the cached suggestion does not match `word`.
+        val t0Ns = System.nanoTime()
         val freshSuggestions = if (!isMidWord && word.isNotEmpty() && fieldPolicy.allowSuggestions) {
             if (!currentSuggestions.isNextWordPrediction && currentSuggestions.typed == word) {
                 currentSuggestions
@@ -518,13 +620,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     previousWord = prev,
                     leftContext = leftContext,
                     allowAutocorrect = true,
-                    useNeuralLm = false,
+                    useNeuralLm = false, // Still reads O(1) pre-cached prefix log-probs in 0.001 ms!
                     allowAutoReplaceOnSpace = fieldPolicy.allowAutoReplaceOnSpace
                 )
             }
         } else {
             currentSuggestions
         }
+        val lookupMicros = ((System.nanoTime() - t0Ns) / 1_000L).toInt()
 
         val replacement = if (fieldPolicy.allowAutoReplaceOnSpace &&
             !isMidWord &&
@@ -541,11 +644,32 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val committedWord = editor.commitSpace(bridge, word, replacement)
         val didReplace = replacement != null && replacement != word
 
-        if (!didReplace && fieldPolicy.allowLearning && !isMidWord && word.isNotEmpty()) {
-            maybeLearnDeliberateWord(word, wasSuppressed)
+        if (didReplace) {
+            adaptiveTouch.discardCurrentWord()
+            healthMonitor.recordAutocorrectApplied()
+        } else {
+            if (fieldPolicy.allowLearning && prefs.adaptiveTouchEnabled && word.length >= 2 && wordFrequency.isKnown(word)) {
+                if (adaptiveTouch.commitCleanWord()) {
+                    adaptiveSaveCounter++
+                    if (adaptiveSaveCounter >= 20) {
+                        flushAdaptiveTouchIfDirty()
+                    }
+                }
+            } else {
+                adaptiveTouch.resetWordBoundary()
+            }
+            if (fieldPolicy.allowLearning && !isMidWord && word.isNotEmpty()) {
+                maybeLearnDeliberateWord(word, wasSuppressed)
+            }
         }
+        healthMonitor.recordTimingSample(
+            lookupMicros = lookupMicros,
+            maxTouchBias = adaptiveTouch.maxBiasMagnitude()
+        )
 
-        // Background retroactive t-1 repair (never blocks UI thread!).
+        checkPostDictationUserEdit()
+
+        // Background retroactive t-1 repair.
         if (fieldPolicy.allowAutoReplaceOnSpace && !isMidWord && committedWord.isNotEmpty()) {
             val afterCommitSnapshot = editor.textBeforeCursor
             val prefixBefore = before.dropLast(word.length)
@@ -555,7 +679,9 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 if (repair != null) {
                     withContext(Dispatchers.Main) {
                         val liveBridge = activeBridge() ?: return@withContext
-                        editor.applyRetroactiveRepair(liveBridge, repair)
+                        if (editor.applyRetroactiveRepair(liveBridge, repair)) {
+                            healthMonitor.recordRetroRepairApplied()
+                        }
                     }
                 } else {
                     retroactive.recordCommittedWord(prefixBefore, committedWord, retroCandidates)
@@ -573,6 +699,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val bridge = activeBridge() ?: return
         editor.moveCursor(bridge, steps)
         retroactive.clear()
+        adaptiveTouch.resetWordBoundary()
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
     }
@@ -589,7 +716,28 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
         val bridge = activeBridge() ?: return
         retroJob?.cancel()
+        adaptiveTouch.discardCurrentWord()
+
+        val pendingForwardUndo = editor.peekPendingAutoCorrectionUndo()
+        val hadRetroUndo = pendingForwardUndo == null
+        val beforeText = editor.textBeforeCursor
+
         if (editor.backspaceChar(bridge, retroactive)) {
+            if (pendingForwardUndo != null && editor.textBeforeCursor.endsWith(pendingForwardUndo.original)) {
+                healthMonitor.recordAutocorrectUndone()
+                if (fieldPolicy.allowLearning && prefs.learnFromCorrectionsEnabled) {
+                    val unwanted = pendingForwardUndo.replacementWithSpace.trim()
+                    val shouldPromote = learnedCorrections.recordAutocorrectUndo(pendingForwardUndo.original, unwanted)
+                    prefs.saveSuppressedPairs(learnedCorrections.serializeSuppressedPairs())
+                    if (shouldPromote) {
+                        autocorrect.rememberOwnWord(pendingForwardUndo.original)
+                        prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
+                    }
+                    syncedLearnedVersion = prefs.learnedVersion
+                }
+            } else if (hadRetroUndo && beforeText.length - editor.textBeforeCursor.length != 1) {
+                healthMonitor.recordRetroRepairUndone()
+            }
             updateAutoShiftFromBuffer()
             scheduleSuggestions()
         }
@@ -604,6 +752,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val bridge = activeBridge() ?: return
         retroJob?.cancel()
         retroactive.clear()
+        adaptiveTouch.discardCurrentWord()
         editor.backspaceWord(bridge)
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
@@ -617,11 +766,20 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
         val now = System.currentTimeMillis()
         shiftState = when (shiftState) {
-            ShiftState.OFF -> ShiftState.ONCE
-            ShiftState.ONCE -> if (now - lastShiftTapMs < 350L) ShiftState.CAPS else ShiftState.OFF
-            ShiftState.CAPS -> ShiftState.OFF
+            ShiftState.OFF -> {
+                lastShiftTapMs = now
+                ShiftState.ONCE
+            }
+            ShiftState.ONCE -> {
+                val lockCaps = lastShiftTapMs > 0L && (now - lastShiftTapMs < 350L)
+                lastShiftTapMs = 0L
+                if (lockCaps) ShiftState.CAPS else ShiftState.OFF
+            }
+            ShiftState.CAPS -> {
+                lastShiftTapMs = 0L
+                ShiftState.OFF
+            }
         }
-        lastShiftTapMs = now
         syncShiftVisual()
     }
 
@@ -631,7 +789,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     }
 
     override fun onEmojiTap() {
-        selectedEmojiTab = if (emojiRecents.isNotEmpty()) 0 else 1
+        requestedMediaTab = MediaDrawerController.MediaTab.EMOJI
         emojiSearchActive = false
         emojiSearchQuery = ""
         panelMode = PanelMode.EMOJI
@@ -652,6 +810,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val bridge = activeBridge() ?: return
         retroJob?.cancel()
         retroactive.clear()
+        adaptiveTouch.resetWordBoundary()
+        checkPostDictationUserEdit()
         editor.commitEnter(bridge, fieldPolicy.enterActionCode)
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
@@ -661,6 +821,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         if (!fieldPolicy.allowSwipeTyping || !prefs.swipeTypingEnabled) return
         if (activeBridge() == null) return
         dismissAutofillForTyping()
+        adaptiveTouch.resetWordBoundary()
 
         val before = editor.textBeforeCursor
         val prevWord = editor.previousWordBeforeCursor()
@@ -718,7 +879,32 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
     }
 
-    // MARK: Suggestions
+    // MARK: Suggestions & Post-Dictation Learning
+
+    private fun checkPostDictationUserEdit() {
+        if (!fieldPolicy.allowLearning || !prefs.learnFromCorrectionsEnabled) return
+        val cand = learnedCorrections.evaluatePostDictationEdit(editor.textBeforeCursor) ?: return
+        if (cand.autoPromoted) {
+            persistConfirmedDictationFix(cand.spokenWrong, cand.userRight)
+        } else {
+            pendingDictationConfirm = cand
+        }
+    }
+
+    private fun persistConfirmedDictationFix(spokenWrong: String, userRight: String) {
+        learnedCorrections.confirmDictationReplacement(spokenWrong, userRight)
+        prefs.saveDictationReplacements(learnedCorrections.serializeDictationReplacements())
+        if (!wordFrequency.isKnown(userRight)) {
+            autocorrect.rememberOwnWord(userRight)
+            prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
+        }
+        syncedLearnedVersion = prefs.learnedVersion
+        healthMonitor.recordPostDictationFixLearned()
+        pendingDictationConfirm = null
+        if (::strip.isInitialized) {
+            strip.showTransientStatus("Diktat-Schreibweise gemerkt: „$userRight“ ✓")
+        }
+    }
 
     private fun scheduleSuggestions() {
         if (!::strip.isInitialized) return
@@ -732,13 +918,15 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val allowSuggestions = fieldPolicy.allowSuggestions
         val allowAutoReplace = fieldPolicy.allowAutoReplaceOnSpace
         val revertOrig = if (word.isNotEmpty()) editor.originalForReplacement(word) else null
-        val recentClip = if (prefs.clipboardStripEnabled && word.isEmpty() && !fieldPolicy.isSensitive) {
+        val confirmCand = if (word.isEmpty()) pendingDictationConfirm else null
+        val recentClip = if (prefs.clipboardStripEnabled && word.isEmpty() && confirmCand == null && !fieldPolicy.isSensitive) {
             clipboardStore.justCopied()
         } else {
             null
         }
 
         suggestionJob = scope.launch(Dispatchers.Default) {
+            // Fast 1st pass (< 1 ms; uses 3-grams/2-grams + O(1) cached neural prefix log-probs).
             val fast = autocorrect.suggestions(
                 word = word,
                 previousWord = prev,
@@ -747,6 +935,11 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 useNeuralLm = false,
                 allowAutoReplaceOnSpace = allowAutoReplace
             )
+            val fastDisplay = if (confirmCand != null) {
+                fast.copy(second = "✓ Merken: ${confirmCand.userRight}")
+            } else {
+                fast
+            }
             withContext(Dispatchers.Main) {
                 if (!::strip.isInitialized ||
                     editor.textBeforeCursor != before ||
@@ -754,15 +947,21 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                 ) {
                     return@withContext
                 }
-                currentSuggestions = fast
+                currentSuggestions = fastDisplay
                 activeRevertOriginal = revertOrig
-                strip.renderSuggestions(fast, recentClip, revertOrig)
+                strip.renderSuggestions(fastDisplay, recentClip, revertOrig)
             }
 
-            if (allowSuggestions && !fast.isNextWordPrediction && typingLm?.isReady == true &&
-                word.length >= 2 && leftContext.isNotBlank() && fast.best != null
-            ) {
-                delay(LM_DEBOUNCE_MS)
+            // Stage-2 neural pass:
+            // - Right after Space (`word.isEmpty()`): runs IMMEDIATELY (zero delay!) to surface
+            //   full-sentence next-word predictions AND pre-warm the prefix log-prob cache!
+            // - Mid-word (`word.length >= 2`): debounces briefly so continuous typing never stalls.
+            if (allowSuggestions && typingLm?.isReady == true && leftContext.isNotBlank()) {
+                if (word.isNotEmpty()) {
+                    if (word.length < 2 || fast.best == null) return@launch
+                    delay(LM_DEBOUNCE_MS)
+                }
+                val lmStartMs = System.currentTimeMillis()
                 val refined = autocorrect.suggestions(
                     word = word,
                     previousWord = prev,
@@ -771,11 +970,21 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
                     useNeuralLm = true,
                     allowAutoReplaceOnSpace = allowAutoReplace
                 )
+                val lmElapsed = (System.currentTimeMillis() - lmStartMs).toInt()
+                healthMonitor.recordTimingSample(lmMillis = lmElapsed)
+                val refinedDisplay = if (confirmCand != null && word.isEmpty()) {
+                    refined.copy(second = "✓ Merken: ${confirmCand.userRight}")
+                } else {
+                    refined
+                }
                 withContext(Dispatchers.Main) {
-                    if (::strip.isInitialized && editor.fullWordAtCursor() == word) {
-                        currentSuggestions = refined
+                    if (::strip.isInitialized &&
+                        editor.textBeforeCursor == before &&
+                        editor.afterWordFragment == afterWord
+                    ) {
+                        currentSuggestions = refinedDisplay
                         activeRevertOriginal = revertOrig
-                        strip.renderSuggestions(refined, recentClip = null, revertOriginal = revertOrig)
+                        strip.renderSuggestions(refinedDisplay, recentClip = recentClip, revertOriginal = revertOrig)
                     }
                 }
             }
@@ -787,12 +996,26 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             pasteText(clipPasteText)
             return
         }
+        val confirmCand = pendingDictationConfirm
+        if (slotIndex == 2 && confirmCand != null && currentSuggestions.second?.startsWith("✓ Merken:") == true) {
+            persistConfirmedDictationFix(confirmCand.spokenWrong, confirmCand.userRight)
+            scheduleSuggestions()
+            return
+        }
         if (slotIndex == 0 && !currentSuggestions.isNextWordPrediction && !activeRevertOriginal.isNullOrEmpty()) {
             val original = activeRevertOriginal!!
             val replaced = editor.fullWordAtCursor()
             editor.consumeRecentAutoCorrection(replaced)
             activeRevertOriginal = null
-            applySuggestion(chosen = original, rememberOwn = true, isNextWord = false)
+            healthMonitor.recordAutocorrectUndone()
+            if (fieldPolicy.allowLearning && prefs.learnFromCorrectionsEnabled) {
+                val promote = learnedCorrections.recordAutocorrectUndo(original, replaced)
+                prefs.saveSuppressedPairs(learnedCorrections.serializeSuppressedPairs())
+                syncedLearnedVersion = prefs.learnedVersion
+                applySuggestion(chosen = original, rememberOwn = promote, isNextWord = false)
+            } else {
+                applySuggestion(chosen = original, rememberOwn = false, isNextWord = false)
+            }
             return
         }
         val chosen = when (slotIndex) {
@@ -815,7 +1038,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             0 -> currentSuggestions.typed
             1 -> currentSuggestions.best
             else -> currentSuggestions.second
-        }?.takeIf { it.length >= 2 } ?: return false
+        }?.takeIf { it.length >= 2 && !it.startsWith("✓ Merken:") } ?: return false
 
         autocorrect.blockWord(target)
         prefs.saveBlockedWords(autocorrect.blockedWordsSnapshot())
@@ -829,6 +1052,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private fun applySuggestion(chosen: String, rememberOwn: Boolean = false, isNextWord: Boolean = false) {
         val bridge = activeBridge() ?: return
         retroJob?.cancel()
+        adaptiveTouch.resetWordBoundary()
         dismissAutofillForTyping()
         if (rememberOwn && fieldPolicy.allowLearning) {
             autocorrect.rememberOwnWord(chosen)
@@ -845,52 +1069,40 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     // MARK: Panels & Clipboard
 
     private fun renderPanelMode() {
-        bodySlot.removeAllViews()
+        val targetHeight = if (::keyboardPlane.isInitialized) keyboardPlane.desiredHeightPx() else dp(248)
         when (panelMode) {
             PanelMode.KEYBOARD -> {
+                if (::mediaDrawer.isInitialized) mediaDrawer.stopHoldTimers()
+                bodySlot.removeAllViews()
                 (keyboardPlane.parent as? ViewGroup)?.removeView(keyboardPlane)
                 bodySlot.addView(keyboardPlane)
             }
             PanelMode.EMOJI -> {
-                bodySlot.addView(
-                    KeyboardPanels.buildEmojiDrawer(
-                        context = this,
-                        keyboardPlane = keyboardPlane,
-                        emojiCategories = emojiCategories,
-                        emojiRecents = emojiRecents,
-                        selectedTab = selectedEmojiTab,
-                        searchActive = emojiSearchActive,
-                        searchQuery = emojiSearchQuery,
-                        enterLabel = keyboardPlane.enterLabel,
-                        onHaptic = { triggerHaptic(it) },
-                        onToggleSearch = {
-                            emojiSearchActive = !emojiSearchActive
-                            if (!emojiSearchActive) emojiSearchQuery = ""
-                            renderPanelMode()
-                        },
-                        onClearSearch = {
-                            emojiSearchQuery = ""
-                            renderPanelMode()
-                        },
-                        onPickEmoji = { commitEmoji(it) },
-                        onSelectTab = { tab ->
-                            selectedEmojiTab = tab
-                            renderPanelMode()
-                        },
-                        onBackToKeyboard = {
-                            panelMode = PanelMode.KEYBOARD
-                            renderPanelMode()
-                        },
-                        onSpace = { onSpace() },
-                        onBackspace = { onBackspaceChar() },
-                        onEnter = { onEnter() }
-                    )
+                if (mediaDrawer.rootView.parent !== bodySlot) {
+                    bodySlot.removeAllViews()
+                    (mediaDrawer.rootView.parent as? ViewGroup)?.removeView(mediaDrawer.rootView)
+                    bodySlot.addView(mediaDrawer.rootView)
+                }
+                val tabReq = requestedMediaTab
+                requestedMediaTab = null
+                mediaDrawer.bindState(
+                    keyboardPlane = keyboardPlane,
+                    targetHeightPx = targetHeight,
+                    categories = emojiCategories,
+                    recents = emojiRecents,
+                    stickyVariants = emojiStickyVariants,
+                    isSearchActive = emojiSearchActive,
+                    query = emojiSearchQuery,
+                    requestedTab = tabReq
                 )
             }
             PanelMode.CLIPBOARD -> {
+                if (::mediaDrawer.isInitialized) mediaDrawer.stopHoldTimers()
+                bodySlot.removeAllViews()
                 bodySlot.addView(
                     KeyboardPanels.buildClipboardDrawer(
                         context = this,
+                        targetHeightPx = targetHeight,
                         items = clipboardStore.listValid(),
                         onHaptic = { triggerHaptic(it) },
                         onClearAll = {
@@ -912,6 +1124,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
     }
 
+    private fun saveStickyEmojiVariant(base: String, chosen: String) {
+        emojiStickyVariants[base] = chosen
+        getSharedPreferences(EMOJI_PREFS, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_EMOJI_VARIANTS, EmojiCatalog.serializePreferredVariants(emojiStickyVariants))
+            .apply()
+    }
+
     private fun commitEmoji(emoji: String) {
         val bridge = activeBridge() ?: return
         retroactive.clearUndo()
@@ -923,9 +1143,59 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             .apply()
     }
 
+    private fun commitSticker(item: LocalStickerStore.StickerItem) {
+        val outcome = RichContentCommitter.commitMediaFile(
+            context = this,
+            inputConnection = currentInputConnection,
+            editorInfo = currentInputEditorInfo,
+            mediaFile = item.file,
+            rawMimeType = item.mimeType,
+            descriptionLabel = item.titleDe,
+            isSticker512Webp = item.mimeType == RichContentCommitter.MIME_WEBP,
+            fallbackEmoji = item.previewEmoji
+        )
+        when (outcome) {
+            RichContentCommitter.DeliveryOutcome.COMMITTED_DIRECT -> Unit
+            RichContentCommitter.DeliveryOutcome.COPIED_TO_CLIPBOARD ->
+                strip.showTransientStatus("Sticker kopiert — im Textfeld „Einfügen“ tippen.")
+            RichContentCommitter.DeliveryOutcome.INSERTED_FALLBACK_EMOJI ->
+                strip.showTransientStatus("Textfeld erlaubt keine Bilder — als Emoji eingefügt.")
+            RichContentCommitter.DeliveryOutcome.FAILED ->
+                strip.showTransientStatus("Sticker konnte hier nicht eingefügt werden.")
+        }
+    }
+
+    private fun commitGifFile(file: File, title: String) {
+        val outcome = RichContentCommitter.commitMediaFile(
+            context = this,
+            inputConnection = currentInputConnection,
+            editorInfo = currentInputEditorInfo,
+            mediaFile = file,
+            rawMimeType = RichContentCommitter.MIME_GIF,
+            descriptionLabel = title,
+            isSticker512Webp = false
+        )
+        when (outcome) {
+            RichContentCommitter.DeliveryOutcome.COMMITTED_DIRECT -> Unit
+            RichContentCommitter.DeliveryOutcome.COPIED_TO_CLIPBOARD ->
+                strip.showTransientStatus("GIF kopiert — im Textfeld „Einfügen“ tippen.")
+            else ->
+                strip.showTransientStatus("Dieses Feld akzeptiert keine GIFs.")
+        }
+    }
+
+    private fun openPhotoStickerImporter() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(EXTRA_PICK_STICKER_IMAGE, true)
+        }
+        startActivity(intent)
+    }
+
     private fun pasteText(text: String) {
         val bridge = activeBridge() ?: return
         retroactive.clear()
+        adaptiveTouch.resetWordBoundary()
         editor.commitRawText(bridge, text)
         updateAutoShiftFromBuffer()
         scheduleSuggestions()
@@ -941,7 +1211,23 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         } else {
             false
         }
-        val text = clip.getItemAt(0)?.coerceToText(this)?.toString()
+        val firstItem = clip.getItemAt(0)
+        val clipUri = firstItem?.uri
+        val hasImageMime = clip.description?.let { desc ->
+            (0 until desc.mimeTypeCount).any { desc.getMimeType(it).startsWith("image/") }
+        } == true
+        if (!isSensitive && clipUri != null && hasImageMime && clipUri.authority != "${packageName}.richcontent") {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val mime = contentResolver.getType(clipUri)
+                    contentResolver.openInputStream(clipUri)?.use { input ->
+                        stickerStore.importCustomSticker(input, mime)
+                    }
+                }
+            }
+        }
+
+        val text = firstItem?.coerceToText(this)?.toString()
         clipboardStore.record(text, isSensitive = isSensitive)
         if (::bodySlot.isInitialized) {
             if (panelMode == PanelMode.CLIPBOARD) {
@@ -952,39 +1238,72 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
     }
 
-    // MARK: Decoupled Async Initialization
+    // MARK: Decoupled Async Initialization & Hygiene
+
+    private fun runStorageHygieneAsync() {
+        scope.launch(Dispatchers.IO) {
+            val freed = runCatching { modelManager.cleanupOrphans() }.getOrDefault(0L)
+            if (freed > 0L) {
+                healthMonitor.recordOrphanBytesCleaned(freed)
+            }
+        }
+    }
 
     private fun loadDictionaryAsync() {
         scope.launch(Dispatchers.IO) {
+            var lexState = KeyboardHealthMonitor.LexiconState.LOAD_FAILED
             val loaded = try {
-                assets.open("wortschatz-de.txt").use { w ->
-                    assets.open("wortschatz-de-pairs.txt").use { p ->
-                        val extra = runCatching { assets.open("dach-alltag.txt") }.getOrNull()
-                        if (extra != null) {
-                            extra.use { e -> WordFrequency.load(w, p, e) }
-                        } else {
-                            WordFrequency.load(w, p)
+                val mappedFile = ensureExtractedOddictFile()
+                if (mappedFile != null) {
+                    lexState = KeyboardHealthMonitor.LexiconState.ODDICT_V3_MMAP
+                    WordFrequency.loadMapped(mappedFile)
+                } else {
+                    lexState = KeyboardHealthMonitor.LexiconState.TEXT_FALLBACK
+                    assets.open("wortschatz-de.txt").use { w ->
+                        assets.open("wortschatz-de-pairs.txt").use { p ->
+                            val extra = runCatching { assets.open("dach-alltag.txt") }.getOrNull()
+                            if (extra != null) {
+                                extra.use { e -> WordFrequency.load(w, p, e) }
+                            } else {
+                                WordFrequency.load(w, p)
+                            }
                         }
                     }
                 }
             } catch (error: Throwable) {
                 Log.e(LOG_TAG, "Failed to load German dictionary assets: ${error.javaClass.simpleName}")
+                lexState = KeyboardHealthMonitor.LexiconState.LOAD_FAILED
                 WordFrequency()
             }
 
             withContext(Dispatchers.Main) {
                 wordFrequency = loaded
                 dictionaryReady = !loaded.isEmpty
+                healthMonitor.recordLexiconLoaded(lexState, loaded.size)
+
                 val lm: TypingLanguageModel = typingLm ?: NoOpTypingLanguageModel
-                autocorrect = AutocorrectEngine(
+                val bi: BidirectionalSentenceScorer = bideScorer ?: NoOpBidirectionalSentenceScorer
+                val tempEngine = AutocorrectEngine(
                     frequency = loaded,
                     ownWords = prefs.loadPersonalWords(),
                     blockedWords = prefs.loadBlockedWords(),
-                    typingLM = lm
+                    typingLM = lm,
+                    learnedCorrections = learnedCorrections
                 )
+                // Run one-time Schema v2 migration (resets old v1 key drift & scrubs polluted personal_words).
+                val scrubbed = prefs.migrateAndScrubPersonalWordsIfNeeded(loaded, tempEngine)
+                if (scrubbed > 0) {
+                    syncLearnedPreferencesFromStore(force = true)
+                    tempEngine.replaceOwnAndBlocked(prefs.loadPersonalWords(), prefs.loadBlockedWords())
+                }
+                autocorrect = tempEngine
                 syncedLearnedVersion = prefs.learnedVersion
                 retroactive = RetroactiveRepair(frequency = loaded, typingLM = lm)
-                dictationPostProcessor = DictationPostProcessor(frequency = loaded, typingLM = lm)
+                dictationPostProcessor = DictationPostProcessor(
+                    frequency = loaded,
+                    typingLM = lm,
+                    biDeScorer = bi
+                )
                 swipeDecoder = SwipeDecoder(loaded)
                 if (::rootFrame.isInitialized) {
                     scheduleSuggestions()
@@ -993,14 +1312,30 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         }
     }
 
+    /**
+     * Copies `dach-v3.oddict` from APK assets into `filesDir/lexicon/` once per build change
+     * so `FileChannel.map(READ_ONLY)` maps straight from the filesystem page cache with 0 heap copy.
+     */
+    private fun ensureExtractedOddictFile(): File? =
+        WordFrequency.ensureExtractedAssetOddict(filesDir) { name -> assets.open(name) }
+
     private fun loadEmojisAsync() {
         scope.launch(Dispatchers.IO) {
             val loaded = runCatching {
                 val glyphPaint = Paint().apply { textSize = 32f }
-                assets.open("emoji.txt").use { stream ->
-                    EmojiCatalog.parse(stream) { glyphPaint.hasGlyph(it) }
+                runCatching {
+                    EmojiCatalog.openBundledAsset(assets).use { stream ->
+                        EmojiCatalog.parseCldrGzip(stream) { glyphPaint.hasGlyph(it) }.categories
+                    }
+                }.getOrElse {
+                    assets.open("emoji.txt").use { stream ->
+                        EmojiCatalog.parse(stream) { glyphPaint.hasGlyph(it) }
+                    }
                 }
             }.getOrDefault(EmojiCatalog.FALLBACK_CATEGORIES)
+
+            // Pre-materialize the 20 expressive 512x512 DACH WebP stickers off the UI thread!
+            runCatching { stickerStore.loadBuiltinStickers() }
 
             withContext(Dispatchers.Main) {
                 emojiCategories = loaded
@@ -1013,16 +1348,49 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
 
     private fun loadTypingLmAsync() {
         scope.launch(Dispatchers.IO) {
-            val loaded = OnnxTypingLanguageModel.tryLoad(
-                File(modelManager.typingLmDir, "opendictate_typing_lm_int8.onnx"),
-                File(modelManager.typingLmDir, "vocab.tsv")
-            ) ?: return@launch
+            val onnxFile = File(modelManager.typingLmDir, ModelManager.TYPING_LM_ONNX)
+            val vocabFile = File(modelManager.typingLmDir, ModelManager.VOCAB_TSV)
+            val tokJsonFile = File(modelManager.typingLmDir, ModelManager.TOKENIZER_JSON)
+
+            val loadedLm = if (onnxFile.isFile) {
+                OnnxTypingLanguageModel.tryLoad(onnxFile, vocabFile, tokJsonFile)
+            } else {
+                null
+            }
+            val lmHealth = when {
+                !onnxFile.isFile -> KeyboardHealthMonitor.TypingLmState.NOT_INSTALLED
+                loadedLm == null -> KeyboardHealthMonitor.TypingLmState.LOAD_FAILED
+                loadedLm.hasExactBpeMerges -> KeyboardHealthMonitor.TypingLmState.READY_EXACT_BPE
+                else -> KeyboardHealthMonitor.TypingLmState.DEGRADED_MISSING_MERGES
+            }
+
+            val bideFile = File(modelManager.bideRescorerDir, ModelManager.BIDE_RESCORER_ONNX)
+            val bideTok = File(modelManager.bideRescorerDir, ModelManager.TOKENIZER_JSON)
+                .takeIf { it.isFile } ?: tokJsonFile
+            val loadedBiDe = if (bideFile.isFile && bideTok.isFile) {
+                OnnxBiDeSentenceScorer.tryLoad(bideFile, bideTok)
+            } else {
+                null
+            }
 
             withContext(Dispatchers.Main) {
-                typingLm = loaded
-                autocorrect.typingLM = loaded
-                retroactive.typingLM = loaded
-                dictationPostProcessor = DictationPostProcessor(frequency = wordFrequency, typingLM = loaded)
+                healthMonitor.recordTypingLmState(lmHealth)
+                healthMonitor.bideRescorerActive = loadedBiDe != null
+                if (loadedLm != null) {
+                    typingLm?.close()
+                    typingLm = loadedLm
+                    autocorrect.typingLM = loadedLm
+                    retroactive.typingLM = loadedLm
+                }
+                if (loadedBiDe != null) {
+                    bideScorer?.close()
+                    bideScorer = loadedBiDe
+                }
+                dictationPostProcessor = DictationPostProcessor(
+                    frequency = wordFrequency,
+                    typingLM = typingLm ?: NoOpTypingLanguageModel,
+                    biDeScorer = bideScorer ?: NoOpBidirectionalSentenceScorer
+                )
             }
         }
     }
@@ -1030,15 +1398,10 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     // MARK: Learning, Insets & Helpers
 
     private fun maybeLearnDeliberateWord(word: String, wasSuppressedAfterUndo: Boolean) {
-        if (wasSuppressedAfterUndo && word.length in 2..24) {
-            autocorrect.rememberOwnWord(word)
-            prefs.savePersonalWords(autocorrect.ownWordsSnapshot())
-            syncedLearnedVersion = prefs.learnedVersion
-            return
-        }
-        // Never learn before the dictionary is loaded, and never memorize obvious 1-edit typos!
+        if (!prefs.learnFromCorrectionsEnabled) return
+        if (wasSuppressedAfterUndo) return // Handled by 2-strike pair-suppression in LearnedCorrectionsStore!
         if (!dictionaryReady) return
-        if (word.length !in 3..24) return
+        if (word.length !in 4..24) return
         if (!word.all { it.isLetter() || it == '\'' || it == '\u2019' || it == '-' }) return
         if (wordFrequency.isKnown(word) || autocorrect.isBlocked(word) || TokenPolicy.shouldSkipAutocorrect(word)) return
         if (autocorrect.hasObviousTypoMatch(word)) return
@@ -1060,6 +1423,8 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         if (!force && currentVersion == syncedLearnedVersion) return
         syncedLearnedVersion = currentVersion
         adaptiveTouch.load(prefs.loadAdaptiveTouchData())
+        learnedCorrections.loadSuppressedPairs(prefs.loadSuppressedPairs())
+        learnedCorrections.loadDictationReplacements(prefs.loadDictationReplacements())
         autocorrect.replaceOwnAndBlocked(
             own = prefs.loadPersonalWords(),
             blocked = prefs.loadBlockedWords()
@@ -1140,10 +1505,15 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
         val leftInset = visibleBars?.left ?: 0
         val rightInset = visibleBars?.right ?: 0
         val reportedBottom = max(visibleBars?.bottom ?: 0, stableBars?.bottom ?: 0)
-        val safeBottom = if (reportedBottom > 0) reportedBottom + dp(6) else fallbackBottomInsetPx()
+        val safeBottom = when {
+            reportedBottom > 0 -> reportedBottom + dp(6)
+            lastAppliedBottomInsetPx > 0 -> lastAppliedBottomInsetPx
+            else -> fallbackBottomInsetPx()
+        }
 
         mainColumn.setPadding(leftInset, 0, rightInset, 0)
-        if (safeBottom != lastAppliedBottomInsetPx) {
+        val currentSpacerHeight = bottomInsetSpacer.layoutParams?.height ?: -1
+        if (safeBottom != lastAppliedBottomInsetPx || currentSpacerHeight != safeBottom) {
             lastAppliedBottomInsetPx = safeBottom
             bottomInsetSpacer.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1154,9 +1524,14 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     }
 
     private fun fallbackBottomInsetPx(): Int {
-        val resId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
-        val sysNav = if (resId > 0) resources.getDimensionPixelSize(resId) else dp(24)
-        return sysNav.coerceIn(dp(18), dp(48))
+        val frameId = resources.getIdentifier("navigation_bar_frame_height", "dimen", "android")
+        val barId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        val sysNav = when {
+            frameId > 0 -> resources.getDimensionPixelSize(frameId)
+            barId > 0 -> resources.getDimensionPixelSize(barId)
+            else -> dp(48)
+        }
+        return sysNav.coerceIn(dp(24), dp(64))
     }
 
     private fun openSetupApp() {
@@ -1175,12 +1550,29 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
+    internal fun planeForTest(): KeyboardPlaneView? =
+        if (::keyboardPlane.isInitialized) keyboardPlane else null
+
+    internal fun visibleStripChipsForTest(): List<String> =
+        if (::strip.isInitialized) strip.visibleChipsForTest() else emptyList()
+
+    internal fun tapStripSlotForTest(slotIndex: Int) {
+        if (::strip.isInitialized) strip.tapSlotForTest(slotIndex)
+    }
+
+    internal fun isDictionaryAndLmLoadedForTest(): Boolean =
+        !wordFrequency.isEmpty && (typingLm?.isReady == true || !modelManager.isTypingLmReady())
+
     companion object {
+        @Volatile
+        internal var activeInstanceForTest: OpenDictateImeService? = null
         internal const val LOG_TAG = "OpenDictateIME"
         internal const val AUTOFILL_LOG_TAG = SuggestionStripController.AUTOFILL_LOG_TAG
+        const val EXTRA_PICK_STICKER_IMAGE = "pick_sticker_image"
         private const val EMOJI_PREFS = "opendictate_emoji"
         private const val KEY_EMOJI_RECENTS = "recents"
-        private const val LM_DEBOUNCE_MS = 90L
+        private const val KEY_EMOJI_VARIANTS = "sticky_variants"
+        private const val LM_DEBOUNCE_MS = 75L
         private const val DELIBERATE_LEARN_THRESHOLD = 3
         private val SENTENCE_END_MARKS = setOf(".", "!", "?")
 

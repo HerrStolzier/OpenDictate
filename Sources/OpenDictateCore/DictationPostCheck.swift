@@ -89,29 +89,57 @@ public struct DictationPostCheck: Sendable {
         }
     }
 
-    /// Curated German homophone confusion pairs. Only tokens matching one side
-    /// are ever considered, preserving sentence-initial capitalization when flipping.
-    private static let homophoneAlternates: [String: String] = {
-        let pairs: [(String, String)] = [
-            ("das", "dass"),
-            ("seid", "seit"),
-            ("wider", "wieder"),
-            ("wen", "wenn"),
-            ("den", "denn"),
-            ("im", "ihm"),
-            ("in", "ihn"),
-            ("tot", "Tod"),
-            ("viel", "fiel"),
-            ("weiß", "weis"),
-            ("man", "Mann")
-        ]
-        var map: [String: String] = [:]
-        for (a, b) in pairs {
-            map[a.lowercased()] = b
-            map[b.lowercased()] = a
-        }
-        return map
-    }()
+    /// Curated German homophone and spoken boundary-assimilation confusion groups.
+    private static let homophoneAlternates: [String: [String]] = [
+        "das": ["dass"],
+        "dass": ["das"],
+        "seid": ["seit"],
+        "seit": ["seid"],
+        "wider": ["wieder"],
+        "wieder": ["wider"],
+        "wen": ["wenn"],
+        "wenn": ["wen"],
+        "den": ["dem", "denn"],
+        "dem": ["den"],
+        "denn": ["den"],
+        "im": ["ihm"],
+        "ihm": ["im", "ihn"],
+        "in": ["ihn"],
+        "ihn": ["in", "ihm"],
+        "ihr": ["dir"],
+        "dir": ["ihr"],
+        "mich": ["mir"],
+        "mir": ["mich"],
+        "tot": ["Tod"],
+        "tod": ["tot"],
+        "viel": ["fiel"],
+        "fiel": ["viel"],
+        "weiß": ["weis"],
+        "weis": ["weiß"],
+        "man": ["Mann"],
+        "mann": ["man"]
+    ]
+
+    /// Unambiguous German everyday nouns that ASR sometimes emits in lowercase
+    /// (for example after clock times: "um 18 Uhr abfahrt?" -> "um 18 Uhr Abfahrt?").
+    private static let strictGermanNouns: Set<String> = [
+        "abfahrt", "ankunft", "feierabend", "urlaub", "wochenende", "bahnhof",
+        "hauptbahnhof", "flughafen", "geburtstag", "frühstück", "termin", "nachricht",
+        "tastatur", "rechnung", "vertrag", "problem", "entscheidung", "verantwortung",
+        "entschuldigung", "besprechung"
+    ]
+
+    private static let subordinatingConjunctions: Set<String> = [
+        "dass", "wenn", "weil", "ob", "wann", "wo", "sobald", "bevor", "nachdem", "falls", "damit"
+    ]
+
+    private static let secondPersonPluralVerbs: Set<String> = [
+        "seid", "wart", "habt", "könnt", "wollt", "müsst", "sollt", "dürft", "wisst"
+    ]
+
+    private static let caseAssimilationPairs: Set<String> = [
+        "ihr", "dir", "mich", "mir", "den", "dem", "ihn", "ihm"
+    ]
 
     /// Frequent German words whose lowercase verb/adverb form and capitalized
     /// noun form are both valid and commonly confused by ASR.
@@ -139,13 +167,28 @@ public struct DictationPostCheck: Sendable {
         let wordIndices = segments.indices.filter { segments[$0].isWord }
         guard !wordIndices.isEmpty else { return text }
 
-        // Pass 1: exact personal vocabulary casing alignment (zero LM calls needed).
+        // Pass 1a: exact personal vocabulary casing alignment (zero LM calls needed).
         if !vocabulary.isEmpty {
             for segIdx in wordIndices {
                 let word = segments[segIdx].text
                 if let canonical = vocabulary.canonicalForm(for: word), canonical != word {
                     segments[segIdx].text = canonical
                 }
+            }
+        }
+
+        // Pass 1b: unambiguous strict German nouns written lowercase by ASR (e.g. "18 Uhr abfahrt?").
+        for (pos, segIdx) in wordIndices.enumerated() {
+            let word = segments[segIdx].text
+            if vocabulary.contains(word) || word.first?.isLowercase != true { continue }
+            let lower = word.lowercased()
+            if Self.strictGermanNouns.contains(lower) {
+                if lower == "abfahrt"
+                    && hasSubordinateConjunctionWithIhr(before: pos, wordIndices: wordIndices, segments: segments)
+                {
+                    continue
+                }
+                segments[segIdx].text = capitalizedFirst(word)
             }
         }
 
@@ -164,26 +207,36 @@ public struct DictationPostCheck: Sendable {
             }
 
             let atSentenceStart = isSentenceStart(wordPosition: pos, wordIndices: wordIndices, segments: segments)
-            guard let candidate = candidateAlternative(for: word, atSentenceStart: atSentenceStart) else {
-                continue
-            }
+            let prevLower = (!atSentenceStart && pos > 0) ? segments[wordIndices[pos - 1]].text.lowercased() : nil
+            let candidates = candidateAlternatives(
+                for: word,
+                atSentenceStart: atSentenceStart,
+                previousLower: prevLower
+            )
+            guard !candidates.isEmpty else { continue }
 
             let leftText = buildLeftContext(beforeWordPosition: pos, wordIndices: wordIndices, segments: segments)
             let rightText = buildRightContext(afterWordPosition: pos, wordIndices: wordIndices, segments: segments)
 
             let origTokens = buildWindowTokens(
                 left: leftText, candidate: word, right: rightText, scorer: scorer)
-            let altTokens = buildWindowTokens(
-                left: leftText, candidate: candidate.replacement, right: rightText, scorer: scorer)
-            guard origTokens.count >= 2, altTokens.count >= 2 else { continue }
-            guard let origScore = scorer.score(tokens: origTokens),
-                let altScore = scorer.score(tokens: altTokens)
-            else {
-                continue
+            guard origTokens.count >= 2, let origScore = scorer.score(tokens: origTokens) else { continue }
+
+            var bestReplacement: String?
+            var bestSurplus = 0.0
+            for candidate in candidates {
+                let altTokens = buildWindowTokens(
+                    left: leftText, candidate: candidate.replacement, right: rightText, scorer: scorer)
+                guard altTokens.count >= 2, let altScore = scorer.score(tokens: altTokens) else { continue }
+                let gain = altScore - origScore
+                if gain >= candidate.requiredMargin && (gain - candidate.requiredMargin) >= bestSurplus {
+                    bestSurplus = gain - candidate.requiredMargin
+                    bestReplacement = candidate.replacement
+                }
             }
 
-            if altScore - origScore >= candidate.requiredMargin {
-                segments[segIdx].text = candidate.replacement
+            if let bestReplacement {
+                segments[segIdx].text = bestReplacement
             }
         }
 
@@ -195,25 +248,63 @@ public struct DictationPostCheck: Sendable {
         let requiredMargin: Double
     }
 
-    private func candidateAlternative(for word: String, atSentenceStart: Bool) -> Candidate? {
-        let lower = word.lowercased()
-
-        // 1. Homophone confusion pairs (work both mid-sentence and at sentence start).
-        if let altRaw = Self.homophoneAlternates[lower] {
-            let replacement: String
-            if atSentenceStart {
-                replacement = capitalizedFirst(altRaw)
-            } else if altRaw.first?.isUppercase == true {
-                // Case-specific noun target like "Tod" or "Mann".
-                replacement = altRaw
-            } else if word.first?.isUppercase == true && altRaw.lowercased() == altRaw {
-                // Mid-sentence capitalized word swapping to a lowercase function word ("Tot" -> "Tod" handled above).
-                replacement = altRaw
-            } else {
-                replacement = altRaw
+    private func hasSubordinateConjunctionWithIhr(
+        before targetPos: Int,
+        wordIndices: [Int],
+        segments: [Segment]
+    ) -> Bool {
+        let start = max(0, targetPos - 8)
+        var sawSubordinator = false
+        var sawIhr = false
+        for pos in start..<targetPos {
+            if pos > start {
+                let prevSeg = wordIndices[pos - 1]
+                let curSeg = wordIndices[pos]
+                if prevSeg + 1 < curSeg {
+                    let between = segments[(prevSeg + 1)..<curSeg].map(\.text).joined()
+                    if between.contains(where: { ".!?\n".contains($0) }) {
+                        sawSubordinator = false
+                        sawIhr = false
+                    }
+                }
             }
-            if replacement != word {
-                return Candidate(replacement: replacement, requiredMargin: config.homophoneMargin)
+            let low = segments[wordIndices[pos]].text.lowercased()
+            if Self.subordinatingConjunctions.contains(low) { sawSubordinator = true }
+            if sawSubordinator && low == "ihr" { sawIhr = true }
+        }
+        return sawSubordinator && sawIhr
+    }
+
+    private func candidateAlternatives(
+        for word: String,
+        atSentenceStart: Bool,
+        previousLower: String?
+    ) -> [Candidate] {
+        let lower = word.lowercased()
+        var out: [Candidate] = []
+
+        // 1. Homophone & spoken assimilation confusion groups.
+        if let altRaws = Self.homophoneAlternates[lower] {
+            for altRaw in altRaws {
+                // Guard nominative 2nd-person plural ("Seid ihr...", "Habt ihr...", "Könnt ihr...").
+                if lower == "ihr", altRaw == "dir",
+                    let prev = previousLower, Self.secondPersonPluralVerbs.contains(prev)
+                {
+                    continue
+                }
+                let replacement: String
+                if atSentenceStart {
+                    replacement = capitalizedFirst(altRaw)
+                } else {
+                    replacement = altRaw
+                }
+                if replacement != word {
+                    let extraMargin =
+                        (Self.caseAssimilationPairs.contains(lower) || Self.caseAssimilationPairs.contains(altRaw))
+                        ? 0.5 : 0.0
+                    out.append(
+                        Candidate(replacement: replacement, requiredMargin: config.homophoneMargin + extraMargin))
+                }
             }
         }
 
@@ -222,11 +313,11 @@ public struct DictationPostCheck: Sendable {
             let isTitle = word.first?.isUppercase == true
             let replacement = isTitle ? lower : capitalizedFirst(lower)
             if replacement != word {
-                return Candidate(replacement: replacement, requiredMargin: config.capitalizationMargin)
+                out.append(Candidate(replacement: replacement, requiredMargin: config.capitalizationMargin))
             }
         }
 
-        return nil
+        return out
     }
 
     private struct Segment {

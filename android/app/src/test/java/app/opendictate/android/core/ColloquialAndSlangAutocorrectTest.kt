@@ -94,8 +94,8 @@ class ColloquialAndSlangAutocorrectTest {
     fun colloquialSlangRegionalAndUncensoredProfanityAreKnownAndNeverMangled() {
         val engine = AutocorrectEngine(frequency = freq)
         val mustNeverBeAutocorrectedAway = listOf(
-            // Colloquial & chat German
-            "hab", "nix", "nich", "ne", "nen", "nem", "ner", "okay", "ok", "jup", "nope",
+            // Colloquial & chat German (note: "nich", "is", "ma" are deliberate typo shortcuts per Dec 27 decision)
+            "hab", "nehm", "nix", "ne", "nen", "nem", "ner", "okay", "ok", "jup", "nope",
             "vllt", "moin", "servus", "grüezi", "tschüss", "achso", "naja", "gechillt", "gezockt",
             // Modern slang & regional AT/CH
             "digga", "krass", "geil", "bock", "chillen", "mega", "stabil", "cringe", "safe", "nice",

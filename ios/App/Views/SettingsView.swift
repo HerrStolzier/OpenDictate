@@ -1,5 +1,7 @@
 import OpenDictateCore
+import PhotosUI
 import SwiftUI
+import UIKit
 
 /// Recognition, API key, translation and the custom server. Empty fields
 /// mean the default.
@@ -15,6 +17,9 @@ struct SettingsView: View {
     @State private var learnsTyping = KeyboardBridge().learnsTyping
     @State private var backsUpTyping = KeyboardBridge().backsUpTyping
     @State private var learnedTaps = KeyboardBridge().typingModel.tapCount
+    @State private var onlineGifSearch = KeyboardBridge().onlineGifSearchEnabled
+    @State private var customStickerCount = KeyboardBridge().listCustomStickerFiles().count
+    @State private var pickedStickerItem: PhotosPickerItem?
     @State private var keyInput = ""
     @State private var hasKey = KeychainStore.apiKey() != nil
     @State private var keyRefused = false
@@ -363,6 +368,39 @@ struct SettingsView: View {
                     learnedTaps = 0
                 }
             }
+            Toggle(
+                L10n.pick("Online GIF search (0-log proxy)", "Online-GIF-Suche (0-Log-Proxy)"),
+                isOn: $onlineGifSearch
+            )
+            .accessibilityIdentifier("onlineGifSearch")
+            .onChange(of: onlineGifSearch) { _, on in KeyboardBridge().onlineGifSearchEnabled = on }
+
+            PhotosPicker(
+                selection: $pickedStickerItem,
+                matching: .images
+            ) {
+                Label(
+                    L10n.pick("Add photo or GIF as sticker", "Eigenes Foto oder GIF als Sticker hinzufügen"),
+                    systemImage: "face.smiling"
+                )
+            }
+            .onChange(of: pickedStickerItem) { _, item in
+                guard let item else { return }
+                Task { await importPickedSticker(item) }
+            }
+
+            if customStickerCount > 0 {
+                Button(
+                    L10n.pick(
+                        "Delete custom stickers (\(customStickerCount))",
+                        "Eigene Sticker löschen (\(customStickerCount))"
+                    ),
+                    role: .destructive
+                ) {
+                    KeyboardBridge().deleteAllCustomStickers()
+                    customStickerCount = 0
+                }
+            }
         } header: {
             Text(L10n.pick("Keyboard", "Tastatur"))
         } footer: {
@@ -397,6 +435,36 @@ struct SettingsView: View {
     private static func name(of language: Translation.Language) -> String {
         let locale = Locale(identifier: L10n.isGerman ? "de" : "en")
         return locale.localizedString(forLanguageCode: language.code)?.capitalized(with: locale) ?? language.title
+    }
+
+    private func importPickedSticker(_ item: PhotosPickerItem) async {
+        defer { pickedStickerItem = nil }
+        guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else { return }
+        let isGif = rawData.count >= 6 && rawData.prefix(3) == Data("GIF".utf8) && rawData.count <= 490 * 1024
+        if isGif {
+            _ = KeyboardBridge().saveCustomStickerData(rawData, isGif: true)
+            customStickerCount = KeyboardBridge().listCustomStickerFiles().count
+            return
+        }
+        guard let img = UIImage(data: rawData) else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: 512, height: 512), format: format).image { _ in
+            let maxSide: CGFloat = 444
+            let ratio = min(maxSide / max(1, img.size.width), maxSide / max(1, img.size.height))
+            let w = img.size.width * ratio
+            let h = img.size.height * ratio
+            let rect = CGRect(x: (512 - w) / 2, y: (512 - h) / 2, width: w, height: h)
+            UIColor.white.setFill()
+            UIBezierPath(roundedRect: rect.insetBy(dx: -10, dy: -10), cornerRadius: 36).fill()
+            UIBezierPath(roundedRect: rect, cornerRadius: 28).addClip()
+            img.draw(in: rect)
+        }
+        if let png = rendered.pngData() {
+            _ = KeyboardBridge().saveCustomStickerData(png, isGif: false)
+            customStickerCount = KeyboardBridge().listCustomStickerFiles().count
+        }
     }
 
     private static var version: String {

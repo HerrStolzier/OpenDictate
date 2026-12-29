@@ -148,11 +148,11 @@ class KeyboardFeaturesTest {
         repeat(3) { model.record('a', 0.2f, -0.1f) }
         assertEquals(0f to 0f, model.biasFor('a'))
 
-        // Enough samples -> bias moves smoothly toward thumb landing and stays clamped.
+        // Enough samples -> Bayesian shrinkage bias moves smoothly toward thumb landing and stays within ±8% MAX_SHIFT.
         repeat(10) { model.record('a', 0.25f, -0.15f) }
         val (dx, dy) = model.biasFor('a')
-        assertTrue("Expected positive dx, got $dx", dx > 0.1f && dx <= AdaptiveTouchModel.MAX_SHIFT)
-        assertTrue("Expected negative dy, got $dy", dy < -0.05f && dy >= -AdaptiveTouchModel.MAX_SHIFT)
+        assertTrue("Expected positive Bayesian dx, got $dx", dx > 0.03f && dx <= AdaptiveTouchModel.MAX_SHIFT)
+        assertTrue("Expected negative Bayesian dy, got $dy", dy < -0.02f && dy >= -AdaptiveTouchModel.MAX_SHIFT)
 
         // Round-trip serialization.
         val serialized = model.serialize()

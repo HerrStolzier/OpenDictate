@@ -1,6 +1,7 @@
 package app.opendictate.android.speech
 
 import android.content.Context
+import app.opendictate.android.core.KeyboardHealthMonitor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -11,7 +12,10 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * Manages SHA-256-verified on-device models inside app-private storage (`filesDir/models/`).
+ * Manages SHA-256-verified on-device models inside app-private storage (`filesDir/models/`),
+ * plus automatic orphan cleanup so leftover `.bak-*` folders or interrupted `.part` downloads
+ * never waste hundreds of megabytes on user devices.
+ *
  * Downloads happen ONLY from MainActivity on explicit user action; the IME never opens
  * network connections.
  */
@@ -19,14 +23,36 @@ class ModelManager(private val context: Context) {
 
     data class RemoteFile(val name: String, val url: String, val bytes: Long, val sha256: String)
 
-    val speechDir: File get() = File(context.filesDir, "models/parakeet-tdt-0.6b-v3-int8")
-    val typingLmDir: File get() = File(context.filesDir, "models/dach-typing-lm-v1")
+    val modelsRootDir: File get() = File(context.filesDir, "models")
+    val speechDir: File get() = File(modelsRootDir, SPEECH_DIR_NAME)
+    val typingLmDir: File get() = File(modelsRootDir, TYPING_LM_DIR_NAME)
+    val bideRescorerDir: File get() = File(modelsRootDir, BIDE_RESCORER_DIR_NAME)
 
-    fun isSpeechModelReady(): Boolean = File(speechDir, COMPLETE_MARKER).isFile
+    fun isSpeechModelReady(): Boolean =
+        File(speechDir, COMPLETE_MARKER).isFile &&
+            REQUIRED_SPEECH_FILES.all { File(speechDir, it).isFile }
 
     fun isTypingLmReady(): Boolean =
-        File(typingLmDir, "opendictate_typing_lm_int8.onnx").isFile &&
-            (File(typingLmDir, "tokenizer.json").isFile || File(typingLmDir, "vocab.tsv").isFile)
+        File(typingLmDir, TYPING_LM_ONNX).isFile &&
+            (File(typingLmDir, TOKENIZER_JSON).isFile || File(typingLmDir, VOCAB_TSV).isFile)
+
+    fun hasExactTypingLmTokenizer(): Boolean =
+        File(typingLmDir, TYPING_LM_ONNX).isFile && File(typingLmDir, TOKENIZER_JSON).isFile
+
+    fun isBiDeRescorerReady(): Boolean =
+        File(bideRescorerDir, BIDE_RESCORER_ONNX).isFile && File(bideRescorerDir, TOKENIZER_JSON).isFile
+
+    fun inspectTypingLmHealth(): KeyboardHealthMonitor.TypingLmState {
+        val onnx = File(typingLmDir, TYPING_LM_ONNX)
+        if (!onnx.isFile) return KeyboardHealthMonitor.TypingLmState.NOT_INSTALLED
+        if (File(typingLmDir, TOKENIZER_JSON).isFile) {
+            return KeyboardHealthMonitor.TypingLmState.READY_EXACT_BPE
+        }
+        if (File(typingLmDir, VOCAB_TSV).isFile) {
+            return KeyboardHealthMonitor.TypingLmState.DEGRADED_MISSING_MERGES
+        }
+        return KeyboardHealthMonitor.TypingLmState.LOAD_FAILED
+    }
 
     fun deleteSpeechModel() {
         speechDir.deleteRecursively()
@@ -36,12 +62,53 @@ class ModelManager(private val context: Context) {
         typingLmDir.deleteRecursively()
     }
 
-    fun loadSpeechManifest(): List<RemoteFile> {
+    /**
+     * Automatically deletes dead backup folders (e.g. `*.bak-*`), unknown legacy model directories,
+     * and stale `.part` temp files older than 1 hour. Returns total bytes reclaimed.
+     */
+    fun cleanupOrphans(nowMs: Long = System.currentTimeMillis()): Long {
+        val root = modelsRootDir
+        if (!root.isDirectory) return 0L
+        val allowedDirs = setOf(SPEECH_DIR_NAME, TYPING_LM_DIR_NAME, BIDE_RESCORER_DIR_NAME)
+        var freedBytes = 0L
+
+        for (child in root.listFiles().orEmpty()) {
+            if (child.name !in allowedDirs) {
+                val bytes = directoryBytes(child)
+                if (child.deleteRecursively()) {
+                    freedBytes += bytes
+                }
+                continue
+            }
+            for (inner in child.listFiles().orEmpty()) {
+                val isStalePart = inner.isFile &&
+                    inner.name.startsWith(".") &&
+                    inner.name.endsWith(".part") &&
+                    (nowMs - inner.lastModified() > STALE_PART_MAX_AGE_MS)
+                if (isStalePart) {
+                    val len = inner.length()
+                    if (inner.delete()) {
+                        freedBytes += len
+                    }
+                }
+            }
+        }
+        return freedBytes
+    }
+
+    fun loadSpeechManifest(): List<RemoteFile> = loadManifestSection("speech")
+
+    fun loadTypingLmManifest(): List<RemoteFile> =
+        runCatching { loadManifestSection("typing_lm") }.getOrDefault(emptyList())
+
+    private fun loadManifestSection(sectionKey: String): List<RemoteFile> {
         val raw = context.assets.open("local-models-manifest.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
         val root = JSONObject(raw)
-        val speech = root.getJSONObject("speech")
-        val baseUrl = speech.getString("base_url").trimEnd('/')
-        val filesObj = speech.getJSONObject("files")
+        if (!root.has(sectionKey)) return emptyList()
+        val section = root.getJSONObject(sectionKey)
+        val baseUrl = section.optString("base_url", "").trimEnd('/')
+        if (baseUrl.isEmpty() || !section.has("files")) return emptyList()
+        val filesObj = section.getJSONObject("files")
         val out = ArrayList<RemoteFile>()
         for (name in filesObj.keys()) {
             val meta = filesObj.getJSONObject(name)
@@ -59,22 +126,40 @@ class ModelManager(private val context: Context) {
 
     suspend fun downloadSpeechModel(
         onProgress: (fileName: String, doneBytes: Long, totalBytes: Long) -> Unit
+    ) = downloadBundle(loadSpeechManifest(), speechDir, writeMarker = true, onProgress = onProgress)
+
+    suspend fun downloadTypingLm(
+        onProgress: (fileName: String, doneBytes: Long, totalBytes: Long) -> Unit
+    ) {
+        val files = loadTypingLmManifest()
+        if (files.isEmpty()) {
+            throw IOException("Satzmodell-Download ist im Manifest noch nicht hinterlegt.")
+        }
+        downloadBundle(files, typingLmDir, writeMarker = true, onProgress = onProgress)
+    }
+
+    private suspend fun downloadBundle(
+        files: List<RemoteFile>,
+        targetDir: File,
+        writeMarker: Boolean,
+        onProgress: (fileName: String, doneBytes: Long, totalBytes: Long) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val files = loadSpeechManifest()
         val totalBytes = files.sumOf { it.bytes }
         var finishedPrior = 0L
 
-        speechDir.mkdirs()
-        File(speechDir, COMPLETE_MARKER).delete()
+        targetDir.mkdirs()
+        if (writeMarker) {
+            File(targetDir, COMPLETE_MARKER).delete()
+        }
 
         for (item in files) {
-            val dest = File(speechDir, item.name)
+            val dest = File(targetDir, item.name)
             if (dest.isFile && dest.length() == item.bytes && sha256(dest) == item.sha256) {
                 finishedPrior += item.bytes
                 onProgress(item.name, finishedPrior, totalBytes)
                 continue
             }
-            val tmp = File(speechDir, ".${item.name}.part")
+            val tmp = File(targetDir, ".${item.name}.part")
             tmp.delete()
             try {
                 downloadAndVerify(item, tmp) { cur ->
@@ -89,7 +174,9 @@ class ModelManager(private val context: Context) {
                 throw exc
             }
         }
-        File(speechDir, COMPLETE_MARKER).writeText("ok\n", Charsets.UTF_8)
+        if (writeMarker) {
+            File(targetDir, COMPLETE_MARKER).writeText("ok\n", Charsets.UTF_8)
+        }
     }
 
     private fun downloadAndVerify(item: RemoteFile, tmp: File, onBytes: (Long) -> Unit) {
@@ -106,8 +193,8 @@ class ModelManager(private val context: Context) {
             val digest = MessageDigest.getInstance("SHA-256")
             var written = 0L
             val buf = ByteArray(65_536)
-            conn.inputStream.use { input ->
-                tmp.outputStream().use { output ->
+            conn.getInputStream().use { input ->
+                java.io.FileOutputStream(tmp).use { output ->
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
@@ -133,7 +220,7 @@ class ModelManager(private val context: Context) {
     private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(65_536)
-        file.inputStream().use { input ->
+        java.io.FileInputStream(file).use { input ->
             while (true) {
                 val n = input.read(buf)
                 if (n <= 0) break
@@ -144,6 +231,31 @@ class ModelManager(private val context: Context) {
     }
 
     companion object {
+        const val SPEECH_DIR_NAME = "parakeet-tdt-0.6b-v3-int8"
+        const val TYPING_LM_DIR_NAME = "dach-typing-lm-v1"
+        const val BIDE_RESCORER_DIR_NAME = "dach-bide-rescorer-v1"
+        const val TYPING_LM_ONNX = "opendictate_typing_lm_int8.onnx"
+        const val BIDE_RESCORER_ONNX = "opendictate_bide_48m_int8.onnx"
+        const val TOKENIZER_JSON = "tokenizer.json"
+        const val VOCAB_TSV = "vocab.tsv"
         private const val COMPLETE_MARKER = ".complete"
+        private const val STALE_PART_MAX_AGE_MS = 3_600_000L
+
+        private val REQUIRED_SPEECH_FILES = listOf(
+            "nemo128.onnx",
+            "encoder-model.int8.onnx",
+            "decoder_joint-model.int8.onnx",
+            "vocab.txt"
+        )
+
+        private fun directoryBytes(target: File): Long {
+            if (target.isFile) return target.length()
+            if (!target.isDirectory) return 0L
+            var sum = 0L
+            for (child in target.listFiles().orEmpty()) {
+                sum += directoryBytes(child)
+            }
+            return sum
+        }
     }
 }

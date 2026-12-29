@@ -225,12 +225,17 @@ class KeyboardE2ETest {
     @Test
     fun mainActivityLaunchesCleanlyWithSettingsAndTestFields() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            SystemClock.sleep(900)
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
                 assertNotNull(root)
                 val views = ArrayList<View>()
                 root.findViewsWithText(views, "Haptik beim Tippen (Vibration)", View.FIND_VIEWS_WITH_TEXT)
                 assertTrue("Expected haptic feedback toggle in MainActivity", views.isNotEmpty())
+
+                val diagViews = ArrayList<View>()
+                root.findViewsWithText(diagViews, "Diagnose & DACH-Satzmodelle", View.FIND_VIEWS_WITH_TEXT)
+                assertTrue("Expected Diagnose & DACH-Satzmodelle card in MainActivity", diagViews.isNotEmpty())
 
                 val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
                     activity,
@@ -607,6 +612,146 @@ class KeyboardE2ETest {
         }
         assertEquals("Next autofill session must start at scrollX = 0", 0, scrollXAfterReset)
         assertEquals("Primary first autofill chip must not be clipped off the left edge", null, firstChipClip)
+    }
+
+    @Test
+    fun liveOddictMmapAndNeuralLmFixWhatsappRegressionsOnDevice() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val oddictFile = app.opendictate.android.core.WordFrequency.ensureExtractedAssetOddict(ctx.filesDir) {
+            ctx.assets.open(it)
+        }
+        assertNotNull("Expected dach-v3.oddict extracted to filesDir/lexicon", oddictFile)
+        val freq = app.opendictate.android.core.WordFrequency.loadMapped(oddictFile!!)
+        assertTrue("Expected >= 200k words in mapped dach-v3.oddict, got ${freq.size}", freq.size >= 200_000)
+        assertTrue(freq.isMemoryMappedOddict)
+
+        val mm = app.opendictate.android.speech.ModelManager(ctx)
+        val lm: app.opendictate.android.core.TypingLanguageModel = if (mm.isTypingLmReady()) {
+            val loadedLm = app.opendictate.android.core.OnnxTypingLanguageModel.tryLoad(
+                modelFile = java.io.File(mm.typingLmDir, "opendictate_typing_lm_int8.onnx"),
+                vocabFile = java.io.File(mm.typingLmDir, "vocab.tsv"),
+                tokenizerJsonFile = java.io.File(mm.typingLmDir, "tokenizer.json")
+            )
+            assertNotNull("Expected OnnxTypingLanguageModel to load cleanly on Pixel", loadedLm)
+            assertTrue(
+                "Installed ONNX typing LM must load with exact 32k BPE merges (tokenizer.json)!",
+                loadedLm!!.hasExactBpeMerges
+            )
+            loadedLm
+        } else {
+            app.opendictate.android.core.NoOpTypingLanguageModel
+        }
+
+        try {
+            val engine = app.opendictate.android.core.AutocorrectEngine(frequency = freq, typingLM = lm)
+            // Screenshot 1 regression: "nehme" must NEVER suggest "nehm"!
+            val nehmeSug = engine.suggestions("nehme", previousWord = "ich", leftContext = "Das trifft sich gut, ich ")
+            val nehmeChips = listOfNotNull(nehmeSug.best, nehmeSug.second).map { it.lowercase() }
+            assertTrue("'nehme' must NEVER suggest colloquial 'nehm', got $nehmeChips", "nehm" !in nehmeChips)
+            assertTrue(!nehmeSug.replacesOnSpace)
+
+            // Colloquialisms accepted when deliberately typed; fast-typing slips expand on Space:
+            assertTrue(!engine.suggestions("nehm").replacesOnSpace)
+            assertEquals("nicht", engine.suggestions("nich").best)
+            assertTrue(engine.suggestions("nich").replacesOnSpace)
+            assertEquals("Abfahrt", engine.suggestions("abfahrt", previousWord = "Uhr").best)
+            assertTrue(engine.suggestions("abfahrt", previousWord = "Uhr").replacesOnSpace)
+
+            // Sentence-level next-word prediction on real Tensor G6 + ONNX LM + 210k 3-grams:
+            val nextSug = engine.suggestions(
+                word = "",
+                previousWord = "auch",
+                leftContext = "Das trifft sich gut, ich nehme mir auch ",
+                useNeuralLm = true
+            )
+            assertTrue(nextSug.isNextWordPrediction)
+            val nextOffered = listOfNotNull(nextSug.typed, nextSug.best, nextSug.second).map { it.lowercase() }
+            assertTrue("Expected 'frei' or 'zeit' in $nextOffered", nextOffered.any { it in setOf("frei", "zeit", "urlaub") })
+
+            // Both WhatsApp dictation screenshots fixed end-to-end with real neural LM + grammar rescorer:
+            val post = app.opendictate.android.core.DictationPostProcessor(frequency = freq, typingLM = lm)
+            assertEquals(
+                "Passt dir um 18 Uhr Abfahrt?",
+                post.refine("Passt ihr um 18 Uhr abfahrt?").text
+            )
+            assertEquals(
+                "Das trifft sich gut, ich nehme mir auch frei.",
+                post.refine("Das trifft sich gut, ich nehme mich auch frei.").text
+            )
+        } finally {
+            (lm as? AutoCloseable)?.close()
+        }
+    }
+
+    @Test
+    fun mediaDrawerMatchesExactKeyboardHeightAndGeneratesTransparent512WaStickers() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val catalog = app.opendictate.android.core.EmojiCatalog.openBundledAsset(ctx.assets).use {
+            app.opendictate.android.core.EmojiCatalog.parseCldrGzip(it)
+        }
+        assertTrue("Expected >= 1,800 base emojis in APK asset", catalog.allEntries.size >= 1_800)
+        assertTrue("🙄" in catalog.search("augenrollen"))
+        assertTrue("🥨" in catalog.search("brezel"))
+
+        val stickerDir = java.io.File(ctx.cacheDir, "e2e_test_stickers").apply { deleteRecursively() }
+        val store = app.opendictate.android.core.LocalStickerStore(stickerDir)
+        val builtins = store.loadBuiltinStickers()
+        assertEquals(20, builtins.size)
+        val sample = builtins.first()
+        assertTrue("Sticker WebP must exist and stay < 98 KB for WhatsApp", sample.file.length() in 256..98_000)
+        val decoded = android.graphics.BitmapFactory.decodeFile(sample.file.absolutePath)
+        assertNotNull(decoded)
+        assertEquals(512, decoded!!.width)
+        assertEquals(512, decoded.height)
+        assertTrue("WhatsApp wasticker WebP must retain alpha transparency", decoded.hasAlpha())
+        decoded.recycle()
+
+        // Verify zero height jump between QWERTZ plane and MediaDrawerController:
+        val plane = createMeasuredPlane(widthPx = 1080, showNumberRow = false)
+        val expectedH = plane.measuredHeight
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
+        var drawerH = -1
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val drawer = app.opendictate.android.ime.MediaDrawerController(
+                    context = ctx,
+                    scope = scope,
+                    prefs = KeyboardPreferences(ctx),
+                    stickerStore = store,
+                    gifClient = app.opendictate.android.core.GifSearchClient(java.io.File(ctx.cacheDir, "e2e_gifs")),
+                    onHaptic = {},
+                    onPickEmoji = {},
+                    onSaveStickyVariant = { _, _ -> },
+                    onPickSticker = {},
+                    onDeleteCustomSticker = {},
+                    onPickGifFile = { _, _ -> },
+                    onOpenPhotoStickerImport = {},
+                    onToggleSearchInput = {},
+                    onClearSearchQuery = {},
+                    onSetSearchQuery = {},
+                    onBackToKeyboard = {},
+                    onBackspaceChar = {},
+                    onBackspaceWord = {}
+                )
+                drawer.bindState(
+                    keyboardPlane = plane,
+                    targetHeightPx = expectedH,
+                    categories = catalog.categories,
+                    recents = listOf("🥳", "🍻"),
+                    stickyVariants = emptyMap(),
+                    isSearchActive = false,
+                    query = ""
+                )
+                val wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+                val hSpec = View.MeasureSpec.makeMeasureSpec(expectedH, View.MeasureSpec.EXACTLY)
+                drawer.rootView.measure(wSpec, hSpec)
+                drawerH = drawer.rootView.measuredHeight
+            }
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            stickerDir.deleteRecursively()
+        }
+        assertEquals("Media drawer height must match KeyboardPlaneView exactly (0 px jump)", expectedH, drawerH)
     }
 
     private open class StubListener : KeyboardPlaneView.Listener {

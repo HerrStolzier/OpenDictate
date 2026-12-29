@@ -5,11 +5,33 @@ plugins {
 
 val generatedAssetsDir = layout.buildDirectory.dir("generated/opendictateAssets")
 
+val compileOddictLexicon by tasks.registering(Exec::class) {
+    val scriptFile = rootProject.file("../scripts/build_dach_lexicon_v3.py")
+    val tsvGzFile = rootProject.file("../ios/Keyboard/dach-lexicon-v3.tsv.gz")
+    val outFile = generatedAssetsDir.map { it.file("dach-v3.oddict") }
+    inputs.file(scriptFile)
+    inputs.file(tsvGzFile)
+    outputs.file(outFile)
+    doFirst {
+        outFile.get().asFile.parentFile.mkdirs()
+    }
+    commandLine(
+        "python3",
+        scriptFile.absolutePath,
+        "--tsv-gz",
+        tsvGzFile.absolutePath,
+        "--compile-oddict",
+        outFile.get().asFile.absolutePath
+    )
+}
+
 val copySharedAssets by tasks.registering(Copy::class) {
+    dependsOn(compileOddictLexicon)
     from(rootProject.file("../ios/Keyboard/wortschatz-de.txt"))
     from(rootProject.file("../ios/Keyboard/wortschatz-de-pairs.txt"))
     from(rootProject.file("../ios/Keyboard/dach-alltag.txt"))
     from(rootProject.file("../ios/Keyboard/emoji.txt"))
+    from(rootProject.file("../ios/Keyboard/emoji-cldr-de.tsv.gz"))
     from(rootProject.file("../fixtures/local-models/manifest.json")) {
         rename { "local-models-manifest.json" }
     }
@@ -65,6 +87,7 @@ tasks.named("preBuild") {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.autofill:autofill:1.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
