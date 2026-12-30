@@ -68,3 +68,32 @@ Everything else, from the settings to your own server and what happens to a
 failed recording, is in [the details](docs/mac-details.md). How your audio and
 text travel is in [PRIVACY.md](PRIVACY.md). Found a security problem? Please
 report it privately as described in [SECURITY.md](SECURITY.md) (German).
+
+## Using your own server
+
+With a speech model on your own computer, dictation is free and your audio
+stays with you. The Mac beta (from Build 12) and the Linux beta can both do this.
+[Step-by-step guide](docs/lokales-modell.md) (German) ·
+[Mac settings](docs/mac-details.md#using-your-own-server)
+
+## Build it yourself
+
+With Swift 6 on macOS:
+
+```bash
+./scripts/build-app.sh
+open .build/OpenDictate.app
+```
+
+A local build is not signed and notarized like the beta; see
+[development workflows](docs/development.md) and
+[signing](docs/accessibility-signing.md) before you share one. Plans and
+checks live in [ROADMAP.md](ROADMAP.md) and [CHECKS.md](CHECKS.md) (mostly
+German).
+
+## License
+
+The code is under the [MIT License](LICENSE). The name, the logos, Blink and
+the app icons are not; see [TRADEMARKS.md](TRADEMARKS.md). The architecture was
+inspired by VoiceScribe; its notice is in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
