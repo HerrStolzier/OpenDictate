@@ -10,8 +10,10 @@
   directly to OpenAI with your own key.
 - A small open-source menu bar app for Macs with Apple silicon (macOS 14 or
   newer), plus a beta for [Linux with Hyprland](linux/README.md).
-- The beta is free; the finished app will later be a one-time purchase of a
-  few euros.
+- The source code is free and open source under the MIT license (you can build
+  it yourself anytime); pre-built signed and notarized app releases are free
+  during beta and may later be offered as a small one-time purchase to support
+  development.
 
 **[Download the Mac beta](https://github.com/HerrStolzier/OpenDictate/releases/tag/v0.1.0-beta.12)** ·
 [Install guide (German)](docs/release-plans/installationsanleitung.md) ·
@@ -66,32 +68,3 @@ Everything else, from the settings to your own server and what happens to a
 failed recording, is in [the details](docs/mac-details.md). How your audio and
 text travel is in [PRIVACY.md](PRIVACY.md). Found a security problem? Please
 report it privately as described in [SECURITY.md](SECURITY.md) (German).
-
-## Using your own server
-
-With a speech model on your own computer, dictation is free and your audio
-stays with you. The Mac beta (from Build 12) and the Linux beta can both do this.
-[Step-by-step guide](docs/lokales-modell.md) (German) ·
-[Mac settings](docs/mac-details.md#using-your-own-server)
-
-## Build it yourself
-
-With Swift 6 on macOS:
-
-```bash
-./scripts/build-app.sh
-open .build/OpenDictate.app
-```
-
-A local build is not signed and notarized like the beta; see
-[development workflows](docs/development.md) and
-[signing](docs/accessibility-signing.md) before you share one. Plans and
-checks live in [ROADMAP.md](ROADMAP.md) and [CHECKS.md](CHECKS.md) (mostly
-German).
-
-## License
-
-The code is under the [MIT License](LICENSE). The name, the logos, Blink and
-the app icons are not; see [TRADEMARKS.md](TRADEMARKS.md). The architecture was
-inspired by VoiceScribe; its notice is in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
