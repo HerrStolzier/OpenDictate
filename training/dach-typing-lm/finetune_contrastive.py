@@ -20,6 +20,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 from config import ModelConfig, ThermalGuard
 from contrastive_pairs import (
@@ -80,6 +84,18 @@ def assemble_training_pairs(
     return filter_against_eval_suite(raw_pairs, eval_clauses)
 
 
+def resolve_boundary_tokens(tokenizer) -> tuple[int, int]:
+    """Return (bos_id, eos_id), falling back to <|endoftext|> when <|bos|> is absent."""
+    eos_id = tokenizer.token_to_id("<|endoftext|>")
+    if eos_id is None:
+        raise ValueError("tokenizer must define <|endoftext|>")
+    bos_id = tokenizer.token_to_id("<|bos|>")
+    if bos_id is None:
+        # prepare_data.py uses <|endoftext|> as the document boundary token (no separate <|bos|>).
+        bos_id = eos_id
+    return int(bos_id), int(eos_id)
+
+
 def _clause_log_likelihood(model, token_ids: list[int], device) -> tuple["torch.Tensor", "torch.Tensor"]:
     """Return (sum_log_prob, mean_nll) for a single clause sequence."""
     import torch
@@ -128,10 +144,7 @@ def run_contrastive_training(
     model.train()
 
     tok = Tokenizer.from_file(str(tokenizer_path))
-    bos_id = tok.token_to_id("<|bos|>")
-    eos_id = tok.token_to_id("<|endoftext|>")
-    if bos_id is None or eos_id is None:
-        raise ValueError("tokenizer must define <|bos|> and <|endoftext|>")
+    bos_id, eos_id = resolve_boundary_tokens(tok)
 
     encoded_pairs: list[tuple[list[int], list[int]]] = []
     for pair in pairs:
