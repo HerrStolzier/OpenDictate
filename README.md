@@ -10,8 +10,10 @@
   directly to OpenAI with your own key.
 - A small open-source menu bar app for Macs with Apple silicon (macOS 14 or
   newer), plus a beta for [Linux with Hyprland](linux/README.md).
-- The beta is free; the finished app will later be a one-time purchase of a
-  few euros.
+- The source code is free and open source under the MIT license (you can build
+  it yourself anytime); pre-built signed and notarized app releases are free
+  during beta and may later be offered as a small one-time purchase to support
+  development.
 
 **[Download the Mac beta](https://github.com/HerrStolzier/OpenDictate/releases/tag/v0.1.0-beta.12)** ·
 [Install guide (German)](docs/release-plans/installationsanleitung.md) ·
