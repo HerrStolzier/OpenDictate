@@ -1,6 +1,6 @@
 # Belegter Stand je Plattform
 
-Stand: 13. Oktober 2026. Diese Datei hält je Plattform fest, was belegt ist,
+Stand: 2. Dezember 2026. Diese Datei hält je Plattform fest, was belegt ist,
 was offen ist und wo der letzte Nachweis liegt. Die nächsten Schritte stehen
 in der [ROADMAP](../ROADMAP.md), Produkt und Entscheidungen in
 [PROJECT.md](../PROJECT.md), Prüfwege in [CHECKS.md](../CHECKS.md). Die
@@ -168,7 +168,8 @@ veröffentlicht; für diesen Stand gibt es noch keinen Live-Nachweis.
   11. Oktober), flach in der Menüleiste oder aus; Menü mit
   „OpenDictate beenden“. Offline geprüft: Zuordnung der Fensterzustände,
   Wahl der Variante je Bildschirm, Aufnahmezeile mit Countdown, Menüreihenfolge,
-  Anzeige ohne Fokus (`DictationIndicatorTests`), Blink Pixel für Pixel gegen
+  Anzeige ohne Fokus (`DictationIndicatorTests`,
+  `DictationIndicatorSystemTests`), Blink Pixel für Pixel gegen
   die Web-Komponente des Designsystems (`BlinkConformanceTests`). Alle Varianten
   und Zustände wurden als Bilder gerendert (`--indicator-snapshots`) und
   angesehen.
@@ -280,6 +281,12 @@ veröffentlicht; für diesen Stand gibt es noch keinen Live-Nachweis.
   `OPENAI_API_KEY` mit Build-Hashes in der Zugriffsliste; er wird nur durch die
   App-Migration entfernt, nicht manuell.
 
+- Lesen fremder Textfelder (Grundlage für „Lernen aus Korrekturen“) ist
+  technisch möglich: Am 26. November 2026 las ein Wegwerf-Prüfprogramm mit
+  Bedienungshilfen-Erlaubnis Testtext aus TextEdit, Terminal und Chrome,
+  Passwortfelder blieben geschützt; Safari-Webfelder nicht gemessen. Die App
+  selbst liest nichts ([Bericht](machbarkeit-textfeld-lesen-mac-2026-11-26.md)).
+
 **Letzter Nachweis:** 12. Oktober 2026 (Build 12 aus `2d8d4ed` notarisiert, als Update installiert, Diktat über lokalen Server, als `v0.1.0-beta.12` veröffentlicht; [Nachweis](release-plans/evidence/2026-10-12-build12.md)).
 
 ## Windows
@@ -381,6 +388,74 @@ bestanden auf omarchy; Terminal, HTTP und Schlüsselbund dabei wie im
 
 ## iOS
 
+**Tastatur mit warmem Mikro (22. November, Zweig `claude/project-thread-xjcgl3`):**
+Simulator: Bau, Unit-Tests der App-Group-Brücke und der UI-Test
+`KeyboardUITests/testKeyboardScreens` (Tastatur hinzufügen, Vollen Zugriff
+erlauben, Tastatur hell und dunkel) bestanden. Am iPhone 15 (iOS 27, Debug-
+Build, App Group seit 22. November im Team angelegt) bestand
+`KeyboardUITests/testKeyboardDictatesIntoNotes`: Tastatur per UI-Test
+hinzugefügt, Voller Zugriff, Mikro warm in der App, in Notizen diktiert, der
+vom Mac gesprochene Satz „Heute teste ich die Tastatur“ stand ohne Umweg im
+Feld. Gemessen: 281 und 284 ms von „Fertig“ bis Text (zwei Läufe, kurzer Satz,
+Parakeet schon geladen), Tastatur 14 MB Speicher, kein Absturzbericht der
+Tastatur mehr (der erste Lauf fand einen Absturz beim Ausblenden, behoben).
+Das sagt nichts über die Erkennungsqualität. Ton anderer Apps bei warmem
+Mikro: Am 23. November war ein Video in einer anderen App kaum zu hören
+(Basti); seitdem lenkt die App den Ton von der Hörmuschel auf den Lautsprecher,
+Kopfhörer und Bluetooth bleiben. Offen: ob das am iPhone so klingt, Öffnen der App aus der Tastatur ohne warmes Mikro, langes
+Warmhalten im Hintergrund (15 und 60 Minuten), Kaltstart von Parakeet nach
+einer Installation.
+
+**Am iPhone 15 am 23. November bestanden** (UI-Tests, Debug-Build, iOS 27):
+alle neun Tests in `KeyboardUITests` (acht in einem Lauf, der Kurzbefehl-Test
+danach einzeln, nachdem er auf Spotlight umgestellt war), darunter der
+Kurzbefehl „Mikro warm halten“ aus Spotlight bei beendeter App (OpenDictate kam nicht nach vorn, die
+Dynamic Island zeigte das Mikro, das Diktat kam danach in Notizen an), Stopp in
+der Live-Aktivität während eines Tastatur-Diktats, Korrektur per Leertaste und
+Zurückholen per Löschen in Notizen, Punkt/Komma, Leertaste als Cursor,
+Löschtaste halten, Vorschläge und Emojis. Gemessen: 319 und 326 ms von „Fertig“
+bis Text, Tastatur 23 bis 26 MB (vorher 14 MB, jetzt mit Wörterbuch und
+Emojis). Der Start über Aktionstaste oder Rückseite selbst bleibt Bastis kurzer
+Blick.
+
+**Tippen (23. November):** Im Simulator bestanden: Vorschläge und Tippen auf
+einen Vorschlag (`testAutocorrectAndEmoji`), Emoji-Tafel, Punkt/Komma
+(`testPeriodKeyTapTypesPeriodAndHoldTypesComma`), Leertaste als Cursor
+(`testSpaceBarSlideMovesTheCursor`), Unit-Tests der Autokorrektur mit Apples
+deutschem Wörterbuch. Am iPhone bestanden (siehe oben). Offen: Kontaktnamen und
+Textersetzungen aus `UILexicon`, Schrittweite der Leertaste nach Gefühl. Seit 24. November ergänzt ein großgeschriebener Wortanfang am Satzbeginn
+auch klein geschriebene Wörter („Ab“ → „Aber“; Unit-Test mit Apples deutschem
+Wörterbuch im Simulator); am iPhone nicht geprüft.
+
+**Tippgefühl (Plan Fassung 4, 24. November):** Im Simulator bestanden:
+Lücken und Rand (`testTapsInGapsAndAtTheEdgeTypeTheNearestKey`), Leertaste
+halten (`testHoldingSpaceWithoutSlidingTypesASpace`), Feststelltaste
+auch am Feldanfang (`testShiftTwiceLocksCapitalsAtTheStart`), Tipps neben der
+Emoji-Leiste schreiben nichts (`testTapsBesideTheEmojiCategoryBarTypeNothing`),
+Emojis und alle übrigen `KeyboardUITests`; 5000 Kontaktnamen laden schnell und
+Tippfehler im ersten Buchstaben finden eigene Wörter (Unit-Tests). Am iPhone 15
+(24. November) dieselben elf `KeyboardUITests` bestanden; die Live-Diktate
+liefen dabei nicht. Von Hand am iPhone bestanden (Basti, 24. November): zwei
+Daumen mit Buchstabe plus Leertaste, Blase über der gehaltenen Taste, Rückseite
+dreimal tippen schaltet „Mikro warm“ ein und wieder aus.
+Ursache der toten Lücken war auch der völlig durchsichtige Hintergrund: iOS
+gibt einer Tastatur dort keine Berührungen. Am iPhone offen: Großschreibung nach Zeilenumbruch, Dauer je Tastendruck im
+Release-Build, Komma-Blase beim Halten der Punkt-Taste, und dass der
+Kurzbefehl „Mikro warm“ nach einem Routenwechsel im Hintergrund (Kopfhörer an
+oder ab) das Mikro neu startet statt es auszuschalten.
+
+**Tippen lernen (23. November):** Unit-Tests bestanden für das Tippmodell
+(Mitte erst ab 20 Treffern, höchstens 0,3 Taste, ungleich gestreute Tasten
+nehmen keiner anderen die Fläche), den Standard „an“ (seit 24. November, abschaltbar) und das
+Löschen. Nicht automatisch geprüft (nur im Tastatur-Ziel): dass bei Schalter
+aus nichts gespeichert wird, ein sofort gelöschter Tipp nicht zählt und ein
+Löschen in der App während offener Tastatur nicht überschrieben wird. Offen am
+iPhone: ob sich die verschobenen Trefferflächen nach ein paar Tagen besser
+anfühlen; ein Messverfahren dafür fehlt noch. Seit 24. November liegt das
+Modell in einer eigenen Datei, die als „nicht sichern“ markiert ist, außer bei
+„Gelerntes im Backup sichern“ (Standard aus); geprüft ist das Attribut im
+Simulator, nicht ein echtes Backup.
+
 **Belegt:** Der Offline-Tastatur-Prototyp aus `e416a3d` besteht Build,
 Installation und den synthetischen Safari-Textpfad auf einem frischen
 Simulator (29. September, [Nachweis](ios-keyboard-e2e-2026-09-29.md)) und auf
@@ -480,7 +555,7 @@ Barrierefreiheit, wann die Kurzbefehle-App vor der Ausgabe fragt (auch beim
 Tippen auf die Rückseite?), dreimal Tippen und der AssistiveTouch-Knopf am Gerät (Anleitung seit 30. Oktober). Das Tippen auf die Rückseite prüft Basti selbst; alles
 andere am Gerät laufen die UI-Tests.
 
-**Letzter Nachweis:** 14. Oktober 2026.
+**Letzter Nachweis:** 24. November 2026 (iPhone 15, 11 `KeyboardUITests` + Handtests; 22./23. November Live-Diktate in Notizen mit Parakeet in ~0,3 s; seit 30. November laufen die 103 Unit-Tests `OpenDictateiOSTests` und `swift format lint` über alle iOS-Ordner automatisch in CI, PR #230).
 
 ## Android
 

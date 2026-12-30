@@ -1,0 +1,196 @@
+[
+  {
+    "id": "dach-01",
+    "category": "zahlen_uhrzeit",
+    "source_language": "de",
+    "text": "Wir treffen uns morgen um 10:30 Uhr im Büro, weil die Besprechung 45 Minuten dauert.",
+    "firefox_onnx_int8": {
+      "en": "We'll meet tomorrow at 10:30 at the office because the meeting will take 45 minutes.",
+      "fr_pivot": "Nous nous retrouverons demain à 10h30 au bureau car la réunion prendra 45 minutes.",
+      "it_pivot": "Ci incontreremo domani alle 10:30 in ufficio perché la riunione richiederà 45 minuti."
+    }
+  },
+  {
+    "id": "dach-02",
+    "category": "komposita_zahlen",
+    "source_language": "de",
+    "text": "Für meine Einkommensteuererklärung fehlen noch 18 Belege über insgesamt 1.250 Euro.",
+    "firefox_onnx_int8": {
+      "en": "For my income tax return, 18 receipts for a total of 1,250 euros are still missing.",
+      "fr_pivot": "Pour ma déclaration de revenus, 18 reçus pour un total de 1.250 euros sont toujours manquants.",
+      "it_pivot": "Per la mia dichiarazione dei redditi mancano ancora 18 ricevute per un totale di 1.250 euro."
+    }
+  },
+  {
+    "id": "dach-03",
+    "category": "kommas_alltag",
+    "source_language": "de",
+    "text": "Wenn es heute Abend regnet, bleiben wir zu Hause und bestellen zwei Pizzen.",
+    "firefox_onnx_int8": {
+      "en": "If it rains tonight, we'll stay home and order two pizzas.",
+      "fr_pivot": "S'il pleut ce soir, on restera à la maison et on commandera deux pizzas.",
+      "it_pivot": "Se piove stasera, resteremo a casa e ordineremo due pizze."
+    }
+  },
+  {
+    "id": "dach-04",
+    "category": "zeitspanne",
+    "source_language": "de",
+    "text": "Das Wartungsfenster läuft am Freitag von 9 bis 11:15 Uhr.",
+    "firefox_onnx_int8": {
+      "en": "The maintenance window runs Friday from 9 a.m. to 11:15 a.m.",
+      "fr_pivot": "La fenêtre de maintenance s'étend vendredi de 9 h à 11 h 15.",
+      "it_pivot": "La finestra di manutenzione va venerdì dalle 9 alle 11:15."
+    }
+  },
+  {
+    "id": "dach-05",
+    "category": "prozent_komposita",
+    "source_language": "de",
+    "text": "Die Datenschutzgrundverordnung gilt hier zu 100 Prozent, ohne jede Ausnahme.",
+    "firefox_onnx_int8": {
+      "en": "The General Data Protection Regulation applies 100 percent here, without any exception.",
+      "fr_pivot": "Le règlement général sur la protection des données s’applique à 100% ici, sans aucune exception.",
+      "it_pivot": "Il regolamento generale sulla protezione dei dati si applica al 100 per cento qui, senza alcuna eccezione."
+    }
+  },
+  {
+    "id": "dach-06",
+    "category": "denglisch",
+    "source_language": "de",
+    "text": "Kannst du den Pull Request bitte kurz reviewen und danach auf Staging deployen?",
+    "firefox_onnx_int8": {
+      "en": "Can you please briefly review the pull request and then deploy it to Staging?",
+      "fr_pivot": "Pouvez-vous examiner brièvement la demande de tirage, puis la déployer dans Stage?",
+      "it_pivot": "Puoi rivedere brevemente la richiesta di pull e quindi distribuirla in Staging?"
+    }
+  },
+  {
+    "id": "dach-07",
+    "category": "denglisch",
+    "source_language": "de",
+    "text": "Im Daily Standup haben wir gemerkt, dass der Kubernetes-Cluster ein Update braucht.",
+    "firefox_onnx_int8": {
+      "en": "In the Daily Standup, we realized that the Kubernetes cluster needs an update.",
+      "fr_pivot": "Dans le Daily Standup, nous avons réalisé que le cluster Kubernetes a besoin d’une mise à jour.",
+      "it_pivot": "Nel Daily Standup, ci siamo resi conto che il cluster di Kubernetes ha bisogno di un aggiornamento."
+    }
+  },
+  {
+    "id": "dach-08",
+    "category": "denglisch",
+    "source_language": "de",
+    "text": "Schick mir den Link zum Merge Request einfach im Slack-Channel.",
+    "firefox_onnx_int8": {
+      "en": "Just send me the link to the merge request in the Slack channel.",
+      "fr_pivot": "Il suffit de m'envoyer le lien vers la demande de fusion dans le canal Slack.",
+      "it_pivot": "Basta inviarmi il link alla richiesta di fusione nel canale Slack."
+    }
+  },
+  {
+    "id": "dach-09",
+    "category": "denglisch",
+    "source_language": "de",
+    "text": "Das Feature ist auf dem Main-Branch gemergt, aber die Pipeline ist noch rot.",
+    "firefox_onnx_int8": {
+      "en": "The feature is merged on the Main branch, but the pipeline is still red.",
+      "fr_pivot": "La fonctionnalité est fusionnée sur la branche principale, mais le pipeline est toujours rouge.",
+      "it_pivot": "La caratteristica è fusa sul ramo principale, ma la pipeline è ancora rossa."
+    }
+  },
+  {
+    "id": "dach-10",
+    "category": "at",
+    "source_language": "de",
+    "text": "Im Jänner geht sich das leider nicht mehr aus, schauen wir lieber im Februar.",
+    "firefox_onnx_int8": {
+      "en": "Unfortunately, this will no longer turn out in January, we prefer to look in February.",
+      "fr_pivot": "Malheureusement, cela ne se produira plus en janvier, nous préférons regarder en février.",
+      "it_pivot": "Purtroppo questo non si rivelerà più a gennaio, preferiamo guardare a febbraio."
+    }
+  },
+  {
+    "id": "dach-11",
+    "category": "at",
+    "source_language": "de",
+    "text": "Ich hole noch schnell Marillen und Paradeiser vom Markt.",
+    "firefox_onnx_int8": {
+      "en": "I'll get apricots and paradeisers off the market.",
+      "fr_pivot": "Je vais chercher des abricots et des défileurs hors du marché.",
+      "it_pivot": "Tolgo al mercato alle albicocche e ai paracadutisti."
+    }
+  },
+  {
+    "id": "dach-12",
+    "category": "ch",
+    "source_language": "de",
+    "text": "Ich fahre heute mit dem Velo zum Bahnhof und kaufe dort ein Billett.",
+    "firefox_onnx_int8": {
+      "en": "Today I take a bike to the train station and buy a ticket there.",
+      "fr_pivot": "Aujourd'hui, je prends un vélo pour la gare et j'y achète un billet.",
+      "it_pivot": "Oggi prendo una bicicletta per la stazione ferroviaria e compro un biglietto lì."
+    }
+  },
+  {
+    "id": "dach-13",
+    "category": "ch",
+    "source_language": "de",
+    "text": "Bitte melden Sie allfällige Änderungen bis spätestens Freitagmittag.",
+    "firefox_onnx_int8": {
+      "en": "Please report any changes by Friday noon at the latest.",
+      "fr_pivot": "Veuillez signaler tout changement au plus tard vendredi midi.",
+      "it_pivot": "Si prega di segnalare eventuali modifiche entro venerdì mezzogiorno al più tardi."
+    }
+  },
+  {
+    "id": "dach-14",
+    "category": "register_du",
+    "source_language": "de",
+    "text": "Kannst du mir bitte kurz sagen, wann du heute Zeit hast?",
+    "firefox_onnx_int8": {
+      "en": "Can you please tell me when you have time today?",
+      "fr_pivot": "Pouvez-vous me dire quand vous avez le temps aujourd'hui ?",
+      "it_pivot": "Puoi dirmi per favore quando hai tempo oggi?"
+    }
+  },
+  {
+    "id": "dach-15",
+    "category": "register_sie",
+    "source_language": "de",
+    "text": "Können Sie mir bitte kurz mitteilen, wann Sie heute Zeit haben?",
+    "firefox_onnx_int8": {
+      "en": "Can you please tell me when you have time today?",
+      "fr_pivot": "Pouvez-vous me dire quand vous avez le temps aujourd'hui ?",
+      "it_pivot": "Puoi dirmi per favore quando hai tempo oggi?"
+    }
+  },
+  {
+    "id": "dach-16",
+    "category": "register_sie",
+    "source_language": "de",
+    "text": "Haben Sie die Unterlagen für unseren Termin am Donnerstag schon erhalten?",
+    "firefox_onnx_int8": {
+      "en": "Have you already received the documents for our appointment on Thursday?",
+      "fr_pivot": "Avez-vous déjà reçu les documents pour notre rendez-vous jeudi?",
+      "it_pivot": "Avete già ricevuto i documenti per il nostro appuntamento di giovedì?"
+    }
+  },
+  {
+    "id": "dach-17",
+    "category": "en_to_de",
+    "source_language": "en",
+    "text": "Could you please review the pull request before 3:30 pm and let me know if anything is missing?",
+    "firefox_onnx_int8": {
+      "de": "Könnten Sie bitte die Pull-Anfrage vor 3:30 Uhr überprüfen und mich wissen lassen, ob etwas fehlt?"
+    }
+  },
+  {
+    "id": "dach-18",
+    "category": "en_to_de",
+    "source_language": "en",
+    "text": "Your voice stays on your computer, and failed recordings are kept for up to 24 hours.",
+    "firefox_onnx_int8": {
+      "de": "Ihre Stimme bleibt auf Ihrem Computer, und ausgefallene Aufnahmen werden bis zu 24 Stunden lang aufbewahrt."
+    }
+  }
+]

@@ -30,6 +30,8 @@ struct DictationFlowTests {
         var translation = "translated text"
         var translationFails = false
         var translated: [(text: String, target: String)] = []
+        var streamingTranscript: String?
+        var streamingCancelled = 0
         var cleaned: [URL] = []
         var removed = 0
         let original = URL(fileURLWithPath: "/test/original.m4a")
@@ -81,7 +83,9 @@ struct DictationFlowTests {
                         self.translated.append((text, target))
                         if self.translationFails { throw URLError(.timedOut) }
                         return self.translation
-                    }
+                    },
+                    consumeStreamingTranscript: { self.streamingTranscript },
+                    cancelStreaming: { self.streamingCancelled += 1 }
                 ))
         }
         var payload: FailedRecordingStore.RetryPayload {
@@ -119,6 +123,36 @@ struct DictationFlowTests {
         await h.flow.task?.value
         #expect(h.translated.isEmpty)
         #expect(h.pastedText == h.text)
+    }
+
+    @Test(arguments: [
+        ("Treffen um zehn Uhr dreißig", "Treffen um 10:30 Uhr"),
+        ("Ich habe zwei Katzen", "Ich habe zwei Katzen"),
+        ("Wir waren fünfundzwanzig Leute", "Wir waren 25 Leute"),
+        ("See you at ten thirty", "See you at ten thirty")
+    ])
+    func deliveredTextWritesGermanTimesAndNumbersAsDigits(spoken: String, delivered: String) async throws {
+        let h = Harness()
+        h.text = spoken
+        _ = try h.flow.start()
+        _ = h.flow.stop()
+        await h.flow.task?.value
+        #expect(h.copiedTexts == [delivered] && h.pastedText == delivered)
+    }
+
+    @Test(arguments: [false, true])
+    func translationReceivesTheDigitsOnDictationAndRetry(isRetry: Bool) async throws {
+        let h = Harness()
+        h.target = "en"
+        h.text = "Wir kommen um acht Uhr"
+        if isRetry {
+            #expect(h.flow.retry(h.payload))
+        } else {
+            _ = try h.flow.start()
+            _ = h.flow.stop()
+        }
+        await h.flow.task?.value
+        #expect(h.translated.map(\.text) == ["Wir kommen um 8 Uhr"])
     }
 
     @Test(arguments: [true, false])
@@ -460,6 +494,40 @@ struct DictationFlowTests {
         #expect(h.kept.isEmpty)
         #expect(Set(h.cleaned) == Set([h.original, h.trimmed]))
         #expect(h.flow.state == .idle)
+    }
+
+    @Test func streamingTranscriptSkipsUploadAndPreservesOriginalOnFailure() async throws {
+        let h = Harness()
+        h.streamingTranscript = "Live erkannter Text."
+        _ = try h.flow.start()
+        _ = h.flow.stop()
+        await h.flow.task?.value
+        #expect(h.uploads == 0)
+        #expect(h.copiedTexts == ["Live erkannter Text."])
+        #expect(h.kept.isEmpty)
+        #expect(h.cleaned == [h.original])
+
+        // If downstream translation fails, the full original recording is still kept for recovery.
+        let failing = Harness()
+        failing.streamingTranscript = "Live erkannter Text."
+        failing.target = "en"
+        failing.translationFails = true
+        _ = try failing.flow.start()
+        _ = failing.flow.stop()
+        await failing.flow.task?.value
+        #expect(failing.uploads == 0)
+        #expect(failing.kept == [failing.original])
+    }
+
+    @Test func streamingNilFallsBackToStandardFullRecordingUpload() async throws {
+        let h = Harness()
+        h.streamingTranscript = nil
+        h.text = "Vollaufnahme."
+        _ = try h.flow.start()
+        _ = h.flow.stop()
+        await h.flow.task?.value
+        #expect(h.uploads == 1)
+        #expect(h.copiedTexts == ["Vollaufnahme."])
     }
 
 }

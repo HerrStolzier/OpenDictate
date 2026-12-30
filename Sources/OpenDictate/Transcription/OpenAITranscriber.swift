@@ -92,7 +92,75 @@ struct OpenAITranscriber: Sendable {
 
     func transcribe(audioURL: URL, options: TranscriptionOptions? = nil) async throws -> String {
         try Task.checkCancellation()
-        return try await transcribe(audioData: Data(contentsOf: audioURL), options: options)
+        let resolved = try options ?? .current()
+        if resolved.endpoint.isLoopback,
+            let chunked = await transcribeLocalServerInPauseChunks(audioURL: audioURL, options: resolved)
+        {
+            return chunked
+        }
+        return try await transcribe(audioData: Data(contentsOf: audioURL), options: resolved)
+    }
+
+    /// Splits long recordings (>18 s) at natural pauses when sending to a local
+    /// desktop server so up to two chunks transcribe concurrently while keeping
+    /// the original file untouched. Falls back to `nil` on any chunk error.
+    private func transcribeLocalServerInPauseChunks(
+        audioURL: URL,
+        options: TranscriptionOptions
+    ) async -> String? {
+        guard let plan = AudioPreprocessor.planPauseChunks(audioURL: audioURL), plan.spans.count >= 2 else {
+            return nil
+        }
+        var exported: [(index: Int, url: URL)] = []
+        defer {
+            for item in exported {
+                try? FileManager.default.removeItem(at: item.url)
+            }
+        }
+        do {
+            for span in plan.spans {
+                try Task.checkCancellation()
+                let start = Double(span.startSample) / plan.sampleRate
+                let duration = Double(span.sampleCount) / plan.sampleRate
+                guard duration >= 0.25 else { continue }
+                let chunkURL = try await AudioPreprocessor.exportTrimmedAudio(
+                    from: audioURL, start: start, duration: duration)
+                exported.append((span.index, chunkURL))
+            }
+            guard exported.count >= 2 else { return nil }
+
+            let maxConcurrent = 2
+            var results: [Int: String] = [:]
+            try await withThrowingTaskGroup(of: (Int, String).self) { group in
+                var nextIndex = 0
+                while nextIndex < min(maxConcurrent, exported.count) {
+                    let item = exported[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let text = try await self.transcribe(audioData: Data(contentsOf: item.url), options: options)
+                        return (item.index, text)
+                    }
+                }
+                while let (idx, text) = try await group.next() {
+                    results[idx] = text
+                    if nextIndex < exported.count {
+                        let item = exported[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            let text = try await self.transcribe(
+                                audioData: Data(contentsOf: item.url), options: options)
+                            return (item.index, text)
+                        }
+                    }
+                }
+            }
+            let ordered = exported.compactMap { results[$0.index] }
+            guard ordered.count == exported.count else { return nil }
+            let joined = ChunkedTranscriptAssembler.join(ordered)
+            return joined.isEmpty ? nil : joined
+        } catch {
+            return nil
+        }
     }
 
     func transcribe(audioData: Data, options: TranscriptionOptions? = nil) async throws -> String {

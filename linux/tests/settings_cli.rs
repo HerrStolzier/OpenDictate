@@ -26,6 +26,9 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_opendictate"));
         command
             .env("XDG_CONFIG_HOME", &self.0)
+            .env("XDG_DATA_HOME", self.0.join("data"))
+            .env("XDG_STATE_HOME", self.0.join("state"))
+            .env("XDG_RUNTIME_DIR", self.0.join("run"))
             .env("LC_ALL", locale)
             .env_remove("OPENAI_BASE_URL");
         command
@@ -267,4 +270,123 @@ fn setup_reports_manual_work_and_persists_only_installed_bindings() {
             }
         }
     }
+}
+
+#[test]
+fn local_setup_needs_no_api_key_and_model_status_works() {
+    let fixture = Fixture::new();
+    fixture.stub("secret-tool", "printf 'fixture-present'");
+    fixture.stub("hyprctl", "[ \"$1\" = binds ] && printf '[]'");
+
+    // Pick 1 (local on this computer), decline speech download ('n'), decline translation ('n'),
+    // pick 1 (tap), pick 1 (super-d).
+    let output = fixture.setup("1\nn\nn\n1\n1\n");
+    assert!(output.contains("On this computer"), "{output}");
+    assert!(
+        output.contains("opendictate model download speech"),
+        "{output}"
+    );
+    assert!(!output.contains("Paste the API key"), "{output}");
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.0.join("opendictate/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["service"], "local");
+
+    let show_de = fixture.run(&["settings", "show"], "de_DE.UTF-8", None);
+    assert!(
+        show_de.contains("Dienst: Auf diesem Rechner")
+            && show_de.contains("model=parakeet-tdt-0.6b-v3-int8")
+            && show_de.contains("server=local"),
+        "{show_de}"
+    );
+
+    let status_de = fixture.run(&["model", "status"], "de_DE.UTF-8", None);
+    assert!(
+        status_de.contains("CC-BY-4.0") && status_de.contains("MPL-2.0"),
+        "{status_de}"
+    );
+}
+
+#[test]
+fn local_service_ignores_openai_base_url_in_report_and_settings() {
+    let fixture = Fixture::new();
+    fixture.run(&["settings", "service", "local"], "C", None);
+
+    let report_bad_env = fixture.run(
+        &["report", "--print"],
+        "C",
+        Some("http://192.168.1.5:11434/v1"),
+    );
+    assert!(
+        report_bad_env.contains("custom_server%3Dno") && report_bad_env.contains("model%3Dlocal"),
+        "{report_bad_env}"
+    );
+    fixture.run(
+        &["settings", "model", "gpt-4o-mini-transcribe"],
+        "C",
+        Some("http://192.168.1.5:11434/v1"),
+    );
+
+    let report_loopback_env = fixture.run(
+        &["report", "--print"],
+        "C",
+        Some("http://127.0.0.1:9090/v1"),
+    );
+    assert!(
+        report_loopback_env.contains("custom_server%3Dno")
+            && report_loopback_env.contains("model%3Dlocal"),
+        "{report_loopback_env}"
+    );
+
+    fixture.run(
+        &["settings", "server", "https://first.invalid/v1"],
+        "C",
+        None,
+    );
+    fixture.run(&["settings", "service", "local"], "C", None);
+    let out = fixture.run(
+        &["settings", "server", "http://127.0.0.1:9090/v1"],
+        "C",
+        Some("http://127.0.0.1:9090/v1"),
+    );
+    assert!(out.contains("Service: On this computer"), "{out}");
+    assert!(out.contains("The stored address is not active."), "{out}");
+}
+
+#[test]
+fn model_download_detects_corrupted_files_with_matching_byte_lengths() {
+    let fixture = Fixture::new();
+    let models = fixture.0.join("data/opendictate/models");
+    let rt_dir = models.join("runtime");
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::write(rt_dir.join("libonnxruntime.so.1.32.0"), b"\x7fELFstub").unwrap();
+
+    let pair_dir = models.join("translation/de-en");
+    fs::create_dir_all(&pair_dir).unwrap();
+    for (name, bytes) in [
+        ("encoder_model.int8.onnx", 23_135_744_u64),
+        ("decoder_model_merged.int8.onnx", 33_146_026),
+        ("source.tsv", 942_592),
+        ("vocab.json", 624_588),
+        ("target_vocab.json", 624_604),
+    ] {
+        fs::File::create(pair_dir.join(name))
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+    }
+
+    let output = fixture
+        .command("C")
+        .args(["model", "download", "de-en"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("Confirmation requires a terminal"),
+        "corrupted de-en files were accepted as installed: status={:?} stdout={stdout:?} stderr={stderr:?}",
+        output.status.code()
+    );
 }

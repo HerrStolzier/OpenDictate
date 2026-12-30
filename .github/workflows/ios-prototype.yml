@@ -21,10 +21,10 @@ jobs:
   simulator-build:
     # The iPhone app uses iOS 26 APIs, which need the Xcode 26 SDK.
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the iPhone app
+      - name: Build and test the iPhone app
         run: bash scripts/ci/check-ios-prototype.sh

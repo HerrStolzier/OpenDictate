@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Papier (light) colors from design/tokens.json: signal stays green (#2D6A0C). -->
+<resources>
+    <color name="od_bg">#EDEEE9</color>
+    <color name="od_surface">#FFFFFF</color>
+    <color name="od_surface_sunken">#E2E4DD</color>
+    <color name="od_line">#C9CCC3</color>
+    <color name="od_edge">#7A7E80</color>
+    <color name="od_ink">#14161A</color>
+    <color name="od_ink_muted">#585D63</color>
+    <color name="od_signal">#2D6A0C</color>
+    <color name="od_on_signal">#FFFFFF</color>
+    <color name="od_rec">#B52A1A</color>
+</resources>

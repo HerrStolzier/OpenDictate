@@ -24,6 +24,8 @@ selbst (siehe Grenzen).
   (`StopDictationIntent`, läuft im App-Prozess), Texte englisch/deutsch,
   Farben, Schriften und Blink im Designsystem.
 - `Widgets/`: Live-Aktivität auf dem Sperrbildschirm und in der Dynamic Island.
+- `Keyboard/`: die Tastatur-Erweiterung ([Tastatur](#tastatur));
+  `KeyboardShared/` die App-Group-Brücke, in App und Tastatur.
 - `UITests/`: UI-Tests für Simulator und iPhone (Ziel `OpenDictateiOSUITests`).
 - `UnitTests/`: Unit-Tests für gesicherte Aufnahmen, Einstellungen und
   Anfragen, nur im Simulator (Ziel `OpenDictateiOSTests`).
@@ -135,7 +137,7 @@ xcodebuild \
   -destination 'generic/platform=iOS Simulator' \
   CODE_SIGNING_ALLOWED=NO \
   build
-swift format lint --strict --configuration .swift-format --recursive ios/App ios/Shared ios/Widgets ios/UITests ios/UnitTests
+swift format lint --strict --configuration .swift-format --recursive ios/App ios/Shared ios/Widgets ios/Keyboard ios/KeyboardShared ios/UITests ios/UnitTests
 ```
 
 `UITests/` (Ziel `OpenDictateiOSUITests`) tippt die App durch und hängt
@@ -149,8 +151,8 @@ den App-Eintrag in App Store Connect. Hochladen nur mit Bastis Go.
 
 ## Grenzen der ersten Beta
 
-- Ziffern für Uhrzeiten und Zahlen gibt es bisher nur auf dem iPhone und nur
-  für Deutsch. „Halb elf“, „Viertel nach zehn“ und Ordnungszahlen bleiben
+- Ziffern für Uhrzeiten und Zahlen gibt es auf dem iPhone und ab der nächsten
+  Mac-Beta in der Mac-App, nicht unter Linux und Windows, und nur für Deutsch. „Halb elf“, „Viertel nach zehn“ und Ordnungszahlen bleiben
   Wörter. Folgt der Zahl nach „Uhr“ direkt ein großgeschriebenes Wort (etwa
   ein Nomen oder Name), gilt sie als Anzahl:
   „um zehn Uhr dreißig Leute“ wird „um 10 Uhr 30 Leute“, nicht 10:30 Uhr. Am
@@ -195,6 +197,129 @@ den App-Eintrag in App Store Connect. Hochladen nur mit Bastis Go.
   vertraust. Dazu braucht er die iOS-Freigabe
   „Lokales Netzwerk“, die die App beim Öffnen anfragt; aus dem Hintergrund
   fragt iOS nicht (am Gerät noch nicht gesehen).
+
+## Tastatur
+
+Seit 22. November 2026 (Bastis Entscheidung, nach dem Vorbild von
+[Hex](https://github.com/anomalyco/hex), MIT, Hinweis in
+[Keyboard/THIRD_PARTY_NOTICES.md](Keyboard/THIRD_PARTY_NOTICES.md)):
+Die Erweiterung `OpenDictateKeyboard` (Bundle-ID
+`app.opendictate.ios.keyboard`) ist eine einfache QWERTZ-Tastatur mit
+Diktiertaste. Tippen geht ohne „Vollen Zugriff“. Zum Diktieren braucht sie
+ihn, weil sie nur dann über die App Group `group.app.opendictate.ios` mit der
+App sprechen darf.
+
+1. Einmal: Einstellungen → Allgemein → Tastatur → Tastaturen → Tastatur
+   hinzufügen → OpenDictate, dann OpenDictate antippen und „Vollen Zugriff
+   erlauben“. Dazu Parakeet in den App-Einstellungen laden.
+2. „Mikro warm halten“ in der App (Karte „Tastatur“) hält das Mikrofon offen,
+   so lange wie unter Einstellungen → Tastatur eingestellt: Aus (ein Diktat,
+   höchstens zwei Minuten Warten), 5, 15 (Standard) oder 60 Minuten nach dem
+   letzten Diktat. iOS zeigt solange den orangen Punkt. Zwischen den Diktaten
+   verwirft die App die Mikrofon-Daten. Ton anderer Apps läuft dabei über den
+   Lautsprecher weiter, nicht über die Hörmuschel; Kopfhörer bleiben.
+3. In einem Textfeld die Diktiertaste tippen: Die App nimmt auf, die Taste
+   zeigt „Fertig“. „Fertig“ tippen: Parakeet schreibt den Text auf dem
+   iPhone, danach wie beim App-Diktat Zahlen und Uhrzeiten als Ziffern und,
+   wenn eingestellt, Apples Übersetzung auf dem iPhone. Die Tastatur setzt
+   den Text ins Feld, in dem das Diktat begann. In jedem anderen Feld, und wenn
+   iOS das Feld nach einem App-Wechsel neu benennt, bietet sie ihn oben als
+   „⤵︎ Text …“ an; erst ein Tipp setzt ihn ein, und die Aufnahme bleibt bis
+   dahin gesichert.
+4. Ist das Mikro nicht warm, öffnet die Diktiertaste die App, die es
+   anschaltet; zurück per Wischen, dann nochmal tippen. Ohne die App zu
+   öffnen geht es mit dem Kurzbefehl „Mikro warm halten“ (Aktion der App,
+   etwa auf der Aktionstaste oder dreimal Tippen auf die Rückseite); er
+   nimmt wie „Diktieren“ im Hintergrund auf und zeigt dafür die
+   Live-Aktivität „Mikro warm“ mit Stopp-Taste. Nochmal ausführen schaltet
+   das Mikro wieder aus. Für die Rückseite legt man einmal einen eigenen
+   Kurzbefehl mit dieser Aktion an, mit „Beim Ausführen öffnen“ aus.
+
+Die Punkt-Taste liegt links neben der Leertaste; gedrückt halten setzt ein
+Komma, die Blase über der Taste zeigt dann das Komma. Leertaste halten und
+seitlich ziehen bewegt den Cursor Zeichen für Zeichen; halten ohne Ziehen gibt
+ein Leerzeichen. Löschtaste halten löscht weiter, ein Zeichen pro
+Zehntelsekunde. Umschalten zweimal kurz nacheinander hält die Großbuchstaben
+fest (⇪), einmal löst es; nach einem Zeilenumbruch beginnt ein Satz groß.
+
+Tippgefühl (seit 24. November, nach dem Vorbild von Hex): Jede Stelle unter
+der oberen Zeile trifft eine Taste; Lücken gehen an die nächste Taste, der
+Rand an die äußere. Die Diktiertaste reagiert nur auf ihre sichtbare Fläche.
+Über der gehaltenen Taste zeigt eine Blase den Buchstaben; gleitet der Finger,
+folgt die Taste ihm. Mit zwei Daumen zählt die Reihenfolge des Aufsetzens:
+setzt ein Finger auf, auch auf Leertaste oder Umschalten, wird der noch
+gehaltene Buchstabe sofort geschrieben. Die Statuszeile oben schreibt nichts.
+Die Vorschläge rechnet die Tastatur erst nach dem Buchstaben.
+
+Autokorrektur (Deutsch): Über den Tasten stehen beim Tippen bis zu drei
+Vorschläge: links das Wort wie getippt (Tippen behält es und merkt es sich),
+in der Mitte der beste Vorschlag, rechts der zweite. Die Vorschläge kommen aus
+der Rechtschreibprüfung von iOS (`UITextChecker`), dazu Namen aus den Kontakten
+und Textersetzungen aus den iOS-Einstellungen (`UILexicon`). Vertipper auf eine
+Nachbartaste zählen weniger als andere Fehler. Ist der beste Vorschlag nah genug
+(hinterlegt), setzt ihn die Leertaste ein; Löschen direkt danach holt das
+getippte Wort zurück. Vorschläge, die viele Buchstaben entfernt sind, zeigt die
+Leiste nicht. Zwei bekannte Wörter ohne Leerzeichen dazwischen („undwas“) trennt
+die Leertaste wieder, wenn beide mindestens drei Buchstaben haben, das Ganze
+höchstens neun hat und klein beginnt; sonst steht die Trennung nur als
+Vorschlag da. Dazu kennt die Tastatur eine Häufigkeitsliste aus Wortschatz
+Leipzig (50.000 Wörter und 100.000 Wortpaare, CC BY, Quelle in
+`Keyboard/THIRD_PARTY_NOTICES.md`; gekürzt mit `scripts/wortschatz.py`): Bei
+gleich nahen Vorschlägen gewinnt der häufigere und der, der oft nach dem Wort
+davor steht; ein Vorschlag außerhalb der Liste zählt wie ein Tippfehler mehr
+(„sega“ bekommt nicht mehr „Sega“). Ein Wort, das Apples Wörterbuch kennt,
+ersetzt die Tastatur (außer für einen Großbuchstaben, siehe unten) nur, wenn
+es höchstens drei Buchstaben hat, in der Liste fehlt, nur eine Nachbartaste
+oder ein Umlaut danebenliegt und das Paar mit dem Wort davor in der Liste sehr
+oft vorkommt („das isr“ → „das ist“); sonst steht der Vorschlag nur da, denn
+der Liste fehlen auch echte Wörter („geil“). Bei einem bekannten Wort kommen
+Ergänzungen nach Häufigkeit, ohne Liste die kürzesten zuerst, und keine, die
+mehr als fünf Buchstaben länger sind, und keine verkürzten wie „ich's“. Abkürzungen in Großbuchstaben
+(„SEA“, „IV“) schlägt die Tastatur nur vor, wenn groß getippt wurde. Ein
+Wort, das die Liste nur groß und mindestens 100-mal kennt, schlägt sie klein
+getippt groß vor; die Leertaste schreibt es nur nach „ein“, „ne“, „kein“,
+„im“ und Ähnlichem groß („ne stunde“ → „ne Stunde“) oder wenn die Liste das
+Paar oft hat („der regel“), denn dieselben Buchstaben können ein Verb sein
+(„ich berichte“, „das regel ich“). Direkt nach einem angetippten Vorschlag rückt ein Satzzeichen
+(. , ? ! : ;) ans Wort, und das Leerzeichen kommt danach; nach einem Punkt
+beginnt das nächste Wort groß. Ein Wort in Groß- und Kleinschreibung zählt als
+ein Vorschlag, in der Schreibweise des getippten. Felder, die keine
+Autokorrektur wollen, sowie Adressen und Zahlenfelder bekommen keine. Die
+Prüfung ist austauschbar (`SpellChecking`).
+
+Tippen lernen (Einstellungen → Tastatur, Standard an, braucht Vollen
+Zugriff): Die Tastatur merkt sich bei jedem Buchstaben, wo auf der Taste er
+getroffen wurde (nur die Stelle, nie den Text); ein Tipp, den Löschen gleich
+zurücknimmt, zählt nicht. Ab 20 Treffern je Taste rückt ihre Trefferfläche um
+höchstens 0,3 Taste dorthin, wo du sie triffst, und ein Treffer nahe
+einer Nachbartaste macht die Autokorrektur zu dieser Taste wahrscheinlicher
+(nach dem Prinzip von Gboards „spatial model“). Gespeichert wird es in einer eigenen
+Datei in der App Group auf dem iPhone und nie gesendet. Sie ist vom
+Geräte-Backup ausgenommen, außer man schaltet „Gelerntes im Backup sichern“ ein
+(Standard aus; Bastis Entscheidung vom 24. November). „Gelerntes löschen“
+entfernt sie, auch wenn die Tastatur gerade offen ist.
+
+Emojis: Die Emoji-Taste neben „123“ öffnet eine Tafel mit „Zuletzt“ und den
+Unicode-Kategorien, so viele Reihen, wie bei etwa 46 pt passen (mindestens
+drei), oben bündig; die Leiste zeigt die Gruppe im Blick, ein gedrücktes Emoji
+leuchtet auf. Emojis und Emoji-Folgen, die das iOS nicht zeichnen kann, fehlen.
+
+Dieser Weg sendet nie etwas, auch wenn für das App-Diktat OpenAI oder ein
+eigener Server eingestellt ist. Eine Übersetzung über OpenAI fällt hier weg.
+Die Aufnahme bleibt wie eine fehlgeschlagene gesichert, bis die Tastatur den
+Text bestätigt hat. Während die Tastatur schreibt, startet kein App-Diktat
+und kein „Nochmal senden“; startet ein App-Diktat, endet das warme Mikro.
+
+Grenzen: Am iPhone 15 bestand am 22. November ein Diktat in Notizen per
+UI-Test (Text direkt im Feld, 0,3 s nach „Fertig“, Tastatur 14 MB); weitere
+offene Punkte in [remaining-acceptance](../docs/remaining-acceptance.md#ios).
+Das Öffnen der App aus der Tastatur nutzt
+denselben Umweg über die `UIApplication` der Erweiterung wie Hex; ob Apple
+das bei der Prüfung annimmt, ist offen. Kein Wischtippen, nur Deutsch;
+Umschalten nur einmal, nach Satzende von selbst. Autokorrektur, Leertaste als
+Cursor, Löschtaste halten, Emojis und der Kurzbefehl „Mikro warm halten“ sind
+am 23. November am iPhone 15 per UI-Test bestanden; ob Kontaktnamen ankommen,
+ist offen.
 
 ## Tastatur-Prototyp (September 2026, abgelöst)
 

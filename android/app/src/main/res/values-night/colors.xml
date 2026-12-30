@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Nacht (dark) colors from design/tokens.json: signal stays green (#B6FF4D). -->
+<resources>
+    <color name="od_bg">#0E1014</color>
+    <color name="od_surface">#1F242C</color>
+    <color name="od_surface_sunken">#12151A</color>
+    <color name="od_line">#394046</color>
+    <color name="od_edge">#6C746E</color>
+    <color name="od_ink">#E9EEE2</color>
+    <color name="od_ink_muted">#8F988A</color>
+    <color name="od_signal">#B6FF4D</color>
+    <color name="od_on_signal">#0E1014</color>
+    <color name="od_rec">#FF5D5D</color>
+</resources>

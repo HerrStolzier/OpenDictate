@@ -152,16 +152,18 @@ fn classify(success: bool, response: &str) -> Dispatch {
 
 fn lua_dispatcher(target: &TargetWindow) -> String {
     format!(
-        "hl.dsp.send_shortcut({{ mods = \"{}\", key = \"V\", window = \"address:{}\" }})",
+        "hl.dsp.send_shortcut({{ mods = \"{}\", key = \"{}\", window = \"address:{}\" }})",
         paste_modifiers(&target.class),
+        paste_key(&target.class),
         target.address
     )
 }
 
 fn legacy_argument(target: &TargetWindow) -> String {
     format!(
-        "{}, V, address:{}",
+        "{}, {}, address:{}",
         paste_modifiers(&target.class),
+        paste_key(&target.class),
         target.address
     )
 }
@@ -175,6 +177,17 @@ fn paste_modifiers(class: &str) -> &'static str {
         "CTRL SHIFT"
     } else {
         "CTRL"
+    }
+}
+
+/// XKB keysym matching the modifier state: shifted `V` with `CTRL SHIFT` for
+/// terminals, unshifted `v` with `CTRL` elsewhere (Electron/Chromium windows
+/// ignore uppercase `V` without `SHIFT`).
+fn paste_key(class: &str) -> &'static str {
+    if is_terminal(class) {
+        "V"
+    } else {
+        "v"
     }
 }
 
@@ -207,7 +220,7 @@ mod tests {
         );
         assert_eq!(
             legacy_argument(&target("chromium")),
-            "CTRL, V, address:0x5a1b2c"
+            "CTRL, v, address:0x5a1b2c"
         );
     }
 
@@ -216,6 +229,10 @@ mod tests {
         assert_eq!(
             lua_dispatcher(&target("com.mitchellh.ghostty")),
             r#"hl.dsp.send_shortcut({ mods = "CTRL SHIFT", key = "V", window = "address:0x5a1b2c" })"#
+        );
+        assert_eq!(
+            lua_dispatcher(&target("antigravity")),
+            r#"hl.dsp.send_shortcut({ mods = "CTRL", key = "v", window = "address:0x5a1b2c" })"#
         );
     }
 

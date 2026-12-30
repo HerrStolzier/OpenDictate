@@ -1,5 +1,18 @@
 # OpenDictate for Mac: the details
 
+**TL;DR**
+
+- While you dictate, a small indicator at the top of the screen shows what is
+  happening: **Hört zu**, **Schreibt**, **Eingefügt**, **Kopiert** or
+  **Hoppla**.
+- The text is pasted into the app you started in and also stays on the
+  clipboard. Take a quick look: the app cannot see whether it arrived.
+- Your API key stays in the macOS Keychain. A failed dictation is kept (the
+  five newest, up to 24 hours), and **Nochmal senden** tries again after
+  asking.
+- With OpenAI a dictation costs about 0.1 cent; with your own server on this
+  Mac it is free. The app never switches services on its own.
+
 The [README](../README.md) gets you to your first dictation. This page
 describes everything else about the macOS app: the indicator, every setting,
 what happens when something fails, your own server, and the permissions.
@@ -112,6 +125,12 @@ Changes apply to the next dictation, no restart needed.
   by tokens, not by minute. While your own server writes, its model is set
   under **Eigener Server** instead.
 - **Language** — Auto, German, or English. Auto lets the API detect it.
+- **Numbers** — from the next Mac beta (not in Build 12), always on, on the Mac itself. German times and numbers from 13
+  are written as digits ("zehn Uhr dreißig" becomes "10:30 Uhr",
+  "fünfundzwanzig" becomes "25"); numbers up to twelve stay words unless a time,
+  "Prozent", "Euro" or "Cent" follows. English text is unchanged; only German number words are matched.
+  This happens before translation, as on the iPhone, and again on a retry.
+  "Halb elf", "Viertel nach zehn" and ordinals stay words.
 - **Übersetzen** — off by default. With a target language (for example English),
   the transcript is translated by a text model (`gpt-5.4-mini` by default) and
   only the translation is copied and pasted. If the translation fails or comes

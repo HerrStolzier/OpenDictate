@@ -54,14 +54,18 @@ pub fn render(state: State, settings: &Settings) -> String {
         "Klick schaltet die Übersetzung um",
         "Click to switch the translation",
     );
-    let service = match settings.resolve_server() {
-        Ok((server, _)) if server.is_custom() => crate::tr!(
-            "Dienst: Eigener Server ({})",
-            "Service: Custom server ({})",
-            server.log_host()
-        ),
-        Ok(_) => crate::tr!("Dienst: OpenAI", "Service: OpenAI"),
-        Err(_) => crate::tr!("Dienst: Einrichtung prüfen", "Service: Check setup"),
+    let service = if settings.is_local() {
+        crate::tr!("Dienst: Auf diesem Rechner", "Service: On this computer")
+    } else {
+        match settings.resolve_server() {
+            Ok((server, _)) if server.is_custom() => crate::tr!(
+                "Dienst: Eigener Server ({})",
+                "Service: Custom server ({})",
+                server.log_host()
+            ),
+            Ok(_) => crate::tr!("Dienst: OpenAI", "Service: OpenAI"),
+            Err(_) => crate::tr!("Dienst: Einrichtung prüfen", "Service: Check setup"),
+        }
     };
     let tooltip = format!("OpenDictate \u{b7} {word}\n{translation}\n{service}\n{hint}");
     let mut classes = vec![state.as_str()];

@@ -261,6 +261,35 @@ pub fn record(
     Ok(receipt)
 }
 
+pub fn record_local(audio: &[u8], translated: bool) -> Result<Receipt, String> {
+    let wave = hound::WavReader::new(std::io::Cursor::new(audio)).map_err(|_| error())?;
+    if wave.spec().sample_rate == 0 {
+        return Err(error());
+    }
+    let now = now();
+    let entry = Entry {
+        request_id: crate::keyring::random_hex(16)?,
+        timestamp: now,
+        custom: true,
+        model: crate::model_store::manifest().speech.id.clone(),
+        audio_seconds: f64::from(wave.duration()) / f64::from(wave.spec().sample_rate),
+        translation: translated.then(|| Translation {
+            model: "firefox-translations-int8".to_string(),
+            input_tokens: None,
+            output_tokens: None,
+        }),
+    };
+    let path = crate::paths::state_dir()
+        .map_err(crate::path_error)?
+        .join("usage.json");
+    let receipt = Receipt {
+        path: path.clone(),
+        request_id: entry.request_id.clone(),
+    };
+    append(&path, entry, bounds(now))?;
+    Ok(receipt)
+}
+
 pub fn show(reset: bool) -> Result<(), String> {
     let path = crate::paths::state_dir()
         .map_err(crate::path_error)?

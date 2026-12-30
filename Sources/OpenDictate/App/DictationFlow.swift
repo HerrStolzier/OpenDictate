@@ -22,6 +22,12 @@ final class DictationFlow {
         /// Target language captured for this dictation; nil skips translation.
         var translationTarget: @MainActor () -> String? = { nil }
         var translate: @MainActor (String, String) async throws -> String = { text, _ in text }
+        /// Optional pre-transcribed live-chunk result collected while recording.
+        /// Returning nil falls back transparently to transcribing `original`.
+        var consumeStreamingTranscript: (@MainActor () async -> String?)? = nil
+        var cancelStreaming: (@MainActor () -> Void)? = nil
+        /// Optional local post-dictation check (homophones, capitalization, personal vocabulary).
+        var postCheck: @MainActor (String) async -> String = { $0 }
     }
 
     private let operations: Operations
@@ -98,6 +104,7 @@ final class DictationFlow {
     /// Cancellation keeps audio by default. Only an explicit discard action
     /// removes an active recording. A retry never silently deletes its source.
     func cancel(discardRecording: Bool = false) {
+        operations.cancelStreaming?()
         if state == .recording {
             state = .processing
             do {
@@ -151,13 +158,22 @@ final class DictationFlow {
             task = nil
         }
         do {
-            onStatus?("Wird vorbereitet …")
-            try Task.checkCancellation()
-            let prepared = try await operations.prepare(original)
-            preparedURL = prepared.url
-            try Task.checkCancellation()
-            onStatus?("Wird zu Text …")
-            let transcript = try await operations.transcribeFile(prepared.url)
+            let transcript: String
+            if let consumeStreaming = operations.consumeStreamingTranscript,
+                let streamed = await consumeStreaming(),
+                !streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                try Task.checkCancellation()
+                transcript = streamed
+            } else {
+                onStatus?("Wird vorbereitet …")
+                try Task.checkCancellation()
+                let prepared = try await operations.prepare(original)
+                preparedURL = prepared.url
+                try Task.checkCancellation()
+                onStatus?("Wird zu Text …")
+                transcript = try await operations.transcribeFile(prepared.url)
+            }
             try Task.checkCancellation()
             let text = try await translateIfRequested(transcript)
             try Task.checkCancellation()
@@ -191,11 +207,13 @@ final class DictationFlow {
         }
     }
 
-    /// Returns the transcript, or its translation when a target is set. A
+    /// Returns the transcript with German numbers as digits, or its translation
+    /// when a target is set. As on iOS, the digits come before translation. A
     /// failed or empty translation throws instead of falling back to the
     /// original text, so the caller keeps the audio for retry.
     private func translateIfRequested(_ transcript: String) async throws -> String {
-        let transcript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let written = SpokenNumbers.written(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
+        let transcript = await operations.postCheck(written)
         guard !transcript.isEmpty, let target = operations.translationTarget() else { return transcript }
         onStatus?("Wird übersetzt …")
         let translation = try await operations.translate(transcript, target)

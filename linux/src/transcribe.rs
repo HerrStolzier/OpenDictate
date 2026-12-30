@@ -1,4 +1,5 @@
 use std::io::Read;
+#[cfg(test)]
 use std::path::Path;
 use std::time::Duration;
 
@@ -46,6 +47,7 @@ impl Transcriber {
         }
     }
 
+    #[cfg(test)]
     pub fn transcribe(
         &self,
         audio_path: &Path,
@@ -137,12 +139,10 @@ fn multipart_body(boundary: &str, audio: &[u8], settings: &Settings) -> Vec<u8> 
         push_field(&mut body, boundary, field, language);
     }
     if !settings.vocabulary.is_empty() {
-        push_field(
-            &mut body,
-            boundary,
-            "prompt",
-            &settings.vocabulary.join(", "),
-        );
+        let terms = crate::spoken_numbers::prompt_terms(&settings.vocabulary);
+        if !terms.is_empty() {
+            push_field(&mut body, boundary, "prompt", &terms.join(", "));
+        }
     }
     body.extend_from_slice(format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"

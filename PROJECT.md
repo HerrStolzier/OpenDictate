@@ -5,15 +5,20 @@
 Gesprochenen Text per Tastenkombination aufnehmen, transkribieren, wahlweise
 in eine gewählte Zielsprache übersetzen und in der zuvor aktiven Anwendung
 verfügbar machen: immer über die Zwischenablage, wo belegt auch durch
-automatisches Einfügen. Zielgruppe (Entscheidung vom 2. Oktober 2026):
-technisch versierte Nutzer, die einen eigenen API-Schlüssel einrichten können.
+automatisches Einfügen. Primärer Zielmarkt (Entscheidung vom 2. Dezember 2026):
+deutschsprachige Nutzer im **DACH-Raum**; neuer Standardweg ist **rein lokal
+auf dem Gerät** (Spracherkennung und Übersetzung offline, ohne Konto und ohne
+API-Schlüssel). Bestehende OpenAI-/Eigener-Server-Wege in macOS und Linux
+bleiben vorerst unauffällig unter *Erweitert*, werden aber nicht mehr beworben
+oder ausgebaut.
 
 Verkaufsargumente (Hauptargument seit 12. Oktober 2026 ist das erste):
 
-- Kostenlos oder fast kostenlos, ohne Abo: Mit einem Modell auf dem eigenen
-  Rechner (eigener Server, Stufe 1) kostet ein Diktat nichts; am Mac seit der
-  Beta 12, unter Linux seit der ersten Beta. Ohne Terminal-Einrichtung erst mit
-  Stufe 2 (Modell in der App).
+- 100 % lokal und ohne Abo: Spracherkennung und Übersetzung laufen direkt auf
+  dem eigenen Gerät — ohne Cloud-Konto, ohne API-Schlüssel und ohne laufende
+  Kosten. Bisher am iPhone direkt in der App (Parakeet + Apple-Übersetzung) und
+  auf Mac/Linux über einen lokalen Server (Stufe 1); ohne Terminal-Einrichtung
+  auf allen Plattformen mit Stufe 2 (lokale Modelle direkt in der App).
 - Abrechnung pro gesprochener Minute statt Pauschale (belegt: 0,0045 $/min,
   rund 0,1 Cent bei einem typischen Diktat von rund 15 Sekunden, rund 18,5
   Stunden Sprache für den Preis einer 5-$-Monatspauschale). Die Zahlen stammen
@@ -27,7 +32,9 @@ Verkaufsargumente (Hauptargument seit 12. Oktober 2026 ist das erste):
   Abstürze der häufigste Grund, eine Diktier-App zu verlassen.
 - Treue Abschrift: OpenDictate formt Sätze nicht ungefragt um. Jede
   Veränderung des Textes (heute: die Übersetzung) ist bewusst eingeschaltet und
-  sichtbar.
+  sichtbar. Einzige Ausnahme seit dem 30. Oktober (iPhone), 22. November (Mac)
+  und 2. Dezember 2026 (Linux): Deutsche Uhrzeiten und Zahlen ab 13 werden als
+  Ziffern geschrieben, so wie man sie tippen würde.
 - Angestrebt bessere Transkriptionsqualität als das eingebaute Diktieren
   (noch ohne Vergleichsmessung).
 
@@ -68,13 +75,14 @@ Notiz vom 12. September 2026, die bisher außerhalb des Repositorys lag.
   Updates und Support, nicht eine künstlich gesperrte Funktion. Größere spätere
   Upgrades dürfen etwas kosten.
 - Die API-Kosten zahlt jeder Nutzer selbst beim Anbieter.
-- Verkauft wird erst nach einer Firmengründung. Bis dahin bleibt alles
-  kostenlos, auch die Betas.
-- Reihenfolge beim Verkauf: macOS, iOS, Windows, Linux, Android. Mit dem
-  Verkaufsstart der Mac-App wird OpenDictate angekündigt.
+- Reihenfolge vor dem Verkauf (Entscheidung vom 2. Dezember 2026): Erst echtes
+  Beta-Feedback fremder Nutzer einholen und prüfen, ob Nachfrage da ist. Erst
+  danach werden neuer Name, Markenanwalt, Firmengründung und Bezahlweg geklärt.
+  Bis dahin bleibt alles kostenlos, auch die Betas.
+- Reihenfolge beim Verkauf: macOS, iOS, Windows, Linux, Android.
 
-Nicht entschieden: Bezahlweg, Firma. Ein neuer Name wird gesucht
-(Entscheidung vom 16. Oktober 2026). Ein Abo ist nicht vorgesehen.
+Nicht entschieden: neuer Name, Bezahlweg, Firma (bewusst erst nach
+Beta-Feedback). Ein Abo ist nicht vorgesehen.
 
 ## Plattformen und belegter Umfang
 
@@ -93,27 +101,28 @@ Schritte in der [ROADMAP](ROADMAP.md).
   eigenem Server (auch lokales Modell ohne Schlüssel) und neuer Diktatanzeige ist
   seit dem 12. Oktober die öffentliche Beta `v0.1.0-beta.12`; er hat ein Diktat
   über einen lokalen whisper.cpp-Server bestanden
-  ([Nachweis](docs/release-plans/evidence/2026-10-12-build12.md)).
-  Einrichtung: [README](README.md).
+  ([Nachweis](docs/release-plans/evidence/2026-10-12-build12.md)). Auf `main`
+  liegen zusätzlich Dienst-Auswahl, lokale Übersetzung (ab macOS 26) und Zahlen
+  als Ziffern für den nächsten Build. Einrichtung: [README](README.md).
 - **Linux:** Rust-CLI für Hyprland (Arch/omarchy) mit Aufnahme, Keyring,
   Transkription, Übersetzung, Zwischenablage, Auto-Einfügen in das beim Start
   erfasste Fenster, Leistenanzeige und Hotkey; seit 11. Oktober auch eigener
   Server und geführte Einrichtung (`opendictate setup`, offline geprüft). Seit
   dem 7. Oktober 2026 im Alltag genutzt, seit 11. Oktober als Pre-Release
-  [`linux-v0.1.0-beta.1`](https://github.com/HerrStolzier/OpenDictate/releases/tag/linux-v0.1.0-beta.1) veröffentlicht. Einrichtung: [linux/README.de.md](linux/README.de.md).
+  [`linux-v0.1.0-beta.1`](https://github.com/HerrStolzier/OpenDictate/releases/tag/linux-v0.1.0-beta.1) veröffentlicht; auf `main` zusätzlich Vokabular, Verbrauchsanzeige und Diagnosebericht. Einrichtung: [linux/README.de.md](linux/README.de.md).
 - **Windows:** Beta-App unter [windows/](windows/README.md) seit dem
   11. Oktober 2026; seit dem 16. Oktober auf Bastis Windows-PC installiert:
-  Schutzprüfungen bestanden, Diktat mit beiden Kürzeln in Notepad eingefügt.
-  Paketierung und Signatur stehen aus; der Spielchat im Vollbild ist noch
-  offen, hält den Rest aber nicht auf.
-- **iOS:** Produktkonzept seit dem 11. Oktober 2026: Aufnahme im
-  Hintergrund, Ergebnis in die Zwischenablage, keine eigene Tastatur
-  ([Konzept](docs/ios-konzept.md)). Die Beta-App dazu liegt unter
-  [ios/](ios/README.md); sie läuft seit dem 12. Oktober auf Bastis iPhone
-  (Diktat im Hintergrund, Text über den Kurzbefehl in die Zwischenablage).
-  TestFlight ist offen.
-  Nächste Beta nach Mac und Linux, vor Windows.
-- **Android:** Kein Code.
+  Schutzprüfungen bestanden, Diktat mit beiden Kürzeln sowie Dienst-Wahl und
+  „Antippen“ in Notepad abgenommen. Paketierung und Signatur (Microsoft Store /
+  MSIX) stehen aus; der Spielchat im Vollbild ist noch offen, hält den Rest aber
+  nicht auf.
+- **iOS:** Beta-App unter [ios/](ios/README.md) mit Kurzbefehl/Aktionstaste/Rückseite
+  sowie seit dem 22. November eigener Tastatur (warmes Mikro, lokales Parakeet
+  direkt ins Textfeld in ~0,3 s, deutsche Autokorrektur mit 50k-Häufigkeitsliste
+  und lokalem „Tippen lernen“; [Tastatur](ios/README.md#tastatur)). Läuft auf
+  Bastis iPhone 15; TestFlight ist offen.
+- **Android:** Noch kein Code. Bleibt aktiver Parallel-Track und rückt seit dem
+  2. Dezember 2026 näher, weil Basti vom iPhone auf ein Android-Handy wechselt.
 - MIT-lizenzierter Quellcode. Nach erfolgreichen CI-Prüfungen sind zeitlich
   begrenzte, ad-hoc signierte [Entwicklungsarchive](docs/development.md#ci-development-archives)
   verfügbar; sie ersetzen keine Produktabnahme.
@@ -152,7 +161,8 @@ auch in der Windows- und der iPhone-App (dort noch nicht veröffentlicht)
   keine pauschale Supportzusage. Die Zwischenablage bleibt der verlustfreie
   manuelle Rückweg.
 - Keine ungefragte Nachbearbeitung: OpenDictate glättet, formatiert oder
-  kürzt nicht von selbst. Ein sichtbarer Schalter zum Glätten (Zeichensetzung,
+  kürzt nicht von selbst; Ausnahme sind deutsche Uhrzeiten und Zahlen als
+  Ziffern auf dem iPhone, dem Mac und unter Linux. Ein sichtbarer Schalter zum Glätten (Zeichensetzung,
   Füllwörter) ist seit dem 16. Oktober 2026 beschlossen, aber nicht gebaut;
   die treue Abschrift bleibt Standard.
 - Streaming und Echtzeit-Übersetzung sind gewünscht, nicht implementiert und
@@ -180,6 +190,25 @@ Preismodells und der Gaming-Ursprung verloren.
 
 | Datum | Entscheidung | Quelle |
 | --- | --- | --- |
+| 15. Dezember 2026 | **Umfassender Neuaufbau der Android-Tastatur (`android/`):** Statt weiterer Einzel-Patches werden Kern und Tastatur-Service sauber in getrennte Module neu aufgebaut — ohne Funktionsverlust: `InputFieldPolicy` trennt echte Passwort-/Adressfelder von normalen Such-, Browser- und WebView-Feldern (Vorschläge und Wisch-Tippen bleiben dort aktiv), `TextEditorSession` nutzt Androids Standard-Composing-Region (`setComposingText` + atomares `commitText`) statt anfälligem Löschen/Einfügen mit Ein-Tipp-Rückgängig, `WordFrequency` + `AutocorrectEngine` schalten auf exakte Präfix-Suche ohne 64er-Kappung (ab 1 Buchstaben), Tippfehler-Schnellindex, Filter gegen seltene 2–3-Zeichen-Zeitungsfragmente, Großschreibung eindeutiger Nomen, geringere Kosten für fehlende/doppelte Buchstaben und sicheres Mitlernen (erst nach 3 bewussten Nutzungen, nie für offensichtliche Tippfehler) um, `SwipeDecoder` + `KeyboardPlaneView` nutzen eine neue Pfad- und Kurven-Erkennung mit kontinuierlicher Spur ab Finger-Aufsetzen, Mehr-Finger-Schutz und Pfadlängen-Prüfung (für kurze Wörter und Schleifen wie `eine`/`test`), `SuggestionStripController` verhindert das Überschreiben der Vorschlagsleiste durch späte Autofill-Antworten, und Wörterbuch, Emojis sowie optionales Sprachmodell laden unabhängig parallel. | [OpenDictateImeService.kt](android/app/src/main/java/app/opendictate/android/ime/OpenDictateImeService.kt), [InputFieldPolicy.kt](android/app/src/main/java/app/opendictate/android/core/InputFieldPolicy.kt), [TextEditorSession.kt](android/app/src/main/java/app/opendictate/android/core/TextEditorSession.kt), [AutocorrectEngine.kt](android/app/src/main/java/app/opendictate/android/core/AutocorrectEngine.kt), [SwipeDecoder.kt](android/app/src/main/java/app/opendictate/android/core/SwipeDecoder.kt), [SuggestionStripController.kt](android/app/src/main/java/app/opendictate/android/ime/SuggestionStripController.kt); Bastis Auftrag vom 15. Dezember 2026 |
+| 12. Dezember 2026 | **Unzensierte DACH-Alltags-Autokorrektur (Umgangssprache, Apostroph-Abkürzungen, Slang, Kraftausdrücke) auf Android und iOS:** Beide Tastaturen korrigieren echte gesprochene und getippte Alltagssprache ohne Zensurfilter — inklusive Apostroph-Verkürzungen (`geht's`, `gibt's`, `hab's`, `don't`, `can't`), Umgangssprache, regionalen AT/CH-Begriffen, modernem Slang, Denglisch und Kraftausdrücken/Beleidigungen über das gemeinsame ergänzende Alltags-Wörterbuch (`ios/Keyboard/dach-alltag.txt`, MIT) zusätzlich zur Zeitungs-Wortliste, auf Android ergänzt durch direkte 1-Tippfehler-/Umlaut-Probes, deutsche Komposita-Erkennung und rein lokales automatisches Mitlernen nach zweimaligem Tippen (nie in Passwortfeldern). | [ios/Keyboard/dach-alltag.txt](ios/Keyboard/dach-alltag.txt), [Autocorrect.swift](ios/KeyboardShared/Autocorrect.swift), [AutocorrectEngine.kt](android/app/src/main/java/app/opendictate/android/core/AutocorrectEngine.kt); Bastis Rückmeldungen vom 12. Dezember 2026 |
+| 10. Dezember 2026 | **Android-Tastatur auf Voll-Ausbau (Pakete 1–3) + Phase 2A + 7-Punkte-End-to-End-Testnetz:** Nach dem Pixel-Alltagstest und dem Funktionsabgleich mit Hex, Gboard, SwiftKey, Apple iOS, FUTO und HeliBoard erhält die Android-Tastatur alle 3 Ausbaustufen plus Phase 2A: eigene Canvas-Tastaturfläche ohne Warte-Anfragen ans Textfeld, sichere Android-15–17-Abstände unten, häufigkeits-sortierte Nachbar-Suche mit Wort-Vervollständigung und Nächstes-Wort-Vorschlägen, echten ByteLevel-BPE-Wort-Zerleger + gebündelte Kandidaten-Bewertung für `OpenDictate-DE-38M` (versteht zusammengesetzte deutsche Wörter), optimierte Parakeet-TDT-Schleife, Dauer-/Wisch-Löschen, Leertasten-Cursor, Doppel-Leertaste (`. `), Langdruck-Zahlen/Satzzeichen/Akzente, Android-Autofill-Leiste, rein lokale Zwischenablage (60 Min., nur im Arbeitsspeicher), Emoji-Suche, Wisch-Tippen, adaptives Tippen lernen, Einhand-Modus sowie gesprochene Satzzeichen/Füllwort-Bereinigung. Gleichzeitig wird ein strenges Live-E2E-Testnetz eingeführt (50-Fälle-DACH-Replay-Benchmark, Latenzgrenze, `KeyboardE2ETest`, `scripts/verify-android-e2e.py` und `scripts/e2e-android-keyboard.sh`). | [android/](android/), [scripts/e2e-android-keyboard.sh](scripts/e2e-android-keyboard.sh); Bastis Nachrichten vom 10. Dezember 2026 („alle 3“, „go“) |
+| 10. Dezember 2026 | **Reine 2er-Release-Basis (`v1.1-clean`) & Start von `Parakeet-DACH v2` auf `levo-1..4`:** Für die spätere öffentliche/kommerzielle Auslieferung nutzt OpenDictate ausschließlich eine 100 % eigenständige Basis ohne fremde Fine-Tunes (`40 % nvidia/parakeet-tdt-0.6b-v3 + 60 % eigenes Parakeet-DACH`, `11,38 %` Gesamt- / `3,71 %` Hochdeutsch-WER, `0 ⁇`, echtes `ß`, exportiert als MatMul-INT8 ONNX und 8-Bit-Core-ML). Direkt anschließend startet `Parakeet-DACH v2` (~700 h) mit Parakeet-Sonderzeichen-Filter (`0 <unk>`), `Common Voice 22 DE` (`CC0-1.0`, inkl. Österreich & Schweiz), deutlich mehr `i4ds/spc_r_segmented`, `TUDA-De`, reduziertem `VoxPopuli DE` und Englisch-Replay (strikt ohne `MLS-DE`, da kleingeschrieben ohne Satzzeichen) sowie Lhotse-Dynamic-Bucketing und festem CUDA-Cache auf den 4 DGX Sparks. | [training/dach-parakeet/](training/dach-parakeet/README.md); Bastis Freigabe am 10. Dezember 2026 |
+| 9. Dezember 2026 | **DACH-Fortschritte aus iOS/Android auf macOS, Windows und Linux übertragen:** Alle fünf Plattformen nutzen künftig dasselbe lokale DACH-Fundament als klares Alleinstellungsmerkmal: (1) unser eigenes `Parakeet-DACH` (Apple Core ML für macOS/iOS, 4-Datei-ONNX für Linux/Windows/Android); (2) unser `OpenDictate-DE-38M`-Modell (~52–67 MB, ~10 ms) als stiller Rechtschreib-Prüfer bei akustisch gleichen deutschen Stolperstellen (*das/dass*, *seid/seit*, *wieder/wider*) — streng im Rahmen der „treuen Abschrift“ (kein ungefragtes Umformulieren); (3) Ein-Klick-Start ohne API-Schlüssel oder Terminal-Server auch auf macOS und Windows; (4) gemeinsame DACH-Alltagsregeln (Zahlen/Uhrzeiten, Schutzregeln) sowie lokales, sicht- und löschbares Nutzer-Wörterbuch nach dem „Tippen lernen“-Prinzip. | [ROADMAP](ROADMAP.md#plattformübergreifend); Bastis Freigabe am 9. Dezember 2026 |
+| 9. Dezember 2026 | **Parakeet-DACH startet von `nvidia/parakeet-tdt-0.6b-v3` (nicht Primeline):** Der Vergleichslauf auf `levo-1` (220 reale Clips, 33 Min. Audio) zeigte, dass `primeline/parakeet-primeline` zwar die normalisierte deutsche Wortfehlerrate senkt (`2,97 %` vs. `3,86 %` auf FLEURS DE; `4,12 %` vs. `4,96 %` auf TUDA-De), dabei aber Satzpunkte durch Kommas ersetzt und `ß` in `ss` verwandelt (`8,17 %` vs. `6,39 %` wörtliche Fehler). Schritt 4 trainiert deshalb direkt auf `nvidia/parakeet-tdt-0.6b-v3` (`CC-BY-4.0`) mit sauberer Zeichensetzung, bereinigtem `TUDA-De`, max. 10 % Schweizerdeutsch (`i4ds/SPC` MIT, dort größtes Potenzial: `40,66 %` Basis-Fehler) und 14 % Englisch-Anteil — ohne kleingeschriebene Korpora wie `MLS-DE`, damit Großschreibung, Punkte und `ß` erhalten bleiben. | [training/dach-parakeet/](training/dach-parakeet/README.md); Vergleichslauf und Freigabe am 9. Dezember 2026 |
+| 9. Dezember 2026 | **DACH-Modell-Ausbauplan (Tastatur-LM v2 + eigenes Parakeet-DACH + Offline-Teamplay):** Nach dem laufenden Ersttraining von `OpenDictate-DE-38M v1` folgen in dieser Reihenfolge auf Bastis 4× DGX Sparks (`levo-1..4`): (1) v1 auswerten & für iOS (Core ML) + Android (ONNX) exportieren; (2) Tastatur-LM v2 mit gezieltem Stolperstellen-Feintuning (*das/dass*, *seid/seit*, Groß/Klein) und lokal erzeugtem DACH-Chat-Feinschliff; (3) Parakeet-Benchmark (`v3` vs. `primeline-parakeet`, `CC-BY-4.0`); (4) eigenes `Parakeet-DACH`-Fine-Tuning ausschließlich mit kommerziell sauberen Sprachkorpora (`Common Voice DE` CC0, `MLS DE` CC-BY-4.0, `VoxPopuli DE` CC0, `TUDA-De` CC-BY-4.0, `Swiss Parliaments Corpus` MIT + EN-Replay; Non-Commercial-Korpora wie `STT4SG-350`/`Emilia` bleiben gesperrt) mit Drop-in-Export für Apple FluidAudio (Core ML) und Linux/Windows/Android (`onnx-asr` Per-Channel INT8); (5) Offline-Zweitmeinung des 38M-Tastatur-Modells bei unsicheren Homophonen beim Diktieren + lokales Nutzer-Wörterbuch auf dem Gerät. | [ROADMAP](ROADMAP.md#plattformübergreifend), [training/dach-typing-lm/](training/dach-typing-lm/README.md); Bastis Freigabe des Ausbauplans am 9. Dezember 2026 („starker plan“) |
+| 8. Dezember 2026 | **Eigenes DACH-Tippmodell (iOS + Android) & Android-Start auf Pixel 11 Pro XL:** OpenDictate übernimmt für iOS und Android die Schutzregeln und rückwirkende Satzkorrektur nach Vorbild von Hex 1.0.6 (MIT) und trainiert ein eigenes reines DACH-Sprachmodell (~38M Parameter, 32k-DACH-Tokenizer, rein permissive Daten ohne `CC-BY-SA`, lokal auf Bastis 4× DGX Spark `levo-1..4` im Ring). Export aus einem Training für iOS (Core ML fp16) und Android (ONNX int8). Weil Bastis Pixel 11 Pro XL da ist, startet der Android-Tastatur-Track ab sofort. | [ROADMAP](ROADMAP.md#track-android), [training/dach-typing-lm/](training/dach-typing-lm/README.md); Bastis Nachrichten vom 8. Dezember 2026 |
+| 2. Dezember 2026 | **DACH-Fokus & Lokal-first ohne Cloud als Hauptweg (Option 1):** OpenDictate richtet sich primär an deutschsprachige Nutzer im DACH-Raum und startet künftig rein lokal (Spracherkennung **und** Übersetzung offline auf dem Gerät, ohne API-Schlüssel oder Cloud-Konto). Neue Plattformen (Android, Windows, Linux-Ausbau) und das Onboarding werden rein lokal gebaut; bestehende OpenAI-/Eigener-Server-Pfade in macOS und Linux bleiben vorerst unauffällig unter *Erweitert* erhalten, werden aber weder beworben noch weiter ausgebaut. Modellwahl (z. B. Parakeet für STT, Firefox Translations/Bergamot als leichter Offline-Übersetzer, optional später größeres Modell nach DACH-Qualitäts- und Lizenzprüfung) richtet sich zuerst nach Deutsch/DACH. | [ROADMAP](ROADMAP.md#grundsätze); Bastis Nachrichten vom 2. Dezember 2026 |
+| 2. Dezember 2026 | Reihenfolge vor dem Verkauf umgedreht: Erst echtes Beta-Feedback fremder Nutzer einholen und prüfen, ob Nachfrage da ist; erst danach neuen Namen, Markenanwalt, Firmengründung und Bezahlweg klären. Der Start der öffentlichen Beta-Ankündigung selbst bleibt wegen Entscheidungsmüdigkeit vorerst zurückgestellt. | [ROADMAP](ROADMAP.md#plattformübergreifend); Bastis Nachricht vom 2. Dezember 2026 |
+| 2. Dezember 2026 | Alle fünf Plattformen laufen weiter parallel. Der persönliche Fokus verschiebt sich stärker auf Linux und Android (weil Basti im Alltag darauf wechselt), sodass diese Tracks aktiv vorangetrieben werden; das Apple-Ökosystem (macOS und iOS) bleibt wegen der großen Nutzerbasis gleichwertig relevant. | [ROADMAP](ROADMAP.md#grundsätze); Bastis Nachrichten vom 2. Dezember 2026 |
+| 2. Dezember 2026 | Doku-Diät: `PROJECT.md` auf den echten Stand gezogen (iOS-Tastatur, Android, Preismodell-Reihenfolge) und `ROADMAP.md` spürbar entschlackt (nur aktueller Stand und nächste konkrete Schritte je Track); keine neuen langen Planungsdokumente mehr anlegen. | [ROADMAP](ROADMAP.md); Bastis Nachricht vom 2. Dezember 2026 |
+| 26. November 2026 | Jedes Dokument, das Nutzer lesen (README, Datenschutz, Sicherheit, Marke, Installations- und Hilfeanleitungen), beginnt unter dem Titel mit einem **TL;DR** aus drei bis vier kurzen Punkten in der Sprache des Dokuments. Entwickler-Dokumente brauchen keins. Die Regel steht in [AGENTS.md](AGENTS.md#code-and-ui-conventions). | Bastis Nachricht vom 26. November 2026 |
+| 25. November 2026 | Die iPhone-Tastatur bekommt eine Häufigkeitsliste mit Nachbarwörtern aus Wortschatz Leipzig (Universität Leipzig, CC BY, Quelle wird genannt), gekürzt auf rund 50.000 Wörter, damit Vorschläge häufige Wörter vorziehen und seltene bekannte Wörter („wes“ statt „was“) korrigiert werden können. Die Untertitel-Liste FrequencyWords (CC BY-SA) wurde wegen der Lizenz nicht gewählt. | Bastis Wahl auf der Karte im Thread „iOS-Beta“, 25. November 2026, 10:24 |
+| 24. November 2026 | „Tippen lernen“ ist standardmäßig an (abschaltbar): Das Lernen unterscheidet die Tastatur von Apples, sonst könnte man gleich diese nutzen. | Bastis Nachricht vom 24. November 2026, 11:21 |
+| 24. November 2026 | Was „Tippen lernen“ gelernt hat, kommt standardmäßig nicht ins Geräte-Backup; ein Schalter „Gelerntes im Backup sichern“ (Standard aus) nimmt es auf Wunsch auf. Bei warmem Mikro läuft Ton anderer Apps über den Lautsprecher statt die Hörmuschel. | [ios/README.md](ios/README.md#tastatur); Bastis Nachrichten vom 23. und 24. November 2026 |
+| 23. November 2026 | Die iPhone-Tastatur bekommt Autokorrektur (Deutsch zuerst, Apples Rechtschreibprüfung, austauschbar; Vorbild Hex), Leertaste als Cursor und eine Emoji-Tafel; die Punkt-Taste liegt links der Leertaste, Halten setzt ein Komma. Danach „Tippen lernen“: ein persönliches Tippmodell (Trefferpunkte je Taste, nur auf dem Gerät, Schalter standardmäßig aus, löschbar). Das Leiserwerden anderer Audio bei der Aufnahme bleibt vorerst. | [ios/README.md](ios/README.md#tastatur); Bastis Nachrichten vom 23. November 2026 |
+| 22. November 2026 | Auf dem iPhone kommt doch eine eigene Tastatur, nach dem Vorbild von Hex (MIT): Die App hält das Mikro auf Wunsch warm („Mikro warm halten“: Aus, 5, 15 oder 60 Minuten), die Tastatur startet und stoppt das Diktat, Parakeet schreibt den Text auf dem iPhone, und die Tastatur setzt ihn direkt ins Feld. Ohne warmes Mikro öffnet die Diktiertaste die App, die es startet. Kein Diktat in der Tastatur selbst und kein OpenAI-Weg über die Tastatur. Tippen geht ohne „Vollen Zugriff“, Diktieren braucht ihn. Hebt die Ablehnung vom 30. Oktober auf; Kurzbefehl, Aktionstaste und Rückseite bleiben. | [ios/README.md](ios/README.md#tastatur); Bastis Nachricht vom 22. November 2026 |
+| 22. November 2026 | Zahlen als Ziffern auch in der Mac-App: Deutsche Uhrzeiten und Zahlen ab 13 schreibt die Mac-App wie die iPhone-App als Ziffern, vor einer Übersetzung. Linux und Windows folgen später in ihren Tracks. | [ROADMAP](ROADMAP.md#plattformübergreifend), [docs/mac-details.md](docs/mac-details.md); Bastis Antwort im Projektchat vom 22. November |
 | 30. Oktober 2026 | Auf dem iPhone kommt keine eigene Tastatur, die zum Aufnehmen kurz in die App springt (wie andere Diktier-Apps): Basti findet diesen Weg schlecht. Die Aktionstaste bleibt der Auslöser; für iPhones ohne sie wird ein verlässlicherer Weg als das Doppeltippen auf die Rückseite gesucht, das sich im Alltag als unzuverlässig gezeigt hat; die Anleitung empfiehlt darum dreimal Tippen als Standard und AssistiveTouch als zweiten Weg. Android braucht ein Gegenstück. Deutsche Uhrzeiten und Zahlen ab 13 schreibt die iPhone-App als Ziffern. | [ios/README.md](ios/README.md); Bastis Nachrichten vom 30. Oktober 11:44, 12:08 und 12:14 |
 | 18. Oktober 2026 | Blink bleibt grün, auch auf hellem Grund: Das helle Theme Papier nimmt statt Blau ein dunkles Grün (`signal` `#2D6A0C`), für Figur, Hauptknopf und Fortschritt. Jede geänderte Oberfläche wird vor dem Merge hell und dunkel per Bildschirmfoto geprüft; Tests halten das Grün und den Kontrast fest. Anlass: Blink war im hellen Mac-Menü blau, und keine Prüfung hatte es bemerkt. | [design/brand.md](design/brand.md#farben-und-themes), [CHECKS.md](CHECKS.md#visual-check-of-a-changed-surface); Bastis Nachricht im Thread „Projektübersicht und offene Punkte“, 18. Oktober 09:54 |
 | 18. Oktober 2026 | Support-Mails mit Ticketnummer im Betreff, aber ohne gültige private Marke, werden nicht mehr abgewiesen, sondern als neue Anfrage erfasst; an ein bestehendes Ticket hängt nur eine Antwort mit gültiger Marke aus der Kundenmailbox. | [support-desk PR #11](https://github.com/HerrStolzier/support-desk/pull/11) (privates Repo, Umsetzung und README); Bastis Antwort „Annehmen“ im Thread „Support für die App“, 18. Oktober |

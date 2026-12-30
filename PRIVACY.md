@@ -1,20 +1,23 @@
 # Privacy
 
-**In short**
+**TL;DR**
 
 - OpenDictate records only while you dictate.
-- Your recording goes straight from your computer to OpenAI, or to your own
-  server if you set one up, using your own key. With a server on your own
-  computer, nothing leaves it. The project never sees your audio or text.
-- With translation on, the recognised text is sent a second time, for the
-  translation, unless your device translates it itself ("Auf dem Mac" on
-  macOS 26 or later, "Auf dem iPhone" on iOS 26 or later).
-- Your key stays in the system keychain. There is no tracking and no
+- On Linux (new installs) and on the iPhone with Parakeet, recognition and
+  translation run on your own device by default: nothing leaves it and no API
+  key is needed. On macOS, or under *Erweitert* (*Advanced*) on Linux, your
+  recording goes straight to your own server or to OpenAI using your own key.
+  The project never sees your audio or text.
+- With translation on, your device translates locally ("Auf dem Mac" on
+  macOS 26+, "Auf dem iPhone" on iOS 26+, Firefox Translations on Linux), or
+  sends the recognised text to your chosen service when remote translation is
+  selected.
+- Any API key stays in the system keychain. There is no tracking and no
   analytics, and the log never contains your text, your audio or your key.
-- A recording that failed is kept so you can send it again: the five newest,
-  for up to 24 hours. After that it can no longer be sent and is removed the
-  next time the app tidies up. A copy can stay longer in rare cases, for
-  example after a crash; [Failed recordings](#failed-recordings) explains when.
+- A recording that failed is kept so you can try again: the five newest, for up
+  to 24 hours. After that it can no longer be retried and is removed the next
+  time the app tidies up; [Failed recordings](#failed-recordings) explains edge
+  cases.
 
 The rest of this page is the detailed reference. It describes the macOS app
 first; the [Linux CLI](#linux-cli), the [iPhone app](#iphone-app) and
@@ -204,13 +207,40 @@ The Linux CLI is a public beta since 11 October 2026 (pre-release
 `linux-v0.1.0-beta.1`) and is installed as an Arch package built from source.
 On an explicit toggle it records the ALSA default input (with PipeWire
 through pipewire-alsa) as an owner-only WAV. Recordings below one second or
-without a 50-ms window above −45 dBFS are not uploaded; they are kept like
+without a 50-ms window above −45 dBFS are not processed; they are kept like
 other recordings, but marked, so plain `retry` passes them over and only
-`retry --skipped` sends the last of them. Other recordings are sent over HTTPS
-to OpenAI's `/v1/audio/transcriptions` endpoint with the selected model and
-optional language. If a translation target language is set, the transcript text is then
-sent over HTTPS to OpenAI's `/v1/chat/completions` endpoint with the selected
-translation model, and only the translation is written to the clipboard. The
+`retry --skipped` processes the last of them.
+
+By default on new installations (`settings service local`, "Auf diesem
+Rechner"), speech recognition and translation run locally on this computer and
+require no API key: NVIDIA's Parakeet TDT 0.6B v3 model (INT8 ONNX, CC BY 4.0)
+transcribes the recording, and when a target language is set, Mozilla's Firefox
+Translations / Bergamot models (INT8 ONNX, MPL 2.0) translate the transcript
+offline (directly to or from English, or by chaining two local packages via
+English for other language pairs). Nothing is sent over the network during
+dictation. Models are never downloaded silently: `opendictate setup` and
+`opendictate model download …` disclose the exact download size and license, ask
+for confirmation (unless `--yes` is passed explicitly), download over HTTPS
+only, and verify every file's byte count and SHA-256 digest before placing it in
+`$XDG_DATA_HOME/opendictate/models/` (`0700`). Like any HTTPS download, fetching
+a model from Hugging Face (or ONNX Runtime from PyPI when no system
+`libonnxruntime.so` is installed) exposes the computer's IP address and the
+requested file path, never audio or text. `opendictate model remove …` stops the
+local worker and deletes the chosen model files. A warm background worker
+(`opendictate model-daemon`) keeps loaded models in memory for up to 30 minutes
+of inactivity and listens only on `$XDG_RUNTIME_DIR/opendictate/model.sock`
+(`0700` directory plus `SO_PEERCRED` check for the current user ID). If a
+required local model or language package is missing or fails, the recording is
+kept for `retry` and OpenDictate never falls back to OpenAI or any remote
+server.
+
+Under *Erweitert* (*Advanced*), `settings service openai` or `settings service custom`
+sends recordings over HTTPS to OpenAI's `/v1/audio/transcriptions` endpoint (or
+the configured custom server) with the selected model and optional language. If
+a translation target language is set, the transcript text (with German times and
+numbers ≥ 13 written as digits) is then sent over HTTPS to `/v1/chat/completions`
+with the selected translation model, and only the translation is written to the
+clipboard. The
 returned text is written to the Wayland clipboard (`wl-copy`). Unless
 `settings insert off` is set, the CLI then reads the clipboard back
 (`wl-paste`, in memory only) and, if it still holds that text and the Hyprland
@@ -224,7 +254,7 @@ cannot prevent or remove that copy. The optional
 bar module (Omarchy shell or Waybar) prints only the state and translation setting, never text.
 
 With a custom server (`settings server`, or `OPENAI_BASE_URL` when no address
-is stored), the recording and, with translation on, the transcript go to that
+is stored and local mode is not selected), the recording and, with translation on, the transcript go to that
 server's `/audio/transcriptions` and `/chat/completions` instead of OpenAI;
 nothing goes to OpenAI then. Plain `http://` is accepted only for loopback
 addresses (`localhost`, `127.0.0.1`, `[::1]`), which never receive the API key.
@@ -246,18 +276,18 @@ Secret Service items use attributes `service=opendictate` and `key=api-key` or
 `recording-auth`. The API key is accepted only on stdin. A probe item can be
 written, read and deleted to test the service. There is no file, environment or
 argument fallback. Settings contain only transcription model, language, optional and last target
-language, translation model, the auto-insert switch and an optional custom
+language, translation model, the auto-insert switch, the chosen service (`local`, `openai` or `custom`) and an optional custom
 server address, and are stored under
 `$XDG_CONFIG_HOME/opendictate/`.
 
 Pending and recovery audio live under `$XDG_STATE_HOME/opendictate/` (typically
 `~/.local/state/opendictate/`). Directories use owner-only mode. A recovery copy
 is authenticated with HMAC-SHA256 using a device-local Secret Service value and
-binds the file name, creation time and exact bytes. Retry uploads only bytes that
+binds the file name, creation time and exact bytes. Retry processes only bytes that
 authenticate at access time. Managed authenticated recovery is limited to five
-files and 24 hours; unknown or modified files are not uploaded automatically.
+files and 24 hours; unknown or modified files are not processed automatically.
 An original that stays in the pending folder because its recovery copy could
-not be made is never uploaded automatically and is removed at the first
+not be made is never processed automatically and is removed at the first
 recording start after it is 24 hours old.
 Audio is removed only after a non-empty transcript, or its non-empty
 translation when a target language is set, reaches the clipboard. With
@@ -282,11 +312,12 @@ product.
 ### Explicit Linux vocabulary
 
 Linux keeps an explicitly managed list of up to 64 entries (800 UTF-8 bytes
-including separators) in its owner-only settings file. Every transcription
-sends this list as the optional `prompt` field to the selected service,
-including a custom server. It is never logged or learned automatically;
-`opendictate vocabulary clear` removes it locally. Existing retained recordings
-use the vocabulary selected at retry time.
+including separators) in its owner-only settings file. In local mode, entries
+(such as `OpenDictate` or `wrong -> Right`) are applied on word boundaries on
+this computer after speech recognition. With OpenAI or a custom server, the
+canonical target terms are sent as the optional `prompt` field. Vocabulary is
+never logged or learned automatically; `opendictate vocabulary clear` removes it
+locally. Existing retained recordings use the vocabulary selected at retry time.
 
 ### Linux explicit problem reports
 
@@ -365,8 +396,8 @@ A ledger failure never turns successfully recognized text into a failed request.
 
 ## iPhone app
 
-The iPhone app in [ios/](ios/README.md) is written but not released yet. It
-records only between the start of a dictation (the shortcut "Dictate", for
+The iPhone app in [ios/](ios/README.md) is written but not released yet.
+Apart from "Keep microphone warm" for its keyboard (below), it records only between the start of a dictation (the shortcut "Dictate", for
 example from Back Tap or the Action button, or the button in the app) and its
 end (the shortcut again, the stop button of the Live Activity, a call or Siri
 taking the microphone, or the 90-second limit). iOS shows its orange
@@ -448,8 +479,41 @@ Screen and in the Dynamic Island shows that a recording is running.
   Mac. A recording cut off because iOS ended the app during it is
   kept at the next start without a tag, so it is never sent again, and
   expires under the same rule.
+- **Keyboard and "Keep microphone warm":** the OpenDictate keyboard types
+  without Full Access; it then reads, stores and sends nothing. Dictating
+  from it needs Full Access, because only then may it talk to the app
+  through the App Group (a container on the iPhone shared by the app and its
+  keyboard). With "Mikro warm halten" the app keeps the microphone open for
+  the chosen time (one dictation, 5, 15 or 60 minutes after the last
+  dictation), and iOS shows its orange indicator all that time, as well as
+  the Live Activity "Mikro warm" (also when the shortcut "Keep microphone
+  warm" starts it in the background). Between
+  dictations the app drops the microphone's samples without storing them;
+  only between the keyboard's start and stop does it write a recording.
+  Parakeet writes the text on the iPhone; this path never sends audio or text
+  anywhere, also not with OpenAI or a custom server chosen for the app's own
+  dictation, and translates only with Apple's translation on the iPhone. The
+  finished text goes into the App Group for the keyboard, which inserts it
+  into the field the dictation started in; it is removed from there once the
+  keyboard confirms it, or at the next session or app start. The keyboard
+  never sees audio. A recording is kept like a failed one (see below) until
+  the keyboard confirms its text, so "Send again" in the app can send it; that
+  uses the app's own recognition setting.
+- **Keyboard typing:** suggestions and autocorrection run in the keyboard on
+  the iPhone with iOS's spelling dictionary and, as iOS offers every keyboard,
+  the names from Contacts and the text replacements from Settings. Words the
+  person keeps by tapping them, and the last 30 emoji picked, are stored in
+  the keyboard's own settings on the iPhone; deleting the app removes them.
+  Nothing typed is stored otherwise or sent anywhere. With "Tippen lernen"
+  (on by default, can be turned off, needs Full Access) the keyboard also keeps, per
+  letter key, how far from the key's centre it is hit (a count and an
+  average), never which keys made which text; it stays in a file in the App Group on
+  the iPhone and is never sent. That file is marked to be excluded from device
+  backups unless "Gelerntes im Backup sichern" is turned on (off by default), and
+  "Gelerntes löschen" removes it.
 - **No log, no telemetry:** the iPhone app writes no log file and sends
-  nothing else anywhere.
+  nothing else anywhere. The keyboard path logs only durations to the
+  system log, never audio or text.
 
 ## Support requests
 
