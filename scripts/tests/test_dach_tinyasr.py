@@ -95,6 +95,57 @@ class TinyAsrDachConfigAndFirewallTests(unittest.TestCase):
         self.assertTrue(wiseft_script.is_file())
         self.assertIn("Refusing to overwrite non-empty export directory", wiseft_script.read_text(encoding="utf-8"))
 
+    def test_stage_tinyasr_release_dual_bundle_and_no_overwrite(self) -> None:
+        import importlib.util
+
+        stage_path = REPO_ROOT / "scripts" / "stage_tinyasr_dach_release.py"
+        spec = importlib.util.spec_from_file_location("stage_tinyasr_dach_release", stage_path)
+        assert spec and spec.loader
+        stage_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pro_dir = root / "pro"
+            bi_dir = root / "bi"
+            pro_dir.mkdir()
+            bi_dir.mkdir()
+            (pro_dir / "opendictate-tinyasr-dach-allrounder-31mb.tzf.gz").write_bytes(b"gz-allrounder")
+            (pro_dir / "opendictate-tinyasr-dach-schweiz-max-31mb.tzf.gz").write_bytes(b"gz-swiss")
+            (pro_dir / "final_30clip_wiseft_comparison_report.json").write_text("{}", encoding="utf-8")
+            (bi_dir / "opendictate-dach-v1-ptq.tzf.gz").write_bytes(b"gz-bi")
+            vad_path = root / "silero_vad.onnx"
+            vad_path.write_bytes(b"onnx-vad")
+
+            out_dir = root / "staged"
+            manifest = stage_mod.stage_tinyasr_release(
+                pro_dir=pro_dir,
+                bilingual_dir=bi_dir,
+                vad_path=vad_path,
+                out_dir=out_dir,
+            )
+            self.assertEqual(manifest["license"], "Apache-2.0")
+            self.assertTrue((out_dir / "huggingface" / "README.md").is_file())
+            self.assertTrue((out_dir / "huggingface" / "LICENSE").is_file())
+            self.assertTrue((out_dir / "huggingface" / "opendictate-tinyasr-dach-v1.tzf.gz").is_file())
+            self.assertTrue((out_dir / "github-release" / "RELEASE_NOTES.md").is_file())
+            self.assertTrue((out_dir / "github-release" / "manifest-tinyasr-dach-v1.json").is_file())
+            self.assertIn(
+                "releases/download/tinyasr-dach-v1.0.0/opendictate-tinyasr-dach-v1.tzf.gz",
+                manifest["assets"]["opendictate-tinyasr-dach-v1.tzf.gz"]["github_release_url"],
+            )
+            self.assertIn(
+                "huggingface.co/OpenDictate/tinyasr-dach-v1/resolve/main/opendictate-tinyasr-dach-v1.tzf.gz",
+                manifest["assets"]["opendictate-tinyasr-dach-v1.tzf.gz"]["huggingface_url"],
+            )
+            with self.assertRaises(FileExistsError):
+                stage_mod.stage_tinyasr_release(
+                    pro_dir=pro_dir,
+                    bilingual_dir=bi_dir,
+                    vad_path=vad_path,
+                    out_dir=out_dir,
+                )
+
     def test_mls_restoration_filter_keeps_only_word_exact_and_never_overwrites(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_m = Path(td) / "mls_restored.jsonl"
