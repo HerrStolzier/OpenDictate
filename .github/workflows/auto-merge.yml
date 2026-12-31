@@ -9,7 +9,7 @@ on:
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled]  # Labels: Bastis „später“/„ja“
   workflow_run:
-    workflows: ["Swift checks", "iOS prototype", "Linux checks", "Repository hygiene", "Windows checks", "Claude Review"]
+    workflows: ["Swift checks", "iOS prototype", "Linux checks", "Repository hygiene", "Windows checks"]
     types: [completed]
   schedule:
     - cron: "23 5 * * *"
