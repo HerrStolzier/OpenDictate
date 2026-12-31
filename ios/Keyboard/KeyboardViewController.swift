@@ -1,4 +1,7 @@
 import UIKit
+#if DEBUG
+    import os
+#endif
 
 /// The OpenDictate keyboard: a plain QWERTZ layout for typing, which works
 /// without Full Access, and a dictation key. Dictation needs Full Access,
@@ -391,7 +394,9 @@ final class KeyboardViewController: UIInputViewController {
         period.widthAnchor.constraint(equalToConstant: 40).isActive = true
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(periodHeld(_:)))
         hold.minimumPressDuration = 0.35
+        hold.delaysTouchesEnded = false
         let tap = UITapGestureRecognizer(target: self, action: #selector(periodTapped))
+        tap.delaysTouchesEnded = false
         // A hold types only the comma, never the period as well.
         tap.require(toFail: hold)
         period.addGestureRecognizer(hold)
@@ -762,7 +767,7 @@ final class KeyboardViewController: UIInputViewController {
         let status = note.flatMap { $0.until > now ? $0.text : nil } ?? statusText(state, snapshot: snapshot)
         #if DEBUG
             statusLabel.accessibilityValue =
-                "state=\(state.rawValue);latencyMs=\(lastLatency ?? -1);memMB=\(Self.memoryMB())"
+                "state=\(state.rawValue);latencyMs=\(lastLatency ?? -1);memMB=\(Self.memoryMB());availMB=\(Self.availableMemoryMB())"
         #endif
         if let rendered, rendered.state == state, rendered.status == status {
             renderTop()
@@ -823,6 +828,10 @@ final class KeyboardViewController: UIInputViewController {
                 }
             }
             return result == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : -1
+        }
+
+        private static func availableMemoryMB() -> Int {
+            Int(os_proc_available_memory() / 1_048_576)
         }
     #endif
 }
@@ -996,7 +1005,7 @@ final class KeyArea: UIStackView {
         } else if let ownBubble, ownBubble.key.window != nil {
             bubble.show(ownBubble.text, over: frame(of: ownBubble.key))
         } else {
-            bubble.isHidden = true
+            bubble.hide()
             return
         }
         bringSubviewToFront(bubble)
@@ -1030,6 +1039,7 @@ private final class KeyBubble: UIView {
         layer.shadowRadius = 3
         layer.shadowOffset = CGSize(width: 0, height: 1)
         backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.42, alpha: 1) : .white }
+        label.accessibilityIdentifier = "openDictate.keyBubble"
         label.font = .systemFont(ofSize: 34)
         label.textAlignment = .center
         label.textColor = .label
@@ -1037,6 +1047,11 @@ private final class KeyBubble: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    func hide() {
+        label.text = nil
+        isHidden = true
+    }
 
     func show(_ text: String, over key: CGRect) {
         label.text = text
