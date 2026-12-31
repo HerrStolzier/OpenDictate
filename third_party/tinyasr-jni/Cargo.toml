@@ -1,0 +1,21 @@
+[package]
+name = "opendictate_tinyasr_jni"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Zero-dependency JNI and C-ABI shared library wrapper around tinyasr for OpenDictate."
+
+[lib]
+name = "opendictate_tinyasr_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+tinyasr = { path = "../tinyasr", features = ["c-api"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

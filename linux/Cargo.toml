@@ -20,4 +20,5 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tinyasr = { path = "../third_party/tinyasr" }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

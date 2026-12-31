@@ -184,7 +184,7 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             onOpenSetupApp = { openSetupApp() },
             onDeliverText = { text ->
                 val bridge = activeBridge() ?: return@DictationController false
-                val prefixBefore = editor.textBeforeCursor
+                val prefixBefore = editor.textBeforeDictationPreview()
                 editor.commitRawText(bridge, "$text ")
                 if (fieldPolicy.allowLearning && prefs.learnFromCorrectionsEnabled) {
                     learnedCorrections.recordFreshDictation(prefixBefore, text)
@@ -194,6 +194,16 @@ class OpenDictateImeService : InputMethodService(), KeyboardPlaneView.Listener {
             onFinished = {
                 updateAutoShiftFromBuffer()
                 scheduleSuggestions()
+            },
+            onLivePreview = { preview ->
+                activeBridge()?.let { bridge ->
+                    editor.updateDictationPreview(bridge, preview)
+                }
+            },
+            onCancelLivePreview = {
+                activeBridge()?.let { bridge ->
+                    editor.clearDictationPreview(bridge)
+                }
             }
         )
 

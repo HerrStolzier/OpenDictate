@@ -69,9 +69,10 @@ is not processed; it is kept too, but plain `retry` passes it over
 - A normal desktop session that sets `XDG_RUNTIME_DIR` (systemd does). The
   CLI keeps its state there and refuses to fall back to `/tmp`.
 - About 660 MiB of free disk space in your home folder for the local speech
-  model (plus roughly 35–55 MiB per local translation pair), or under
-  *Advanced* a [custom server](#custom-server) or an OpenAI API key
-  ([platform.openai.com](https://platform.openai.com/api-keys)).
+  model (or ~38 MiB when using the compact Apache-2.0 TinyASR DACH pack under
+  `~/.local/share/opendictate/models/tinyasr/`, plus roughly 35–55 MiB per local
+  translation pair), or under *Advanced* a [custom server](#custom-server) or an
+  OpenAI API key ([platform.openai.com](https://platform.openai.com/api-keys)).
 
 ## Install
 

@@ -4,6 +4,28 @@ plugins {
 }
 
 val generatedAssetsDir = layout.buildDirectory.dir("generated/opendictateAssets")
+val generatedJniLibsDir = layout.buildDirectory.dir("generated/tinyasrJniLibs")
+
+val buildTinyAsrJni by tasks.registering(Exec::class) {
+    val buildScript = rootProject.file("../scripts/build_tinyasr_native.sh")
+    val rustSrcDir = rootProject.file("../third_party/tinyasr/src")
+    val jniSrcDir = rootProject.file("../third_party/tinyasr-jni/src")
+    val outDir = generatedJniLibsDir.map { it.asFile }
+    inputs.file(buildScript)
+    inputs.dir(rustSrcDir)
+    inputs.dir(jniSrcDir)
+    outputs.dir(outDir)
+    doFirst {
+        outDir.get().mkdirs()
+    }
+    commandLine(
+        "bash",
+        buildScript.absolutePath,
+        "--if-available",
+        "--android-out",
+        outDir.get().absolutePath
+    )
+}
 
 val compileOddictLexicon by tasks.registering(Exec::class) {
     val scriptFile = rootProject.file("../scripts/build_dach_lexicon_v3.py")
@@ -72,6 +94,7 @@ android {
     sourceSets {
         getByName("main") {
             assets.srcDir(generatedAssetsDir)
+            jniLibs.srcDir(generatedJniLibsDir)
         }
     }
 
@@ -82,6 +105,7 @@ android {
 
 tasks.named("preBuild") {
     dependsOn(copySharedAssets)
+    dependsOn(buildTinyAsrJni)
 }
 
 dependencies {

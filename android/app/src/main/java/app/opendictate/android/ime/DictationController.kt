@@ -17,6 +17,7 @@ import app.opendictate.android.speech.AudioRecorder
 import app.opendictate.android.speech.LiveChunkSession
 import app.opendictate.android.speech.ModelManager
 import app.opendictate.android.speech.ParakeetOnnxEngine
+import app.opendictate.android.speech.TinyAsrNativeEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,18 +25,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * Self-contained local Parakeet dictation controller for `OpenDictateImeService`.
+ * Self-contained local dictation controller for `OpenDictateImeService`.
  *
- * Stage 0-3 upgrades:
- * - Automatic 3-minute idle unload + Android `onTrimMemory` eviction so Parakeet (~900 MB)
- *   never sits permanently in RAM / zram swap during normal typing (drops idle IME RAM from
- *   1.53 GB down to ~110 MB!).
- * - Confidence-Pruned TDT `Beam = 4` + personal vocabulary shallow fusion + N-best grammar
- *   rescoring via `DictationPostProcessor`.
- * - Records privacy-safe latency & beam metrics into `KeyboardHealthMonitor` and primes the
- *   4-gate post-dictation edit learner (`LearnedCorrectionsStore`).
+ * Combines two 100% local speech engines:
+ * - **TinyASR DACH (`~36 MB`, Apache-2.0):** Streams real-time live words (`onLivePreview`)
+ *   into the active input field while speaking, biases personal vocabulary (`Eigene Wörter`),
+ *   and serves as a fast standalone `Beam = 4` offline recognizer when Parakeet is not installed.
+ * - **Parakeet-DACH-v2.1 (`~670 MB`) + `BiDE-48M`:** When installed, refines the final transcript
+ *   on Stop (`Beam = 4` + N-best bidirectional rescoring) and atomically replaces the live preview,
+ *   with automatic 3-minute idle unload + `onTrimMemory` eviction.
  */
 class DictationController(
     private val context: Context,
@@ -55,18 +58,27 @@ class DictationController(
     private val onMicBusy: () -> Unit,
     private val onOpenSetupApp: () -> Unit,
     private val onDeliverText: (String) -> Boolean,
-    private val onFinished: () -> Unit
+    private val onFinished: () -> Unit,
+    private val onLivePreview: (String) -> Unit = {},
+    private val onCancelLivePreview: () -> Unit = {}
 ) {
     private val recorder = AudioRecorder()
     private val parakeetLock = Any()
+    private val tinyAsrLock = Any()
 
     @Volatile
     private var parakeet: ParakeetOnnxEngine? = null
+
+    @Volatile
+    private var tinyAsr: TinyAsrNativeEngine? = null
+
     private var liveChunkSession: LiveChunkSession? = null
+    private var tinyLiveSession: TinyAsrNativeEngine.LiveSession? = null
+    private var tinyStreamExecutor: ExecutorService? = null
     private var idleUnloadJob: Job? = null
     private var busy = false
 
-    val isSpeechEngineLoadedInRam: Boolean get() = parakeet != null
+    val isSpeechEngineLoadedInRam: Boolean get() = parakeet != null || tinyAsr != null
 
     fun toggle() {
         if (busy) return
@@ -81,7 +93,9 @@ class DictationController(
             onOpenSetupApp()
             return
         }
-        if (!modelManager.isSpeechModelReady()) {
+        val hasParakeet = modelManager.isSpeechModelReady()
+        val hasTinyAsr = modelManager.isTinyAsrReady()
+        if (!hasParakeet && !hasTinyAsr) {
             healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.NOT_INSTALLED)
             onTransientStatus("Sprachmodell fehlt – öffne Einrichtung …")
             onOpenSetupApp()
@@ -90,49 +104,108 @@ class DictationController(
 
         idleUnloadJob?.cancel()
         val personalSnapshot = prefs.loadPersonalWords()
+        val learnedSnapshot = learnedCorrections.learnedReplacementsSnapshot()
         try {
-            liveChunkSession?.close()
-            // Keep <= 22 s normal dictations in ONE unbroken full-sentence Conformer pass (like Linux),
-            // only streaming background chunks on very long (> 12 s + 0.95 s pause / > 22 s) recordings,
-            // with a -49 dBFS VAD sensitivity so quiet chest-distance Pixel speech is never dropped!
-            val fullSentencePlanner = StreamingChunkPlanner(
-                minSpeechBeforeSplitSamples = 16_000 * 12,
-                silenceSplitSamples = 15_200, // 0.95 s genuine sentence pause
-                maxChunkSamples = 16_000 * 22, // 22.0 s window matching Linux
-                silenceRmsThreshold = 0.0035f
-            )
-            val session = LiveChunkSession(
-                transcribeChunkDetailed = { pcm ->
-                    getOrLoadParakeet().transcribeChunkPcm16kDetailed(pcm, personalSnapshot)
-                },
-                planner = fullSentencePlanner,
-                onChunkCompleted = { count ->
-                    scope.launch(Dispatchers.Main) {
-                        if (recorder.isRecording && !busy) {
-                            val label = if (count == 1) "1 Abschnitt bereit" else "$count Abschnitte bereit"
-                            onStatus("Ich höre zu … ($label)")
+            closeStreamingSessions()
+
+            val parakeetSession = if (hasParakeet) {
+                // Keep <= 22 s normal dictations in ONE unbroken full-sentence Conformer pass (like Linux).
+                val fullSentencePlanner = StreamingChunkPlanner(
+                    minSpeechBeforeSplitSamples = 16_000 * 12,
+                    silenceSplitSamples = 15_200, // 0.95 s genuine sentence pause
+                    maxChunkSamples = 16_000 * 22, // 22.0 s window matching Linux
+                    silenceRmsThreshold = 0.0035f
+                )
+                LiveChunkSession(
+                    transcribeChunkDetailed = { pcm ->
+                        getOrLoadParakeet().transcribeChunkPcm16kDetailed(pcm, personalSnapshot)
+                    },
+                    planner = fullSentencePlanner,
+                    onChunkCompleted = { count ->
+                        scope.launch(Dispatchers.Main) {
+                            if (recorder.isRecording && !busy && !hasTinyAsr) {
+                                val label = if (count == 1) "1 Abschnitt bereit" else "$count Abschnitte bereit"
+                                onStatus("Ich höre zu … ($label)")
+                            }
+                        }
+                    }
+                ).also { liveChunkSession = it }
+            } else {
+                null
+            }
+
+            val streamExec = if (hasTinyAsr) {
+                Executors.newSingleThreadExecutor { r ->
+                    Thread(r, "opendictate-tinyasr-live").apply { isDaemon = true }
+                }.also { exec ->
+                    tinyStreamExecutor = exec
+                    exec.execute {
+                        runCatching {
+                            val engine = getOrLoadTinyAsr()
+                            tinyLiveSession = engine.startLiveSession(
+                                language = "de",
+                                personalWords = personalSnapshot,
+                                learnedReplacements = learnedSnapshot
+                            )
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+
+            if (hasParakeet && parakeet == null) {
+                scope.launch(Dispatchers.IO) { runCatching { getOrLoadParakeet() } }
+            }
+
+            val lastPreviewUiMs = java.util.concurrent.atomic.AtomicLong(0L)
+            recorder.start(
+                onAutoStop = { scope.launch(Dispatchers.Main) { stopAndTranscribe() } },
+                onPcmChunk = { bytes, len ->
+                    parakeetSession?.appendPcm16Le(bytes, len)
+                    if (streamExec != null && len > 0) {
+                        val copy = bytes.copyOf(len)
+                        runCatching {
+                            streamExec.execute {
+                                val session = tinyLiveSession ?: return@execute
+                                val update = runCatching { session.pushPcm16Le(copy, copy.size) }.getOrNull()
+                                    ?: return@execute
+                                val previewText = update.preview
+                                if (previewText.isNotEmpty()) {
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastPreviewUiMs.get() >= LIVE_PREVIEW_MIN_INTERVAL_MS) {
+                                        lastPreviewUiMs.set(now)
+                                        scope.launch(Dispatchers.Main) {
+                                            if (recorder.isRecording && !busy) {
+                                                onLivePreview(previewText)
+                                                val tail = if (previewText.length > 42) {
+                                                    "… " + previewText.takeLast(40).trimStart()
+                                                } else {
+                                                    previewText
+                                                }
+                                                onStatus("🔴 $tail")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             )
-            liveChunkSession = session
-            if (parakeet == null) {
-                scope.launch(Dispatchers.IO) { runCatching { getOrLoadParakeet() } }
-            }
-            recorder.start(
-                onAutoStop = { scope.launch(Dispatchers.Main) { stopAndTranscribe() } },
-                onPcmChunk = { bytes, len -> session.appendPcm16Le(bytes, len) }
-            )
             onMicRecording()
-            onStatus("Ich höre zu … tippe Stopp zum Einfügen")
+            onStatus(
+                if (hasTinyAsr) "Ich höre zu … Live-Vorschau aktiv"
+                else "Ich höre zu … tippe Stopp zum Einfügen"
+            )
         } catch (_: Exception) {
-            liveChunkSession?.close()
-            liveChunkSession = null
+            closeStreamingSessions()
+            onCancelLivePreview()
             onTransientStatus("Mikrofon konnte nicht gestartet werden.")
         }
     }
 
-    /** Evicts Parakeet ONNX sessions when Android signals memory pressure or keyboard hides after idle. */
+    /** Evicts speech models when Android signals memory pressure or keyboard hides after idle. */
     fun onTrimMemory(level: Int) {
         if (busy || recorder.isRecording) return
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
@@ -145,26 +218,62 @@ class DictationController(
     fun unloadParakeetToSaveRam() {
         idleUnloadJob?.cancel()
         if (busy || recorder.isRecording) return
-        var closed = false
+        var closedAny = false
         synchronized(parakeetLock) {
             if (parakeet != null) {
                 parakeet?.close()
                 parakeet = null
-                closed = true
+                closedAny = true
             }
         }
-        if (closed && modelManager.isSpeechModelReady()) {
-            healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.READY_IDLE_UNLOADED)
+        synchronized(tinyAsrLock) {
+            if (tinyAsr != null) {
+                tinyAsr?.close()
+                tinyAsr = null
+                closedAny = true
+            }
+        }
+        if (closedAny) {
+            recordIdleSpeechState()
         }
     }
 
     fun close() {
         idleUnloadJob?.cancel()
-        liveChunkSession?.close()
-        liveChunkSession = null
+        closeStreamingSessions()
         synchronized(parakeetLock) {
             parakeet?.close()
             parakeet = null
+        }
+        synchronized(tinyAsrLock) {
+            tinyAsr?.close()
+            tinyAsr = null
+        }
+    }
+
+    private fun closeStreamingSessions() {
+        liveChunkSession?.close()
+        liveChunkSession = null
+        val exec = tinyStreamExecutor
+        tinyStreamExecutor = null
+        if (exec != null) {
+            exec.shutdown()
+            runCatching { exec.awaitTermination(800, TimeUnit.MILLISECONDS) }
+        }
+        tinyLiveSession?.close()
+        tinyLiveSession = null
+    }
+
+    private fun recordIdleSpeechState() {
+        val hasParakeet = modelManager.isSpeechModelReady()
+        val hasTiny = modelManager.isTinyAsrReady()
+        when {
+            hasParakeet && hasTiny ->
+                healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.HYBRID_READY)
+            hasParakeet ->
+                healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.READY_IDLE_UNLOADED)
+            hasTiny ->
+                healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.TINYASR_READY)
         }
     }
 
@@ -182,7 +291,28 @@ class DictationController(
             parakeet?.let { return it }
             return ParakeetOnnxEngine.load(modelManager.speechDir).also {
                 parakeet = it
-                healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.READY_WARM)
+                val state = if (modelManager.isTinyAsrReady()) {
+                    KeyboardHealthMonitor.SpeechState.HYBRID_READY
+                } else {
+                    KeyboardHealthMonitor.SpeechState.READY_WARM
+                }
+                healthMonitor.recordSpeechState(state)
+            }
+        }
+    }
+
+    private fun getOrLoadTinyAsr(): TinyAsrNativeEngine {
+        tinyAsr?.let { return it }
+        synchronized(tinyAsrLock) {
+            tinyAsr?.let { return it }
+            return TinyAsrNativeEngine.load(modelManager.tinyAsrDir).also {
+                tinyAsr = it
+                val state = if (modelManager.isSpeechModelReady()) {
+                    KeyboardHealthMonitor.SpeechState.HYBRID_READY
+                } else {
+                    KeyboardHealthMonitor.SpeechState.TINYASR_READY
+                }
+                healthMonitor.recordSpeechState(state)
             }
         }
     }
@@ -196,6 +326,10 @@ class DictationController(
 
         val activeLiveSession = liveChunkSession
         liveChunkSession = null
+        val activeTinyExec = tinyStreamExecutor
+        tinyStreamExecutor = null
+        val hasParakeet = modelManager.isSpeechModelReady()
+
         val tempWav = File(context.cacheDir, "dictation_${System.currentTimeMillis()}.wav")
         val applySpokenPunct = prefs.spokenPunctuationEnabled
         val applyFillerCleanup = prefs.fillerCleanupEnabled
@@ -208,40 +342,83 @@ class DictationController(
             var keepForRecovery = false
             try {
                 val samples = recorder.stopToWav(tempWav)
+                if (activeTinyExec != null) {
+                    activeTinyExec.shutdown()
+                    runCatching { activeTinyExec.awaitTermination(1_500, TimeUnit.MILLISECONDS) }
+                }
+                val activeTinySession = tinyLiveSession
+                tinyLiveSession = null
+
                 if (samples < 4_000) {
                     activeLiveSession?.close()
+                    activeTinySession?.close()
                     keepForRecovery = samples > 0
-                    withContext(Dispatchers.Main) { onTransientStatus("Aufnahme zu kurz.") }
+                    withContext(Dispatchers.Main) {
+                        onCancelLivePreview()
+                        onTransientStatus("Aufnahme zu kurz.")
+                    }
                 } else {
-                    val liveResult = activeLiveSession?.finishDetailed()
                     val rawPrimary: String
                     val formattedBeamAlts: List<String>
                     val beamBranches: Int
 
-                    if (liveResult != null) {
-                        rawPrimary = GermanNumberNormalizer.normalize(liveResult.text.trim())
-                        formattedBeamAlts = liveResult.alternatives.map { alt ->
-                            SpokenTextFormatter.format(
-                                raw = GermanNumberNormalizer.normalize(alt.trim()),
-                                spokenPunctuation = applySpokenPunct,
-                                removeFillers = applyFillerCleanup
+                    if (hasParakeet) {
+                        activeTinySession?.close()
+                        val liveResult = activeLiveSession?.finishDetailed()
+                        if (liveResult != null) {
+                            rawPrimary = GermanNumberNormalizer.normalize(liveResult.text.trim())
+                            formattedBeamAlts = liveResult.alternatives.map { alt ->
+                                SpokenTextFormatter.format(
+                                    raw = GermanNumberNormalizer.normalize(alt.trim()),
+                                    spokenPunctuation = applySpokenPunct,
+                                    removeFillers = applyFillerCleanup
+                                )
+                            }
+                            beamBranches = liveResult.beamBranches
+                        } else {
+                            val detailed = getOrLoadParakeet().transcribeWavDetailed(
+                                wavFile = tempWav,
+                                personalWords = personalWordsSnapshot
                             )
+                            rawPrimary = detailed.text
+                            formattedBeamAlts = detailed.alternatives.drop(1).map { alt ->
+                                SpokenTextFormatter.format(
+                                    raw = alt.text,
+                                    spokenPunctuation = applySpokenPunct,
+                                    removeFillers = applyFillerCleanup
+                                )
+                            }
+                            beamBranches = detailed.beamBranches
                         }
-                        beamBranches = liveResult.beamBranches
                     } else {
-                        val detailed = getOrLoadParakeet().transcribeWavDetailed(
-                            wavFile = tempWav,
-                            personalWords = personalWordsSnapshot
-                        )
-                        rawPrimary = detailed.text
-                        formattedBeamAlts = detailed.alternatives.drop(1).map { alt ->
-                            SpokenTextFormatter.format(
-                                raw = alt.text,
-                                spokenPunctuation = applySpokenPunct,
-                                removeFillers = applyFillerCleanup
+                        activeLiveSession?.close()
+                        // Standalone 36-MB TinyASR mode: run full-context Beam=4 over the complete WAV
+                        // (falling back to the streaming session flush if WAV re-decode fails).
+                        val streamedFallback = runCatching { activeTinySession?.finish().orEmpty() }.getOrDefault("")
+                        activeTinySession?.close()
+                        val fullPass = runCatching {
+                            getOrLoadTinyAsr().transcribeWav(
+                                wavFile = tempWav,
+                                language = "de",
+                                personalWords = personalWordsSnapshot,
+                                learnedReplacements = learnedReplacementsSnapshot,
+                                beam = TinyAsrNativeEngine.DEFAULT_BEAM
                             )
+                        }.getOrDefault("")
+                        val chosen = fullPass.ifBlank { streamedFallback }
+                        rawPrimary = GermanNumberNormalizer.normalize(chosen.trim())
+                        formattedBeamAlts = if (streamedFallback.isNotBlank() && streamedFallback != chosen) {
+                            listOf(
+                                SpokenTextFormatter.format(
+                                    raw = GermanNumberNormalizer.normalize(streamedFallback.trim()),
+                                    spokenPunctuation = applySpokenPunct,
+                                    removeFillers = applyFillerCleanup
+                                )
+                            )
+                        } else {
+                            emptyList()
                         }
-                        beamBranches = detailed.beamBranches
+                        beamBranches = TinyAsrNativeEngine.DEFAULT_BEAM
                     }
 
                     val formatted = SpokenTextFormatter.format(
@@ -262,12 +439,18 @@ class DictationController(
 
                     if (refined.isBlank()) {
                         keepForRecovery = true
-                        withContext(Dispatchers.Main) { onTransientStatus("Kein Text erkannt – Aufnahme gesichert.") }
+                        withContext(Dispatchers.Main) {
+                            onCancelLivePreview()
+                            onTransientStatus("Kein Text erkannt – Aufnahme gesichert.")
+                        }
                     } else {
                         val delivered = withContext(Dispatchers.Main) { onDeliverText(refined) }
                         if (!delivered) {
                             keepForRecovery = true
-                            withContext(Dispatchers.Main) { onTransientStatus("Kein Textfeld aktiv – Aufnahme gesichert.") }
+                            withContext(Dispatchers.Main) {
+                                onCancelLivePreview()
+                                onTransientStatus("Kein Textfeld aktiv – Aufnahme gesichert.")
+                            }
                         } else {
                             withContext(Dispatchers.Main) { onClearStatus() }
                         }
@@ -275,9 +458,14 @@ class DictationController(
                 }
             } catch (_: Exception) {
                 activeLiveSession?.close()
+                tinyLiveSession?.close()
+                tinyLiveSession = null
                 healthMonitor.recordSpeechState(KeyboardHealthMonitor.SpeechState.LOAD_FAILED)
                 keepForRecovery = tempWav.isFile && tempWav.length() > 44
-                withContext(Dispatchers.Main) { onTransientStatus("Erkennung fehlgeschlagen – Aufnahme gesichert.") }
+                withContext(Dispatchers.Main) {
+                    onCancelLivePreview()
+                    onTransientStatus("Erkennung fehlgeschlagen – Aufnahme gesichert.")
+                }
             } finally {
                 if (keepForRecovery && tempWav.isFile) {
                     val saved = runCatching { recoveryStore.saveCopy(tempWav) }.isSuccess
@@ -296,6 +484,7 @@ class DictationController(
     }
 
     companion object {
-        const val IDLE_UNLOAD_DELAY_MS = 180_000L // 3 minutes idle -> free ~900 MB RAM
+        const val IDLE_UNLOAD_DELAY_MS = 180_000L // 3 minutes idle -> free speech RAM
+        private const val LIVE_PREVIEW_MIN_INTERVAL_MS = 85L
     }
 }

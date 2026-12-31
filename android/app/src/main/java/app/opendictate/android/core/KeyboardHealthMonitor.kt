@@ -34,6 +34,8 @@ class KeyboardHealthMonitor(
     enum class SpeechState(val labelDe: String, val healthy: Boolean) {
         READY_WARM("Parakeet bereit (warm im Speicher)", true),
         READY_IDLE_UNLOADED("Parakeet bereit (RAM geschont, lädt bei Tipp)", true),
+        TINYASR_READY("TinyASR DACH bereit (36 MB · Sofort & Live-Vorschau)", true),
+        HYBRID_READY("Parakeet Pro + TinyASR Live-Vorschau bereit", true),
         NOT_INSTALLED("Noch nicht geladen", false),
         LOAD_FAILED("Fehler beim Laden des Sprachmodells", false)
     }

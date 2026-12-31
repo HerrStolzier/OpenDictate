@@ -73,9 +73,11 @@ wird nicht verarbeitet; sie wird auch gesichert, aber `retry` übergeht sie
 - Eine normale Desktop-Sitzung, die `XDG_RUNTIME_DIR` setzt (systemd tut das).
   Das CLI legt seinen Zustand dort ab und weicht nicht auf `/tmp` aus.
 - Etwa 660 MiB freien Speicherplatz im Home-Verzeichnis für das lokale
-  Sprachmodell (plus je rund 35–55 MiB pro lokalem Übersetzungspaar), oder
-  unter *Erweitert* einen [eigenen Server](#eigenen-server-verwenden) bzw.
-  einen OpenAI-API-Schlüssel ([platform.openai.com](https://platform.openai.com/api-keys)).
+  Sprachmodell (oder ~38 MiB mit dem kompakten Apache-2.0-TinyASR-DACH-Paket
+  unter `~/.local/share/opendictate/models/tinyasr/`, plus je rund 35–55 MiB pro
+  lokalem Übersetzungspaar), oder unter *Erweitert* einen
+  [eigenen Server](#eigenen-server-verwenden) bzw. einen OpenAI-API-Schlüssel
+  ([platform.openai.com](https://platform.openai.com/api-keys)).
 
 ## Installieren
 

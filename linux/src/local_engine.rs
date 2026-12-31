@@ -1049,13 +1049,21 @@ pub fn guess_source_language(text: &str) -> &'static str {
     best_lang
 }
 
-/// Holds loaded ONNX Runtime, Parakeet speech model, and cached translation
-/// pairs inside the warm background worker (or in-process fallback).
+/// Holds loaded ONNX Runtime, Parakeet speech model, compact TinyASR engine,
+/// and cached translation pairs inside the warm background worker (or in-process fallback).
 pub struct LocalModelHost {
     models_root: PathBuf,
     runtime: Option<Runtime>,
     speech: Option<ParakeetEngine>,
+    tinyasr: Option<crate::tinyasr_engine::TinyAsrEngine>,
     pairs: BTreeMap<String, BergamotPair>,
+}
+
+fn prefers_tinyasr(settings: &settings::Settings) -> bool {
+    matches!(
+        settings.model.as_str(),
+        "tinyasr" | "tinyasr-dach-v1" | "local-fast"
+    )
 }
 
 impl LocalModelHost {
@@ -1064,6 +1072,7 @@ impl LocalModelHost {
             models_root,
             runtime: None,
             speech: None,
+            tinyasr: None,
             pairs: BTreeMap::new(),
         }
     }
@@ -1074,6 +1083,7 @@ impl LocalModelHost {
             models_root,
             runtime: Some(runtime),
             speech: None,
+            tinyasr: None,
             pairs: BTreeMap::new(),
         }
     }
@@ -1098,8 +1108,13 @@ impl LocalModelHost {
         spoken_lang: Option<&str>,
         target_lang: Option<&str>,
     ) -> Result<(), String> {
-        if model_store::is_speech_installed(&self.models_root) {
+        if model_store::is_speech_installed(&self.models_root)
+            && (self.runtime.is_some()
+                || model_store::resolve_runtime_lib(&self.models_root).is_some())
+        {
             let _ = self.ensure_speech()?;
+        } else if model_store::is_tinyasr_installed(&self.models_root) {
+            let _ = self.ensure_tinyasr()?;
         }
         if let Some(target) = target_lang {
             let src = spoken_lang.unwrap_or("de");
@@ -1133,6 +1148,16 @@ impl LocalModelHost {
         Ok(self.speech.as_mut().expect("speech loaded"))
     }
 
+    fn ensure_tinyasr(&mut self) -> Result<&mut crate::tinyasr_engine::TinyAsrEngine, String> {
+        if self.tinyasr.is_none() {
+            let engine = crate::tinyasr_engine::TinyAsrEngine::load(&model_store::tinyasr_dir(
+                &self.models_root,
+            ))?;
+            self.tinyasr = Some(engine);
+        }
+        Ok(self.tinyasr.as_mut().expect("tinyasr loaded"))
+    }
+
     fn ensure_pair(&mut self, pair: &str) -> Result<&mut BergamotPair, String> {
         if !model_store::is_pair_installed(&self.models_root, pair) {
             let sz = model_store::pair_total_bytes(pair)
@@ -1162,16 +1187,28 @@ impl LocalModelHost {
         wav_bytes: &[u8],
         settings: &settings::Settings,
     ) -> Result<String, String> {
-        if let Some(lang) = settings.language.as_deref() {
-            if !model_store::speech_supports_language(lang) {
-                return Err(tr!(
-                    "Das lokale Sprachmodell (Parakeet v3) unterstützt die Ausgangssprache `{lang}` nicht (25 europäische Sprachen werden unterstützt).",
-                    "The local speech model (Parakeet v3) does not support source language `{lang}` (25 European languages are supported)."
-                ));
+        let parakeet_ready = model_store::is_speech_installed(&self.models_root)
+            && (self.runtime.is_some()
+                || model_store::resolve_runtime_lib(&self.models_root).is_some());
+        let tinyasr_ready = model_store::is_tinyasr_installed(&self.models_root);
+        let use_tinyasr = tinyasr_ready && (prefers_tinyasr(settings) || !parakeet_ready);
+
+        let raw = if use_tinyasr {
+            let pcm = decode_wav_to_16k_mono(wav_bytes)?;
+            let engine = self.ensure_tinyasr()?;
+            engine.transcribe_pcm16k(&pcm, settings.language.as_deref(), &settings.vocabulary)?
+        } else {
+            if let Some(lang) = settings.language.as_deref() {
+                if !model_store::speech_supports_language(lang) {
+                    return Err(tr!(
+                        "Das lokale Sprachmodell (Parakeet v3) unterstützt die Ausgangssprache `{lang}` nicht (25 europäische Sprachen werden unterstützt).",
+                        "The local speech model (Parakeet v3) does not support source language `{lang}` (25 European languages are supported)."
+                    ));
+                }
             }
-        }
-        let pcm = decode_wav_to_16k_mono(wav_bytes)?;
-        let raw = self.ensure_speech()?.transcribe_pcm16k(&pcm)?;
+            let pcm = decode_wav_to_16k_mono(wav_bytes)?;
+            self.ensure_speech()?.transcribe_pcm16k(&pcm)?
+        };
         let mut cleaned = policy::sanitize_transcript(&raw);
         if settings
             .language
@@ -1229,9 +1266,10 @@ impl LocalModelHost {
 /// for `settings` are already installed on disk. Never downloads anything.
 #[cfg(test)]
 pub fn preflight_check(models_root: &Path, settings: &settings::Settings) -> Result<(), String> {
-    if model_store::resolve_runtime_lib(models_root).is_none()
-        || !model_store::is_speech_installed(models_root)
-    {
+    let parakeet_ready = model_store::resolve_runtime_lib(models_root).is_some()
+        && model_store::is_speech_installed(models_root);
+    let tinyasr_ready = model_store::is_tinyasr_installed(models_root);
+    if !parakeet_ready && !tinyasr_ready {
         let sz = model_store::format_mib(model_store::speech_total_bytes());
         return Err(tr!(
             "Lokales Sprachmodell fehlt ({sz}). Lade es einmalig mit: `opendictate model download speech`.",

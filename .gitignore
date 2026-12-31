@@ -5,6 +5,8 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 linux/target/
+third_party/tinyasr/target/
+third_party/tinyasr-jni/target/
 
 # Local secrets or environment experiments.
 .env

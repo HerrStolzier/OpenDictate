@@ -590,10 +590,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         val speechReady = modelManager.isSpeechModelReady()
-        speechModelStatus.text = if (speechReady) {
-            "Installiert (SHA-256 geprüft, Confidence-Pruned Beam=4 & RAM-Schonmodus aktiv)."
-        } else {
-            "Noch nicht geladen. Einmalig per WLAN laden (~670 MB, CC BY 4.0)."
+        val tinyAsrReady = modelManager.isTinyAsrReady()
+        speechModelStatus.text = when {
+            speechReady && tinyAsrReady ->
+                "Parakeet Pro + TinyASR Live-Vorschau aktiv (SHA-256 geprüft, Beam=4 & RAM-Schonmodus)."
+            speechReady ->
+                "Installiert (SHA-256 geprüft, Confidence-Pruned Beam=4 & RAM-Schonmodus aktiv)."
+            tinyAsrReady ->
+                "TinyASR DACH aktiv (~36 MB Sofort-Engine + Live-Vorschau). Optional: Parakeet Pro (~670 MB) für höchste Genauigkeit."
+            else ->
+                "Noch nicht geladen. Einmalig per WLAN laden (~670 MB, CC BY 4.0)."
         }
         updateSpeechModelButtons(ready = speechReady, downloading = false)
 

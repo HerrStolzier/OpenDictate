@@ -118,7 +118,9 @@ pub fn warm_in_background(language: Option<String>, target_language: Option<Stri
     let Ok(models_root) = paths::models_dir() else {
         return;
     };
-    if !model_store::is_speech_installed(&models_root) {
+    if !model_store::is_speech_installed(&models_root)
+        && !model_store::is_tinyasr_installed(&models_root)
+    {
         return;
     }
     std::thread::spawn(move || {

@@ -65,7 +65,12 @@ def verify_device(serial: str, max_idle_pss_mb: int) -> dict:
     lm_files = {x.strip() for x in rest[0].splitlines() if x.strip()}
     lex_info = rest[1].strip() if len(rest) > 1 else ""
 
-    allowed_dirs = {"parakeet-tdt-0.6b-v3-int8", "dach-typing-lm-v1", "dach-bide-rescorer-v1"}
+    allowed_dirs = {
+        "parakeet-tdt-0.6b-v3-int8",
+        "tinyasr-dach-v1",
+        "dach-typing-lm-v1",
+        "dach-bide-rescorer-v1",
+    }
     orphans = [d for d in model_dirs if d not in allowed_dirs]
     if orphans:
         failures.append(f"Orphan model folders still present in files/models: {orphans}")

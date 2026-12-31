@@ -108,6 +108,35 @@ pub fn speech_dir(models_root: &Path) -> PathBuf {
     models_root.join("speech")
 }
 
+pub fn tinyasr_dir(models_root: &Path) -> PathBuf {
+    models_root.join("tinyasr")
+}
+
+pub fn resolve_tinyasr_files_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let asr_candidates = [
+        "opendictate-dach-v1-qat.tzf.gz",
+        "opendictate-dach-v1.tzf.gz",
+        "opendictate-dach-v1-qat.tzf",
+        "opendictate-dach-v1.tzf",
+        "model.tzf.gz",
+        "model.tzf",
+    ];
+    let vad_candidates = ["silero_vad.onnx.gz", "silero_vad.onnx"];
+    let asr = asr_candidates
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| is_regular_non_symlink(p))?;
+    let vad = vad_candidates
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| is_regular_non_symlink(p))?;
+    Some((asr, vad))
+}
+
+pub fn is_tinyasr_installed(models_root: &Path) -> bool {
+    resolve_tinyasr_files_in_dir(&tinyasr_dir(models_root)).is_some()
+}
+
 pub fn pair_dir(models_root: &Path, pair: &str) -> PathBuf {
     models_root.join("translation").join(pair)
 }
@@ -347,6 +376,15 @@ fn show_status(models_root: &Path) -> Result<(), String> {
             manifest().speech.license
         )
     );
+    if is_tinyasr_installed(models_root) {
+        println!(
+            "{}",
+            t(
+                "Kompakte Spracherkennung (tinyasr · OpenDictate Zapformer DACH, Apache-2.0): geladen",
+                "Compact speech recognition (tinyasr · OpenDictate Zapformer DACH, Apache-2.0): installed"
+            )
+        );
+    }
 
     let installed = installed_pairs(models_root);
     if installed.is_empty() {

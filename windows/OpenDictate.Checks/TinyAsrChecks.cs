@@ -1,0 +1,97 @@
+using System.IO.Compression;
+using System.Text;
+using OpenDictate.Core;
+
+internal static class TinyAsrChecks
+{
+    internal static int Run()
+    {
+        var cases = new (string Name, Action Body)[]
+        {
+            ("TinyASR live event reducer formats partial, commit, and replace paragraph tokens", () =>
+            {
+                var state = new TinyAsrLiveState();
+                state.ApplyEventsJson("""[{"type":"partial","open":[{"text":"Ich","start":0.1,"end":0.3}],"tail":[{"text":"spreche...","start":0.3,"end":0.7}]}]""");
+                Require(state.CommittedText == string.Empty && state.PreviewText == "Ich spreche...");
+
+                state.ApplyEventsJson("""[{"type":"commit","words":[{"text":"Ich","start":0.1,"end":0.3},{"text":"spreche.","start":0.3,"end":0.7}]},{"type":"eou","at":0.9,"p":0.92}]""");
+                Require(state.CommittedText == "Ich spreche." && state.PartialText == string.Empty);
+                Require(state.LastEouProbability is > 0.9f);
+
+                string finalText = state.Finish("""[{"type":"replace","words":[{"text":"Ich","start":0.1,"end":0.3},{"text":"\n\n","start":0.3,"end":0.3,"join":true},{"text":"spreche","start":0.3,"end":0.7},{"text":"!","start":0.7,"end":0.7,"join":true}]}]""");
+                Require(finalText == "Ich\n\nspreche!");
+            }),
+            ("TinyASR audio conditioner removes DC bias and gently boosts quiet speech without cutting outer silence", () =>
+            {
+                float[] raw = new float[32_000];
+                Array.Fill(raw, 0.04f);
+                for (int i = 0; i < 16_000; i++)
+                {
+                    float phase = 2f * MathF.PI * 200f * i / 16_000f;
+                    raw[8_000 + i] = 0.04f + 0.015f * MathF.Sin(phase);
+                }
+                float[] prepared = TinyAsrNativeEngine.PrepareBatchPcm16k(raw);
+                Require(prepared.Length == raw.Length);
+                double mean = 0.0;
+                float peak = 0f;
+                for (int i = 0; i < prepared.Length; i++)
+                {
+                    mean += prepared[i];
+                    if (i >= 8_000 && i < 24_000)
+                        peak = MathF.Max(peak, MathF.Abs(prepared[i]));
+                }
+                mean /= prepared.Length;
+                Require(Math.Abs(mean) < 1e-4 && peak > 0.06f && peak <= 0.98f);
+            }),
+            ("TinyASR vocabulary context hint deduplicates target words and gzip loader unpacks bundles", () =>
+            {
+                string hint = TinyAsrNativeEngine.BuildContextHint(["open diktat -> OpenDictate", "Zürich", "OpenDictate", "x", "sigi -> Siggi"]);
+                Require(hint == "OpenDictate, Zürich, Siggi");
+
+                string dir = Path.Combine(Path.GetTempPath(), "opendictate-tinyasr-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string gzPath = Path.Combine(dir, "opendictate-dach-v1-qat.tzf.gz");
+                    byte[] payload = Encoding.UTF8.GetBytes("TZF7-synthetic-header");
+                    using (var fs = File.Create(gzPath))
+                    using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
+                    {
+                        gz.Write(payload, 0, payload.Length);
+                    }
+                    File.WriteAllBytes(Path.Combine(dir, "silero_vad.onnx"), [1, 2, 3, 4]);
+
+                    var resolved = TinyAsrNativeEngine.ResolveModelFiles(dir);
+                    Require(resolved is not null);
+                    byte[] unpacked = TinyAsrNativeEngine.ReadPlainOrGzip(resolved.Value.AsrPath, 1024);
+                    Require(unpacked.AsSpan().SequenceEqual(payload));
+                }
+                finally
+                {
+                    Directory.Delete(dir, true);
+                }
+            })
+        };
+
+        int failures = 0;
+        foreach (var (name, body) in cases)
+        {
+            try
+            {
+                body();
+                Console.WriteLine($"PASS {name}");
+            }
+            catch (Exception ex)
+            {
+                failures++;
+                Console.WriteLine($"FAIL {name}: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+        return failures;
+    }
+
+    private static void Require(bool condition)
+    {
+        if (!condition) throw new InvalidOperationException("TinyASR check failed.");
+    }
+}

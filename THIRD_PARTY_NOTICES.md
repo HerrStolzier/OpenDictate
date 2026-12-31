@@ -68,6 +68,16 @@ brings `NAudio.Core` 3.1.0 (same author and license) and that brings
 `System.Numerics.Tensors` 9.0.0 (Copyright .NET Foundation and Contributors,
 MIT License). Check these transitive versions again when NAudio is updated.
 
+OpenDictate embeds the zero-dependency [tinyasr](https://github.com/dkaraush/tinyasr)
+runtime (`third_party/tinyasr/`), Copyright Dmytro Karaush and Telegram
+Messenger Inc., licensed under the Apache License 2.0
+([`third_party/tinyasr/LICENSE`](third_party/tinyasr/LICENSE)). When the optional
+compact TinyASR speech pack (`tinyasr-dach-v1` / `tinyasr`) is installed locally,
+it loads an Apache-2.0 INT4 Zapformer model (`opendictate-dach-v1.tzf.gz`) paired
+with [Silero VAD](https://github.com/snakers4/silero-vad) (`silero_vad.onnx`,
+Copyright Silero Team, MIT License); neither model file is bundled in the
+repository.
+
 The Linux CLI's on-device mode downloads these optional components only after
 explicit user confirmation; none of them are part of this repository or the
 compiled binary:

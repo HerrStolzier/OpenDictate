@@ -25,12 +25,20 @@ class ModelManager(private val context: Context) {
 
     val modelsRootDir: File get() = File(context.filesDir, "models")
     val speechDir: File get() = File(modelsRootDir, SPEECH_DIR_NAME)
+    val tinyAsrDir: File get() = File(modelsRootDir, TINYASR_DIR_NAME)
     val typingLmDir: File get() = File(modelsRootDir, TYPING_LM_DIR_NAME)
     val bideRescorerDir: File get() = File(modelsRootDir, BIDE_RESCORER_DIR_NAME)
 
     fun isSpeechModelReady(): Boolean =
         File(speechDir, COMPLETE_MARKER).isFile &&
             REQUIRED_SPEECH_FILES.all { File(speechDir, it).isFile }
+
+    fun isTinyAsrFilesPresent(): Boolean = resolveTinyAsrFiles(tinyAsrDir) != null
+
+    fun isTinyAsrReady(): Boolean =
+        isTinyAsrFilesPresent() && TinyAsrNativeEngine.isNativeRuntimeAvailable()
+
+    fun isAnySpeechModelReady(): Boolean = isSpeechModelReady() || isTinyAsrReady()
 
     fun isTypingLmReady(): Boolean =
         File(typingLmDir, TYPING_LM_ONNX).isFile &&
@@ -69,7 +77,12 @@ class ModelManager(private val context: Context) {
     fun cleanupOrphans(nowMs: Long = System.currentTimeMillis()): Long {
         val root = modelsRootDir
         if (!root.isDirectory) return 0L
-        val allowedDirs = setOf(SPEECH_DIR_NAME, TYPING_LM_DIR_NAME, BIDE_RESCORER_DIR_NAME)
+        val allowedDirs = setOf(
+            SPEECH_DIR_NAME,
+            TINYASR_DIR_NAME,
+            TYPING_LM_DIR_NAME,
+            BIDE_RESCORER_DIR_NAME
+        )
         var freedBytes = 0L
 
         for (child in root.listFiles().orEmpty()) {
@@ -232,6 +245,7 @@ class ModelManager(private val context: Context) {
 
     companion object {
         const val SPEECH_DIR_NAME = "parakeet-tdt-0.6b-v3-int8"
+        const val TINYASR_DIR_NAME = "tinyasr-dach-v1"
         const val TYPING_LM_DIR_NAME = "dach-typing-lm-v1"
         const val BIDE_RESCORER_DIR_NAME = "dach-bide-rescorer-v1"
         const val TYPING_LM_ONNX = "opendictate_typing_lm_int8.onnx"
@@ -240,6 +254,37 @@ class ModelManager(private val context: Context) {
         const val VOCAB_TSV = "vocab.tsv"
         private const val COMPLETE_MARKER = ".complete"
         private const val STALE_PART_MAX_AGE_MS = 3_600_000L
+
+        private val TINYASR_MODEL_CANDIDATES = listOf(
+            "opendictate-dach-v1-qat.tzf.gz",
+            "opendictate-dach-v1.tzf.gz",
+            "opendictate-dach-v1-qat.tzf",
+            "opendictate-dach-v1.tzf",
+            "model.tzf.gz",
+            "model.tzf"
+        )
+        private val TINYASR_VAD_CANDIDATES = listOf(
+            "silero_vad.onnx.gz",
+            "silero_vad.onnx"
+        )
+        private val TINYASR_PARA_CANDIDATES = listOf(
+            "tinypar.tpar.gz",
+            "tinypar.tpar"
+        )
+
+        fun resolveTinyAsrFiles(dir: File): Triple<File, File, File?>? {
+            if (!dir.isDirectory) return null
+            val asr = TINYASR_MODEL_CANDIDATES
+                .map { File(dir, it) }
+                .firstOrNull { it.isFile && it.length() > 0L } ?: return null
+            val vad = TINYASR_VAD_CANDIDATES
+                .map { File(dir, it) }
+                .firstOrNull { it.isFile && it.length() > 0L } ?: return null
+            val para = TINYASR_PARA_CANDIDATES
+                .map { File(dir, it) }
+                .firstOrNull { it.isFile && it.length() > 0L }
+            return Triple(asr, vad, para)
+        }
 
         private val REQUIRED_SPEECH_FILES = listOf(
             "nemo128.onnx",

@@ -746,6 +746,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tinyasr",
  "ureq",
 ]
 
@@ -1060,6 +1061,10 @@ dependencies = [
  "quote",
  "syn 3.0.6",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

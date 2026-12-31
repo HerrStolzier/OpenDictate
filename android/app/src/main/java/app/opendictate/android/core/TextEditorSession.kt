@@ -56,12 +56,22 @@ class TextEditorSession(
 ) {
     private var useComposing: Boolean = true
     private var composingWord: String = ""
+    private var dictationPreview: String = ""
     private var lastSwipedInsertion: String? = null
 
     val textBeforeCursor: String get() = buffer.text
     val afterWordFragment: String get() = buffer.afterWordFragment
     val currentComposingWord: String get() = composingWord
+    val hasDictationPreview: Boolean get() = dictationPreview.isNotEmpty()
     val isMidWord: Boolean get() = buffer.afterWordFragment.isNotEmpty()
+
+    /** Returns the committed editor prefix immediately preceding any active live dictation preview. */
+    fun textBeforeDictationPreview(): String =
+        if (dictationPreview.isNotEmpty() && buffer.text.endsWith(dictationPreview)) {
+            buffer.text.dropLast(dictationPreview.length)
+        } else {
+            buffer.text
+        }
 
     fun currentWordBeforeCursor(): String = AutocorrectEngine.currentWordBefore(buffer.text)
     fun fullWordAtCursor(): String = buffer.fullWordAtCursor()
@@ -81,6 +91,7 @@ class TextEditorSession(
     ) {
         useComposing = useComposingRegion
         composingWord = ""
+        dictationPreview = ""
         lastSwipedInsertion = null
         if (!restarting) {
             buffer.clearRecentAutoCorrections()
@@ -91,6 +102,7 @@ class TextEditorSession(
 
     fun syncFromEditor(bridge: EditorBridge?) {
         composingWord = ""
+        dictationPreview = ""
         lastSwipedInsertion = null
         val before = bridge?.getTextBeforeCursor(LocalTextBuffer.MAX_LEN)
         val after = bridge?.getTextAfterCursor(32)
@@ -105,19 +117,58 @@ class TextEditorSession(
         if (!buffer.onEditorSelectionUpdate(newSelStart, newSelEnd)) {
             return false
         }
-        if (composingWord.isNotEmpty()) {
+        if (composingWord.isNotEmpty() || dictationPreview.isNotEmpty()) {
             bridge?.finishComposingText()
             composingWord = ""
+            dictationPreview = ""
         }
         syncFromEditor(bridge)
         return true
     }
 
     fun finishComposing(bridge: EditorBridge?) {
-        if (composingWord.isNotEmpty()) {
+        if (composingWord.isNotEmpty() || dictationPreview.isNotEmpty()) {
             bridge?.finishComposingText()
             composingWord = ""
+            dictationPreview = ""
         }
+    }
+
+    /**
+     * Updates the underlined live-streaming dictation preview in place using Android's
+     * native composing span (`setComposingText`), avoiding any `deleteSurroundingText` flicker.
+     */
+    fun updateDictationPreview(bridge: EditorBridge, preview: String) {
+        if (!useComposing || buffer.hasSelectionRange) return
+        val normalized = preview.trim()
+        if (normalized.isEmpty()) {
+            clearDictationPreview(bridge)
+            return
+        }
+        if (dictationPreview.isEmpty() && composingWord.isNotEmpty()) {
+            finishComposing(bridge)
+        }
+        if (normalized == dictationPreview) return
+        val prevLen = dictationPreview.length
+        dictationPreview = normalized
+        lastSwipedInsertion = null
+        bridge.setComposingText(normalized, 1)
+        if (prevLen > 0) {
+            buffer.replaceTrailing(prevLen, normalized)
+        } else {
+            buffer.append(normalized)
+        }
+        buffer.noteImeReplace(prevLen, normalized.length)
+    }
+
+    /** Removes any uncommitted live dictation preview when recording is cancelled or too short. */
+    fun clearDictationPreview(bridge: EditorBridge) {
+        val prevLen = dictationPreview.length
+        if (prevLen == 0) return
+        dictationPreview = ""
+        bridge.commitText("", 1)
+        buffer.deleteLast(prevLen)
+        buffer.noteImeReplace(prevLen, 0)
     }
 
     fun typeCharacter(bridge: EditorBridge, text: String) {
@@ -402,6 +453,16 @@ class TextEditorSession(
 
     fun commitRawText(bridge: EditorBridge, text: String) {
         if (text.isEmpty()) return
+        if (dictationPreview.isNotEmpty()) {
+            val prevLen = dictationPreview.length
+            dictationPreview = ""
+            lastSwipedInsertion = null
+            // Single atomic commitText replaces the active composing preview cleanly.
+            bridge.commitText(text, 1)
+            buffer.replaceTrailing(prevLen, text)
+            buffer.noteImeReplace(prevLen, text.length)
+            return
+        }
         finishComposing(bridge)
         lastSwipedInsertion = null
         bridge.commitText(text, 1)

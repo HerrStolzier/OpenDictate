@@ -22,6 +22,7 @@ mod setup;
 mod shortcut;
 mod spoken_numbers;
 mod state;
+mod tinyasr_engine;
 mod transcribe;
 mod translate;
 mod usage;
