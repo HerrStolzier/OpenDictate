@@ -48,13 +48,17 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertFalse(AppSettings.needsAPIKey)
     }
 
-    func testParakeetNeedsNoKeyButDoesNotTranslate() {
-        set(AppSettings.recognitionKey, Engine.parakeet.rawValue)
-        XCTAssertFalse(AppSettings.needsAPIKey)
-        set(AppSettings.translationTargetKey, "en")
-        set(AppSettings.translationEngineKey, Engine.parakeet.rawValue)
-        XCTAssertEqual(AppSettings.translationEngine, .service)
-        XCTAssertTrue(AppSettings.needsAPIKey)
+    func testParakeetAndTinyAsrNeedNoKeyButDoNotTranslate() {
+        for engine in [Engine.parakeet, Engine.tinyAsr] {
+            set(AppSettings.recognitionKey, engine.rawValue)
+            XCTAssertFalse(AppSettings.needsAPIKey)
+            set(AppSettings.translationTargetKey, "en")
+            set(AppSettings.translationEngineKey, engine.rawValue)
+            XCTAssertEqual(AppSettings.translationEngine, .service)
+            XCTAssertTrue(AppSettings.needsAPIKey)
+            UserDefaults.standard.removeObject(forKey: AppSettings.translationTargetKey)
+            UserDefaults.standard.removeObject(forKey: AppSettings.translationEngineKey)
+        }
     }
 
     func testServerOnThisDeviceGetsNoKey() throws {

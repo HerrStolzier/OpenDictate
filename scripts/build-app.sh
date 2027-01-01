@@ -117,6 +117,17 @@ cp "$ICON_SOURCE" "$APP/Contents/Resources/OpenDictateIcon.png"
 mkdir -p "$APP/Contents/Resources/Fonts"
 cp "$ROOT"/design/fonts/*.ttf "$ROOT/design/fonts/OFL.txt" "$APP/Contents/Resources/Fonts/"
 
+TINYASR_HOST_DYLIB="$ROOT/.build/tinyasr-native/host/libopendictate_tinyasr_jni.dylib"
+HAS_EMBEDDED_TINYASR_DYLIB=0
+if [[ -f "$TINYASR_HOST_DYLIB" ]]; then
+  if [[ "$BUILD_MODE" != "release" || "$(lipo -archs "$TINYASR_HOST_DYLIB")" == "arm64" ]]; then
+    mkdir -p "$APP/Contents/Frameworks"
+    cp "$TINYASR_HOST_DYLIB" "$APP/Contents/Frameworks/libopendictate_tinyasr_jni.dylib"
+    chmod 755 "$APP/Contents/Frameworks/libopendictate_tinyasr_jni.dylib"
+    HAS_EMBEDDED_TINYASR_DYLIB=1
+  fi
+fi
+
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
 sips -z 16 16 "$ICON_SOURCE" --out "$ICONSET/icon_16x16.png" >/dev/null
@@ -202,9 +213,13 @@ else
 fi
 
 SIGN_ARGS+=(--entitlements "$ROOT/Assets/OpenDictate.entitlements")
+DYLIB_SIGN_ARGS=("${HELPER_SIGN_ARGS[@]}")
 HELPER_SIGN_ARGS+=(--identifier OpenDictateKeychainHelper)
 
 clear_xattrs
+if [[ "$HAS_EMBEDDED_TINYASR_DYLIB" == "1" ]]; then
+  codesign "${DYLIB_SIGN_ARGS[@]}" "$APP/Contents/Frameworks/libopendictate_tinyasr_jni.dylib"
+fi
 codesign "${HELPER_SIGN_ARGS[@]}" "$APP/Contents/Helpers/OpenDictateKeychainHelper"
 if ! codesign "${SIGN_ARGS[@]}" "$APP" 2>/dev/null; then
   clear_xattrs

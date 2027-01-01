@@ -1,4 +1,5 @@
 import UIKit
+
 #if DEBUG
     import os
 #endif
@@ -926,7 +927,12 @@ final class KeyboardViewController: UIInputViewController {
         case .ready:
             let minutes = max(1, Int(((snapshot.warmUntil - now) / 60).rounded(.up)))
             return Self.pick("Microphone warm · \(minutes) min", "Mikro warm · noch \(minutes) min")
-        case .recording: return Self.pick("Listening …", "Hört zu …")
+        case .recording:
+            if let preview = snapshot.previewText, !preview.isEmpty, snapshot.jobID == jobID {
+                let clipped = preview.count > 44 ? "…" + String(preview.suffix(43)) : preview
+                return "🎙 \(clipped)"
+            }
+            return Self.pick("Listening …", "Hört zu …")
         case .writing: return Self.pick("Writing …", "Schreibt …")
         }
     }

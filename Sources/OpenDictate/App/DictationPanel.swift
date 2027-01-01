@@ -199,7 +199,7 @@ final class DictationPanel: NSWindowController {
 
     /// Where a confirmed resend goes.
     enum RetryTarget {
-        case openAI, server
+        case onThisMac, openAI, server
         /// OpenAI for this one recording, after the own server did not take it.
         case openAIInstead
     }
@@ -209,6 +209,7 @@ final class DictationPanel: NSWindowController {
         retryTarget = target
         let destination: String =
             switch target {
+            case .onThisMac: "Die Aufnahme wird lokal auf diesem Mac mit TinyASR DACH (31 MB) erkannt."
             case .openAI: "Die Aufnahme geht nochmal an OpenAI und kostet dort wieder."
             case .server: "Die Aufnahme geht nochmal an deinen eigenen Server."
             case .openAIInstead:

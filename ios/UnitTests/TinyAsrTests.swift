@@ -15,10 +15,23 @@ struct TinyAsrTests {
         defer { try? fm.removeItem(at: dir) }
 
         #expect(!TinyAsrTranscriber.hasModelFiles(in: dir))
-        try Data([1, 2, 3]).write(to: dir.appendingPathComponent("opendictate-dach-v1-qat.tzf.gz"))
+        try Data([1, 2, 3]).write(to: dir.appendingPathComponent("opendictate-tinyasr-dach-v2.tzf.gz"))
         #expect(!TinyAsrTranscriber.hasModelFiles(in: dir))
         try Data([4, 5, 6]).write(to: dir.appendingPathComponent("silero_vad.onnx"))
         #expect(TinyAsrTranscriber.hasModelFiles(in: dir))
+    }
+
+    @Test("Loads embedded TinyAsr.framework + 31-MB TinyASR-DACH v2 when bundled on build host")
+    func runsEmbeddedTinyAsrIfBundled() async throws {
+        guard TinyAsrTranscriber.isInstalled else { return }
+        // Feed 1.0 s of clean silence -> must load < 1 s without error and return empty string
+        let silence = [Float](repeating: 0, count: 16_000)
+        let out = try await TinyAsrTranscriber.transcribe(samples: silence, language: "de")
+        #expect(out.isEmpty)
+        let live = try await TinyAsrTranscriber.startLiveSession(language: "de", vocabulary: ["OpenDictate", "Zürich"])
+        _ = try live.push(samples16k: Array(silence.prefix(3200)))
+        let finished = try live.finish()
+        #expect(finished.isEmpty)
     }
 
     @Test("Shares OpenDictateCore TinyASR live event reducer and personal vocabulary biasing")

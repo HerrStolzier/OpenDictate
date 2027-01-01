@@ -171,10 +171,15 @@ private final class TinyAsrDylib: @unchecked Sendable {
             candidates.append((frameworks as NSString).appendingPathComponent("libopendictate_tinyasr_jni.dylib"))
             candidates.append((frameworks as NSString).appendingPathComponent("libtinyasr.dylib"))
         }
+        let bundleFrameworks = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        candidates.append(bundleFrameworks.appendingPathComponent("libopendictate_tinyasr_jni.dylib").path)
+        candidates.append(bundleFrameworks.appendingPathComponent("libtinyasr.dylib").path)
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let dir = appSupport.appendingPathComponent("OpenDictate/models/tinyasr", isDirectory: true)
-            candidates.append(dir.appendingPathComponent("libopendictate_tinyasr_jni.dylib").path)
-            candidates.append(dir.appendingPathComponent("libtinyasr.dylib").path)
+            for rel in ["OpenDictate/Models/tinyasr-dach-v2", "OpenDictate/models/tinyasr"] {
+                let dir = appSupport.appendingPathComponent(rel, isDirectory: true)
+                candidates.append(dir.appendingPathComponent("libopendictate_tinyasr_jni.dylib").path)
+                candidates.append(dir.appendingPathComponent("libtinyasr.dylib").path)
+            }
         }
         let cwd = FileManager.default.currentDirectoryPath
         candidates.append(
@@ -266,12 +271,100 @@ public final class TinyAsrTranscriber: @unchecked Sendable {
 
     public static func defaultModelDirectory() -> URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("OpenDictate/models/tinyasr", isDirectory: true)
+            .appendingPathComponent("OpenDictate/Models/tinyasr-dach-v2", isDirectory: true)
     }
 
-    public static func isModelInstalled(in directory: URL? = defaultModelDirectory()) -> Bool {
-        guard let directory else { return false }
-        return isRuntimeAvailable && resolveModelFiles(in: directory) != nil
+    public static func candidateModelDirectories() -> [URL] {
+        var dirs: [URL] = []
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("TinyASRModels", isDirectory: true) {
+            dirs.append(bundled)
+        }
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            dirs.append(appSupport.appendingPathComponent("OpenDictate/Models/tinyasr-dach-v2", isDirectory: true))
+            dirs.append(appSupport.appendingPathComponent("OpenDictate/models/tinyasr", isDirectory: true))
+        }
+        return dirs
+    }
+
+    public static func resolvedModelDirectory() -> URL? {
+        candidateModelDirectories().first { resolveModelFiles(in: $0) != nil }
+    }
+
+    public static func isModelInstalled(in directory: URL? = nil) -> Bool {
+        guard isRuntimeAvailable else { return false }
+        if let directory {
+            return resolveModelFiles(in: directory) != nil
+        }
+        return resolvedModelDirectory() != nil
+    }
+
+    private static let sharedLock = NSLock()
+    private nonisolated(unsafe) static var cachedShared: (dir: URL, instance: TinyAsrTranscriber)?
+
+    public static func shared() throws -> TinyAsrTranscriber {
+        guard isRuntimeAvailable else { throw TinyAsrError.runtimeUnavailable }
+        guard let dir = resolvedModelDirectory() else {
+            let fallback =
+                defaultModelDirectory()?.path ?? "~/Library/Application Support/OpenDictate/Models/tinyasr-dach-v2"
+            throw TinyAsrError.modelFilesMissing(fallback)
+        }
+        sharedLock.lock()
+        defer { sharedLock.unlock() }
+        if let cached = cachedShared, cached.dir == dir {
+            return cached.instance
+        }
+        let loaded = try TinyAsrTranscriber(directory: dir)
+        cachedShared = (dir, loaded)
+        return loaded
+    }
+
+    public static func warmInBackground() {
+        guard isModelInstalled() else { return }
+        Task.detached(priority: .utility) {
+            _ = try? shared()
+        }
+    }
+
+    public static func parseVocabularyEntries(_ prompt: String?) -> [String] {
+        guard let prompt else { return [] }
+        return
+            prompt
+            .components(separatedBy: CharacterSet(charactersIn: ",;\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    public static func transcribeLocalFile(
+        audioURL: URL,
+        language: String?,
+        prompt: String?
+    ) async throws -> String {
+        let vocab = parseVocabularyEntries(prompt)
+        let raw = try await Task.detached(priority: .userInitiated) {
+            let engine = try shared()
+            let pcm = try decodeAudioTo16kMono(url: audioURL)
+            return try engine.transcribe(samples16k: pcm, language: language, vocabulary: vocab)
+        }.value
+        if language == nil || language?.lowercased().hasPrefix("de") == true {
+            return TranscriptText.sanitize(SpokenNumbers.written(raw))
+        }
+        return TranscriptText.sanitize(raw)
+    }
+
+    public static func transcribeLocalData(
+        audioData: Data,
+        filename: String,
+        language: String?,
+        prompt: String?
+    ) async throws -> String {
+        let ext = (filename as NSString).pathExtension
+        let suffix = ext.isEmpty ? "m4a" : ext
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opendictate-tinyasr-retry-\(UUID().uuidString).\(suffix)")
+        try audioData.write(to: tempURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        return try await transcribeLocalFile(audioURL: tempURL, language: language, prompt: prompt)
     }
 
     public func supportsLanguage(_ code: String) -> Bool {
@@ -451,6 +544,11 @@ public final class TinyAsrTranscriber: @unchecked Sendable {
     private static func resolveModelFiles(in directory: URL) -> (asr: URL, vad: URL, para: URL?)? {
         let fm = FileManager.default
         let asrNames = [
+            "opendictate-tinyasr-dach-v2.tzf.gz",
+            "opendictate-tinyasr-dach-v2-schweiz.tzf.gz",
+            "opendictate-tinyasr-dach-en-v2.tzf.gz",
+            "opendictate-dach-v2.tzf.gz",
+            "opendictate-tinyasr-dach-v2.tzf",
             "opendictate-dach-v1-qat.tzf.gz",
             "opendictate-dach-v1.tzf.gz",
             "opendictate-dach-v1-qat.tzf",

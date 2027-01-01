@@ -43,6 +43,23 @@ enum AppSettings {
     /// A server on this iPhone takes no key either.
     static var needsAPIKey: Bool { !sendsNothing && !(endpoint?.isLoopback ?? false) }
 
+    static var vocabularyWords: [String] {
+        string(vocabularyPromptKey)
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// On a fresh key-less install where the 31-MB TinyASR-DACH v2 model is bundled,
+    /// select TinyASR automatically so offline dictation works out-of-the-box at 0 seconds.
+    static func adoptBundledTinyAsrIfUnconfigured() {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: recognitionKey) == nil else { return }
+        guard KeychainStore.apiKey() == nil, string(serverAddressKey).isEmpty else { return }
+        guard TinyAsrTranscriber.isInstalled else { return }
+        defaults.set(Engine.tinyAsr.rawValue, forKey: recognitionKey)
+    }
+
     /// What "the service" is right now, for the settings.
     /// An address that does not work still names the server: nothing falls back to OpenAI.
     static var serviceName: String {
@@ -56,6 +73,8 @@ enum Engine: String, Sendable {
     case service = ""
     /// Apple's models on this iPhone, see `OnDeviceTranscriber` and `OnDeviceTranslator`.
     case onDevice = "device"
+    /// OpenDictate's compact 31-MB TinyASR-DACH v2 model on this iPhone (Apache-2.0, instant offline + live preview).
+    case tinyAsr = "tinyasr"
     /// NVIDIA's Parakeet on this iPhone, for recognition only, see `ParakeetTranscriber`.
     case parakeet
 }

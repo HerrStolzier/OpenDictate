@@ -24,7 +24,27 @@ public sealed class ProviderSession : IDisposable
 
     public async Task<string> ProcessAsync(ReadOnlyMemory<byte> verifiedWave, string? key, DictationSettings settings, CancellationToken token)
     {
-        string text = await transcriber.TranscribeAsync(verifiedWave, key, settings, token);
+        string text;
+        bool isLocalTranscription = settings.UsesOnDevicePc;
+        if (isLocalTranscription)
+        {
+            DictationSettings.ValidateVocabulary(settings.Vocabulary);
+            if (settings.Language is not null) DictationSettings.ValidateLanguage(settings.Language);
+            token.ThrowIfCancellationRequested();
+            text = await Task.Run(() =>
+            {
+                var engine = TinyAsrNativeEngine.GetShared();
+                string raw = engine.TranscribeWavBytes(
+                    verifiedWave.Span,
+                    settings.Language ?? "de",
+                    settings.Vocabulary);
+                return TinyAsrNativeEngine.ApplyVocabularyReplacements(raw, settings.Vocabulary);
+            }, token).ConfigureAwait(false);
+        }
+        else
+        {
+            text = await transcriber.TranscribeAsync(verifiedWave, key, settings, token);
+        }
         UsageTranslation? usage = null;
         if (text.Length > 0 && settings.TargetLanguage is { } target)
         {
@@ -41,7 +61,8 @@ public sealed class ProviderSession : IDisposable
             {
                 try
                 {
-                    receipt = await ledger.RecordAsync(server.IsCustom, settings.Model,
+                    string recordedModel = isLocalTranscription ? "opendictate-tinyasr-dach-v2" : settings.Model;
+                    receipt = await ledger.RecordAsync(isLocalTranscription || server.IsCustom, recordedModel,
                         (verifiedWave.Length - 44) / (PcmJournal.SampleRate * 2.0), usage, token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)

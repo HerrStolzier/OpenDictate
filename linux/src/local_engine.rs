@@ -97,7 +97,7 @@ pub fn decode_wav_to_16k_mono(wav_bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(resample_to_16k(&mono, spec.sample_rate))
 }
 
-fn resample_to_16k(mono: &[f32], src_rate: u32) -> Vec<f32> {
+pub(crate) fn resample_to_16k(mono: &[f32], src_rate: u32) -> Vec<f32> {
     if mono.is_empty() {
         return Vec::new();
     }
@@ -1059,11 +1059,23 @@ pub struct LocalModelHost {
     pairs: BTreeMap<String, BergamotPair>,
 }
 
-fn prefers_tinyasr(settings: &settings::Settings) -> bool {
-    matches!(
-        settings.model.as_str(),
-        "tinyasr" | "tinyasr-dach-v1" | "local-fast"
-    )
+pub(crate) fn prefers_tinyasr(settings: &settings::Settings) -> bool {
+    settings.prefers_tinyasr()
+        || matches!(
+            settings.model.as_str(),
+            "tinyasr" | "tinyasr-dach-v2" | "tinyasr-dach-v1" | "local-fast"
+        )
+}
+
+pub(crate) fn should_use_tinyasr(
+    models_root: &Path,
+    has_loaded_runtime: bool,
+    settings: &settings::Settings,
+) -> bool {
+    let parakeet_ready = model_store::is_speech_installed(models_root)
+        && (has_loaded_runtime || model_store::resolve_runtime_lib(models_root).is_some());
+    let tinyasr_ready = model_store::is_tinyasr_installed(models_root);
+    tinyasr_ready && (prefers_tinyasr(settings) || !parakeet_ready)
 }
 
 impl LocalModelHost {
@@ -1107,11 +1119,14 @@ impl LocalModelHost {
         &mut self,
         spoken_lang: Option<&str>,
         target_lang: Option<&str>,
+        prefer_tinyasr: bool,
     ) -> Result<(), String> {
-        if model_store::is_speech_installed(&self.models_root)
+        let parakeet_ready = model_store::is_speech_installed(&self.models_root)
             && (self.runtime.is_some()
-                || model_store::resolve_runtime_lib(&self.models_root).is_some())
-        {
+                || model_store::resolve_runtime_lib(&self.models_root).is_some());
+        if prefer_tinyasr && model_store::is_tinyasr_installed(&self.models_root) {
+            let _ = self.ensure_tinyasr()?;
+        } else if parakeet_ready {
             let _ = self.ensure_speech()?;
         } else if model_store::is_tinyasr_installed(&self.models_root) {
             let _ = self.ensure_tinyasr()?;
@@ -1148,6 +1163,12 @@ impl LocalModelHost {
         Ok(self.speech.as_mut().expect("speech loaded"))
     }
 
+    pub fn ensure_tinyasr_engine(
+        &mut self,
+    ) -> Result<&mut crate::tinyasr_engine::TinyAsrEngine, String> {
+        self.ensure_tinyasr()
+    }
+
     fn ensure_tinyasr(&mut self) -> Result<&mut crate::tinyasr_engine::TinyAsrEngine, String> {
         if self.tinyasr.is_none() {
             let engine = crate::tinyasr_engine::TinyAsrEngine::load(&model_store::tinyasr_dir(
@@ -1182,16 +1203,25 @@ impl LocalModelHost {
         Ok(self.pairs.get_mut(pair).expect("pair loaded"))
     }
 
+    pub fn postprocess_transcript(
+        raw: &str,
+        spoken_language: Option<&str>,
+        vocabulary: &[String],
+    ) -> String {
+        let mut cleaned = policy::sanitize_transcript(raw);
+        if spoken_language.is_none_or(|l| model_store::primary_lang(l) == "de") {
+            cleaned = spoken_numbers::written(&cleaned);
+        }
+        cleaned = spoken_numbers::apply_vocabulary(&cleaned, vocabulary);
+        policy::sanitize_transcript(&cleaned)
+    }
+
     pub fn transcribe_wav(
         &mut self,
         wav_bytes: &[u8],
         settings: &settings::Settings,
     ) -> Result<String, String> {
-        let parakeet_ready = model_store::is_speech_installed(&self.models_root)
-            && (self.runtime.is_some()
-                || model_store::resolve_runtime_lib(&self.models_root).is_some());
-        let tinyasr_ready = model_store::is_tinyasr_installed(&self.models_root);
-        let use_tinyasr = tinyasr_ready && (prefers_tinyasr(settings) || !parakeet_ready);
+        let use_tinyasr = should_use_tinyasr(&self.models_root, self.runtime.is_some(), settings);
 
         let raw = if use_tinyasr {
             let pcm = decode_wav_to_16k_mono(wav_bytes)?;
@@ -1209,16 +1239,11 @@ impl LocalModelHost {
             let pcm = decode_wav_to_16k_mono(wav_bytes)?;
             self.ensure_speech()?.transcribe_pcm16k(&pcm)?
         };
-        let mut cleaned = policy::sanitize_transcript(&raw);
-        if settings
-            .language
-            .as_deref()
-            .is_none_or(|l| model_store::primary_lang(l) == "de")
-        {
-            cleaned = spoken_numbers::written(&cleaned);
-        }
-        cleaned = spoken_numbers::apply_vocabulary(&cleaned, &settings.vocabulary);
-        Ok(policy::sanitize_transcript(&cleaned))
+        Ok(Self::postprocess_transcript(
+            &raw,
+            settings.language.as_deref(),
+            &settings.vocabulary,
+        ))
     }
 
     pub fn translate(

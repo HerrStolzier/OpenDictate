@@ -47,6 +47,8 @@ final class KeyboardDictation {
     /// The recording behind the text the keyboard has not confirmed yet.
     @ObservationIgnored private var unconfirmed: (resultID: String, url: URL)?
     @ObservationIgnored private var liveChunks: LiveChunkSession?
+    @ObservationIgnored private var tinyAsrStream: TinyAsrKeyboardStream?
+    @ObservationIgnored private var activeUsesTinyAsr = false
     @ObservationIgnored private var duration = WarmDuration.standard
     private static let log = Logger(subsystem: "app.opendictate.ios", category: "keyboard")
 
@@ -89,7 +91,9 @@ final class KeyboardDictation {
             if AVAudioApplication.shared.recordPermission == .undetermined {
                 _ = await Recorder.requestPermission()
             }
-            guard ParakeetTranscriber.isInstalled else { throw DictationFailure.localModelMissing }
+            guard TinyAsrTranscriber.isInstalled || ParakeetTranscriber.isInstalled else {
+                throw DictationFailure.localModelMissing
+            }
             guard phase == .off, !DictationRunner.shared.isBusy else { return }
             // In front the app can record without one; only the background needs it.
             if UIApplication.shared.applicationState == .active {
@@ -107,7 +111,11 @@ final class KeyboardDictation {
             problem = DictationFailure(error).message
             throw DictationFailure(error)
         }
-        ParakeetTranscriber.prepare()
+        if Self.prefersTinyAsr {
+            TinyAsrTranscriber.prepare()
+        } else {
+            ParakeetTranscriber.prepare()
+        }
         // Nothing of an earlier session, a text included, carries over.
         snapshot = .off
         phase = .ready
@@ -218,23 +226,52 @@ final class KeyboardDictation {
         }
     }
 
+    private static var prefersTinyAsr: Bool {
+        if AppSettings.recognition == .tinyAsr, TinyAsrTranscriber.isInstalled { return true }
+        if AppSettings.recognition == .parakeet, ParakeetTranscriber.isInstalled { return false }
+        if TinyAsrTranscriber.isInstalled { return true }
+        return false
+    }
+
+    private func updateLivePreview(_ preview: String, job: String) {
+        guard phase == .recording, snapshot.jobID == job else { return }
+        let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, snapshot.previewText != trimmed else { return }
+        snapshot.previewText = trimmed
+        publish()
+    }
+
     private func startRecording(job: String, document: String?) {
         guard phase == .ready, !DictationRunner.shared.isBusy else { return }
         snapshot.jobID = job
         snapshot.document = document
         snapshot.message = nil
         snapshot.text = nil
+        snapshot.previewText = nil
         snapshot.resultID = nil
-        let session = LiveChunkSession()
+        let useTiny = Self.prefersTinyAsr
+        activeUsesTinyAsr = useTiny
+        let tinyStream =
+            useTiny
+            ? TinyAsrKeyboardStream(vocabulary: AppSettings.vocabularyWords) { preview in
+                Task { @MainActor in KeyboardDictation.shared.updateLivePreview(preview, job: job) }
+            } : nil
+        let session = useTiny ? nil : LiveChunkSession()
         do {
             try microphone.beginCapture(into: store.newRecordingURL()) { samples16k, db in
-                session.feed(samples16k: samples16k, db: db)
+                if let tinyStream {
+                    tinyStream.feed(samples16k: samples16k)
+                } else {
+                    session?.feed(samples16k: samples16k, db: db)
+                }
             }
         } catch {
-            session.cancel()
+            tinyStream?.cancel()
+            session?.cancel()
             report(DictationFailure(error))
             return
         }
+        tinyAsrStream = tinyStream
         liveChunks = session
         phase = .recording
         snapshot.recordingSince = Date().timeIntervalSince1970
@@ -249,18 +286,24 @@ final class KeyboardDictation {
         limitTimer?.invalidate()
         limitTimer = nil
         let chunks = liveChunks
+        let tinyStream = tinyAsrStream
+        let useTiny = activeUsesTinyAsr
         liveChunks = nil
+        tinyAsrStream = nil
         guard let capture = microphone.endCapture() else {
+            tinyStream?.cancel()
             chunks?.cancel()
+            snapshot.previewText = nil
             phase = .ready
             publish()
             return
         }
         phase = .writing
         snapshot.recordingSince = nil
+        snapshot.previewText = nil
         publish()
         let stoppedAt = Date()
-        // The app may go to the background while Parakeet writes.
+        // The app may go to the background while the local model writes.
         var background = UIBackgroundTaskIdentifier.invalid
         background = UIApplication.shared.beginBackgroundTask(withName: "Keyboard dictation") {
             // The recording is kept already; only the text is lost.
@@ -273,22 +316,27 @@ final class KeyboardDictation {
         let kept = store.keep(capture.url, retryable: !tooShort)
         do {
             guard !tooShort else {
+                tinyStream?.cancel()
                 chunks?.cancel()
                 throw DictationFailure.tooShort
             }
             let heardSpeech = await Task.detached { SpeechCheck.heardSpeech(at: kept) }.value
             guard heardSpeech else {
+                tinyStream?.cancel()
                 chunks?.cancel()
                 throw DictationFailure.tooQuiet
             }
             let text: String
             let usedChunkCount: Int
-            if let streamed = await chunks?.finish(), !streamed.text.isEmpty {
+            if let tinyStream, let streamedText = await tinyStream.finish(), !streamedText.isEmpty {
+                text = try await Self.finalizeTranscript(streamedText)
+                usedChunkCount = 1
+            } else if let streamed = await chunks?.finish(), !streamed.text.isEmpty {
                 text = try await Self.finalizeTranscript(streamed.text)
                 usedChunkCount = streamed.chunkCount
             } else {
                 guard let audio = try? Data(contentsOf: kept) else { throw DictationFailure.recordingUnreadable }
-                text = try await Self.write(audio)
+                text = try await Self.write(audio, useTinyAsr: useTiny)
                 usedChunkCount = 0
             }
             let resultID = UUID().uuidString
@@ -301,6 +349,7 @@ final class KeyboardDictation {
                 "keyboard text ready \(elapsed) ms after stop, \(Int(capture.duration)) s audio, chunks=\(usedChunkCount)"
             )
         } catch {
+            tinyStream?.cancel()
             chunks?.cancel()
             report(DictationFailure(error))
         }
@@ -315,8 +364,14 @@ final class KeyboardDictation {
     }
 
     /// The same text handling as the app's own dictation, but always on this iPhone.
-    private static func write(_ audio: Data) async throws -> String {
-        let raw = try await ParakeetTranscriber.transcribe(audio)
+    private static func write(_ audio: Data, useTinyAsr: Bool) async throws -> String {
+        let raw: String
+        if useTinyAsr {
+            raw = try await TinyAsrTranscriber.transcribe(
+                audio, language: "de", vocabulary: AppSettings.vocabularyWords)
+        } else {
+            raw = try await ParakeetTranscriber.transcribe(audio)
+        }
         return try await finalizeTranscript(raw)
     }
 
@@ -360,5 +415,103 @@ final class KeyboardDictation {
         } else {
             endSession()
         }
+    }
+}
+
+/// Streams live 16 kHz microphone blocks through `TinyAsrTranscriber` while the keyboard records,
+/// publishing throttled live word-by-word previews over the App Group snapshot.
+private final class TinyAsrKeyboardStream: @unchecked Sendable {
+    private let worker: TinyAsrStreamActor
+
+    init(vocabulary: [String], onPreview: @escaping @Sendable (String) -> Void) {
+        self.worker = TinyAsrStreamActor(vocabulary: vocabulary, onPreview: onPreview)
+    }
+
+    func feed(samples16k: [Float]) {
+        guard !samples16k.isEmpty else { return }
+        let actor = worker
+        Task { await actor.push(samples16k) }
+    }
+
+    func finish() async -> String? {
+        await worker.finish()
+    }
+
+    func cancel() {
+        let actor = worker
+        Task { await actor.cancel() }
+    }
+}
+
+private actor TinyAsrStreamActor {
+    private let vocabulary: [String]
+    private let onPreview: @Sendable (String) -> Void
+    private var session: TinyAsrIOSInstance.LiveSession?
+    private var pendingSamples: [Float] = []
+    private var closed = false
+    private var failed = false
+    private var lastPublishTime: TimeInterval = 0
+    private var lastPublishedText = ""
+
+    init(vocabulary: [String], onPreview: @escaping @Sendable (String) -> Void) {
+        self.vocabulary = vocabulary
+        self.onPreview = onPreview
+    }
+
+    func push(_ samples: [Float]) async {
+        guard !closed, !failed else { return }
+        pendingSamples.append(contentsOf: samples)
+        // Batch into >= 100 ms (1600 samples) chunks for steady streaming throughput
+        guard pendingSamples.count >= 1600 else { return }
+        let batch = pendingSamples
+        pendingSamples.removeAll(keepingCapacity: true)
+        do {
+            if session == nil {
+                session = try await TinyAsrTranscriber.startLiveSession(language: "de", vocabulary: vocabulary)
+            }
+            if let state = try session?.push(samples16k: batch) {
+                let preview = state.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let now = Date().timeIntervalSince1970
+                if !preview.isEmpty, preview != lastPublishedText, now - lastPublishTime >= 0.18 {
+                    lastPublishedText = preview
+                    lastPublishTime = now
+                    onPreview(preview)
+                }
+            }
+        } catch {
+            failed = true
+            session = nil
+        }
+    }
+
+    func finish() async -> String? {
+        guard !closed else { return nil }
+        closed = true
+        guard !failed else {
+            session = nil
+            return nil
+        }
+        do {
+            if session == nil, !pendingSamples.isEmpty {
+                session = try await TinyAsrTranscriber.startLiveSession(language: "de", vocabulary: vocabulary)
+            }
+            if !pendingSamples.isEmpty {
+                let tail = pendingSamples
+                pendingSamples.removeAll(keepingCapacity: false)
+                _ = try session?.push(samples16k: tail)
+            }
+            let text = try session?.finish()
+            session = nil
+            return text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            session = nil
+            return nil
+        }
+    }
+
+    func cancel() {
+        closed = true
+        pendingSamples.removeAll(keepingCapacity: false)
+        session = nil
     }
 }

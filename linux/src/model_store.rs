@@ -24,6 +24,7 @@ use crate::{ort_ffi, path_error, paths, settings, tr};
 pub struct Manifest {
     pub runtime: RuntimeManifest,
     pub speech: SpeechManifest,
+    pub tinyasr: SpeechManifest,
     pub translation: TranslationManifest,
 }
 
@@ -114,6 +115,11 @@ pub fn tinyasr_dir(models_root: &Path) -> PathBuf {
 
 pub fn resolve_tinyasr_files_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let asr_candidates = [
+        "opendictate-tinyasr-dach-v2.tzf.gz",
+        "opendictate-tinyasr-dach-v2-schweiz.tzf.gz",
+        "opendictate-tinyasr-dach-en-v2.tzf.gz",
+        "opendictate-dach-v2.tzf.gz",
+        "opendictate-tinyasr-dach-v2.tzf",
         "opendictate-dach-v1-qat.tzf.gz",
         "opendictate-dach-v1.tzf.gz",
         "opendictate-dach-v1-qat.tzf",
@@ -135,6 +141,18 @@ pub fn resolve_tinyasr_files_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 
 pub fn is_tinyasr_installed(models_root: &Path) -> bool {
     resolve_tinyasr_files_in_dir(&tinyasr_dir(models_root)).is_some()
+}
+
+pub fn tinyasr_total_bytes() -> u64 {
+    manifest().tinyasr.files.values().map(|f| f.bytes).sum()
+}
+
+pub fn is_tinyasr_verified(models_root: &Path) -> bool {
+    let dir = tinyasr_dir(models_root);
+    manifest().tinyasr.files.iter().all(|(name, spec)| {
+        let path = dir.join(name);
+        has_exact_file(&path, spec.bytes) && file_matches_sha256(&path, &spec.sha256)
+    })
 }
 
 pub fn pair_dir(models_root: &Path, pair: &str) -> PathBuf {
@@ -267,6 +285,7 @@ pub fn format_mib(bytes: u64) -> String {
 pub enum Package {
     Runtime,
     Speech,
+    TinyAsr,
     Translation(String),
 }
 
@@ -280,6 +299,7 @@ impl Package {
                 )
             }),
             Self::Speech => Ok(speech_total_bytes()),
+            Self::TinyAsr => Ok(tinyasr_total_bytes()),
             Self::Translation(pair) => pair_total_bytes(pair).ok_or_else(|| {
                 tr!(
                     "Unbekanntes Übersetzungspaket: {pair}.",
@@ -297,6 +317,11 @@ impl Package {
                 manifest().runtime.license
             ),
             Self::Speech => format!("{} ({})", manifest().speech.name, manifest().speech.license),
+            Self::TinyAsr => format!(
+                "{} ({})",
+                manifest().tinyasr.name,
+                manifest().tinyasr.license
+            ),
             Self::Translation(pair) => format!(
                 "Firefox Translations {pair} ({})",
                 manifest().translation.license
@@ -308,6 +333,7 @@ impl Package {
         match self {
             Self::Runtime => resolve_runtime_lib(models_root).is_some(),
             Self::Speech => is_speech_verified(models_root),
+            Self::TinyAsr => is_tinyasr_verified(models_root),
             Self::Translation(pair) => is_pair_verified(models_root, pair),
         }
     }
@@ -330,10 +356,13 @@ pub fn run_cli(args: &[&str]) -> Result<(), String> {
             Ok(())
         }
         ["remove", target] => remove_command(&models_root, target),
+        ["import-tinyasr", source_dir] => {
+            import_tinyasr_command(&models_root, Path::new(source_dir))
+        }
         ["download", rest @ ..] if !rest.is_empty() => download_command(&models_root, rest),
         _ => Err(tr!(
-            "Benutzung: `opendictate model status`, `opendictate model download <speech|SPRACHE|PAAR> [--yes]` oder `opendictate model remove <speech|PAAR|all>`.",
-            "Usage: `opendictate model status`, `opendictate model download <speech|LANG|PAIR> [--yes]` or `opendictate model remove <speech|PAIR|all>`."
+            "Benutzung: `opendictate model status`, `opendictate model download <tinyasr|speech|SPRACHE|PAAR> [--yes]`, `opendictate model import-tinyasr <ORDNER>` oder `opendictate model remove <tinyasr|speech|PAAR|all>`.",
+            "Usage: `opendictate model status`, `opendictate model download <tinyasr|speech|LANG|PAIR> [--yes]`, `opendictate model import-tinyasr <DIR>` or `opendictate model remove <tinyasr|speech|PAIR|all>`."
         )),
     }
 }
@@ -376,15 +405,24 @@ fn show_status(models_root: &Path) -> Result<(), String> {
             manifest().speech.license
         )
     );
-    if is_tinyasr_installed(models_root) {
-        println!(
-            "{}",
-            t(
-                "Kompakte Spracherkennung (tinyasr · OpenDictate Zapformer DACH, Apache-2.0): geladen",
-                "Compact speech recognition (tinyasr · OpenDictate Zapformer DACH, Apache-2.0): installed"
-            )
-        );
-    }
+    let tiny_state = if is_tinyasr_installed(models_root) {
+        t("geladen", "installed").to_string()
+    } else {
+        tr!(
+            "fehlt ({})",
+            "missing ({})",
+            format_mib(tinyasr_total_bytes())
+        )
+    };
+    println!(
+        "{}",
+        tr!(
+            "Kompakte Spracherkennung (tinyasr · {}, {}): {tiny_state}",
+            "Compact speech recognition (tinyasr · {}, {}): {tiny_state}",
+            manifest().tinyasr.name,
+            manifest().tinyasr.license
+        )
+    );
 
     let installed = installed_pairs(models_root);
     if installed.is_empty() {
@@ -440,6 +478,9 @@ fn resolve_requested_packages(
             "speech" | "parakeet" => {
                 packages.push(Package::Speech);
                 needs_runtime = true;
+            }
+            "tinyasr" | "tinyasr-dach-v2" | "dach-fast" => {
+                packages.push(Package::TinyAsr);
             }
             "runtime" => {
                 packages.push(Package::Runtime);
@@ -603,6 +644,7 @@ pub fn install_packages(
         match pkg {
             Package::Runtime => install_runtime(models_root, url_prefix_override)?,
             Package::Speech => install_speech(models_root, url_prefix_override)?,
+            Package::TinyAsr => install_tinyasr(models_root, url_prefix_override)?,
             Package::Translation(pair) => install_pair(models_root, pair, url_prefix_override)?,
         }
     }
@@ -702,6 +744,84 @@ fn install_speech(models_root: &Path, override_base: Option<&str>) -> Result<(),
         let _ = fs::remove_file(&part);
         res?;
     }
+    Ok(())
+}
+
+fn install_tinyasr(models_root: &Path, override_base: Option<&str>) -> Result<(), String> {
+    let dir = tinyasr_dir(models_root);
+    ensure_private_dir(&dir)?;
+    for (filename, spec) in &manifest().tinyasr.files {
+        let dest = dir.join(filename);
+        if has_exact_file(&dest, spec.bytes) && file_matches_sha256(&dest, &spec.sha256) {
+            continue;
+        }
+        let url = rewrite_url(
+            &format!("{}/{filename}", manifest().tinyasr.base_url),
+            override_base,
+        );
+        let part = dir.join(format!(".{filename}.{}.part", std::process::id()));
+        let label = format!("TinyASR/{filename}");
+        let res = download_verified_file(
+            &url,
+            &part,
+            spec.bytes,
+            &spec.sha256,
+            &label,
+            override_base.is_some(),
+        )
+        .and_then(|()| {
+            fs::rename(&part, &dest).map_err(|_| {
+                tr!(
+                    "Modelldatei konnte nicht gespeichert werden.",
+                    "Model file could not be saved."
+                )
+            })
+        });
+        let _ = fs::remove_file(&part);
+        res?;
+    }
+    Ok(())
+}
+
+pub fn import_tinyasr_command(models_root: &Path, source_dir: &Path) -> Result<(), String> {
+    let (src_asr, src_vad) = resolve_tinyasr_files_in_dir(source_dir).ok_or_else(|| {
+        tr!(
+            "Keine gültigen TinyASR-Modelldateien (`.tzf[.gz]` + `silero_vad.onnx[.gz]`) in {} gefunden.",
+            "No valid TinyASR model files (`.tzf[.gz]` + `silero_vad.onnx[.gz]`) found in {}.",
+            source_dir.display()
+        )
+    })?;
+    crate::local_daemon::stop_if_running();
+    let dir = tinyasr_dir(models_root);
+    ensure_private_dir(&dir)?;
+    for src in [&src_asr, &src_vad] {
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| tr!("Ungültiger Dateiname.", "Invalid filename."))?;
+        let bytes = fs::read(src).map_err(|_| {
+            tr!(
+                "Modelldatei konnte nicht gelesen werden: {}",
+                "Model file could not be read: {}",
+                src.display()
+            )
+        })?;
+        let tmp = dir.join(format!(".{name}.{}.part", std::process::id()));
+        let dest = dir.join(name);
+        let res = write_atomic_file(&tmp, &dest, &bytes, 0o600);
+        let _ = fs::remove_file(&tmp);
+        res?;
+    }
+    // Verify the imported bundle actually loads in TinyAsrEngine before declaring success.
+    crate::tinyasr_engine::TinyAsrEngine::load(&dir)?;
+    println!(
+        "{}",
+        tr!(
+            "TinyASR-Modell lokal importiert und geprüft: {}",
+            "TinyASR model imported locally and verified: {}",
+            dir.display()
+        )
+    );
     Ok(())
 }
 
@@ -993,7 +1113,7 @@ fn remove_command(models_root: &Path, target: &str) -> Result<(), String> {
     crate::local_daemon::stop_if_running();
     match target {
         "all" => {
-            for sub in ["speech", "translation", "runtime"] {
+            for sub in ["speech", "tinyasr", "translation", "runtime"] {
                 let path = models_root.join(sub);
                 if path.exists() {
                     fs::remove_dir_all(&path).map_err(|_| {
@@ -1009,6 +1129,25 @@ fn remove_command(models_root: &Path, target: &str) -> Result<(), String> {
                 t(
                     "Alle lokalen Modelle wurden gelöscht.",
                     "All local models have been removed."
+                )
+            );
+            Ok(())
+        }
+        "tinyasr" | "tinyasr-dach-v2" | "dach-fast" => {
+            let dir = tinyasr_dir(models_root);
+            if dir.exists() {
+                fs::remove_dir_all(&dir).map_err(|_| {
+                    tr!(
+                        "TinyASR-Modell konnte nicht gelöscht werden.",
+                        "TinyASR model could not be removed."
+                    )
+                })?;
+            }
+            println!(
+                "{}",
+                t(
+                    "Kompaktes Sprachmodell (TinyASR) gelöscht.",
+                    "Compact speech model (TinyASR) removed."
                 )
             );
             Ok(())
@@ -1065,8 +1204,8 @@ fn remove_command(models_root: &Path, target: &str) -> Result<(), String> {
             Ok(())
         }
         other => Err(tr!(
-            "Unbekanntes Ziel `{other}`. Möglich: `speech`, `runtime`, ein Sprachpaar wie `de-en` oder `all`.",
-            "Unknown target `{other}`. Possible: `speech`, `runtime`, a pair such as `de-en`, or `all`."
+            "Unbekanntes Ziel `{other}`. Möglich: `tinyasr`, `speech`, `runtime`, ein Sprachpaar wie `de-en` oder `all`.",
+            "Unknown target `{other}`. Possible: `tinyasr`, `speech`, `runtime`, a pair such as `de-en`, or `all`."
         )),
     }
 }
@@ -1263,6 +1402,17 @@ mod tests {
             vec!["en-de"]
         );
         assert!(plan_translation_pairs("de", "xx").is_err());
+    }
+
+    #[test]
+    fn tinyasr_manifest_entry_is_self_contained_without_onnx_runtime() {
+        let empty_dir = crate::test_support::unique_temp_dir("tinyasr-no-ort");
+        let (pkgs, notes) = resolve_requested_packages(&empty_dir, &["tinyasr"], "de").unwrap();
+        assert!(notes.is_empty());
+        assert_eq!(pkgs, vec![Package::TinyAsr]);
+        assert!(tinyasr_total_bytes() > 30 * 1024 * 1024);
+        assert_eq!(manifest().tinyasr.license, "Apache-2.0");
+        let _ = fs::remove_dir_all(&empty_dir);
     }
 
     #[test]

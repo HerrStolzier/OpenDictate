@@ -256,6 +256,11 @@ class ModelManager(private val context: Context) {
         private const val STALE_PART_MAX_AGE_MS = 3_600_000L
 
         private val TINYASR_MODEL_CANDIDATES = listOf(
+            "opendictate-tinyasr-dach-v2.tzf.gz",
+            "opendictate-tinyasr-dach-v2-schweiz.tzf.gz",
+            "opendictate-tinyasr-dach-en-v2.tzf.gz",
+            "opendictate-dach-v2.tzf.gz",
+            "opendictate-tinyasr-dach-v2.tzf",
             "opendictate-dach-v1-qat.tzf.gz",
             "opendictate-dach-v1.tzf.gz",
             "opendictate-dach-v1-qat.tzf",

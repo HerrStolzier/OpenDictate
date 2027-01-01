@@ -44,6 +44,12 @@ protocol MenuBarControllerDelegate: AnyObject {
     var menuBarTranslationEngine: Settings.TranslationEngine { get }
     /// False before macOS 26: Apple translates on the Mac only from there.
     var menuBarCanTranslateOnDevice: Bool { get }
+    /// True when the local 31 MB TinyASR DACH model + native runtime are installed on this Mac.
+    var menuBarHasLocalTinyAsr: Bool { get }
+}
+
+extension MenuBarControllerDelegate {
+    var menuBarHasLocalTinyAsr: Bool { false }
 }
 
 /// Owns the status bar item, its daily menu and the settings model. Knows
@@ -290,7 +296,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             item.isEnabled = state == .idle
         }
         dailyMenu.addItem(translation)
-        if delegate.menuBarServerHost != nil {
+        if delegate.menuBarServerHost != nil || delegate.menuBarHasLocalTinyAsr || delegate.menuBarService == .onThisMac
+        {
             let service = NSMenuItem(title: Self.serviceTitle(delegate.menuBarService), action: nil, keyEquivalent: "")
             service.submenu = makeServiceSubmenu()
             markServices(in: service.submenu, enabled: state == .idle)
@@ -429,8 +436,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         ] {
             settingsMenu?.items.first { $0.identifier?.rawValue == id }?.isEnabled = state == .idle
         }
-        // The list holds OpenAI models; the own server's model is set with its address.
-        if delegate?.menuBarService == .server { modelMenuItem?.isEnabled = false }
+        // The list holds OpenAI models; on-device TinyASR and custom servers determine their own model.
+        if delegate?.menuBarService != .openAI { modelMenuItem?.isEnabled = false }
         recordingMenuItem?.title = state == .recording ? "Diktat beenden" : "Diktat starten"
         recordingMenuItem?.isEnabled = state == .idle || state == .recording
         cancelMenuItem?.isEnabled = state != .idle
@@ -525,6 +532,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         submenu.delegate = self
         submenu.autoenablesItems = false
         for service in Settings.Service.allCases {
+            if service == .onThisMac,
+                delegate?.menuBarHasLocalTinyAsr != true && delegate?.menuBarService != .onThisMac
+            {
+                continue
+            }
             let item = makeActionItem("", action: #selector(selectService(_:)))
             item.representedObject = service.rawValue
             submenu.addItem(item)
@@ -533,7 +545,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private static func serviceTitle(_ service: Settings.Service) -> String {
-        "Dienst: " + (service == .openAI ? "OpenAI" : "Eigener Server")
+        switch service {
+        case .onThisMac: return "Dienst: Auf dem Mac (TinyASR DACH)"
+        case .openAI: return "Dienst: OpenAI"
+        case .server: return "Dienst: Eigener Server"
+        }
     }
 
     /// Titles, check mark and availability of the service choices. The own
@@ -541,16 +557,28 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func markServices(in submenu: NSMenu?, enabled: Bool) {
         guard let delegate else { return }
         let host = delegate.menuBarServerHost
+        let hasTinyAsr = delegate.menuBarHasLocalTinyAsr
         for item in submenu?.items ?? [] {
             guard let raw = item.representedObject as? String, let service = Settings.Service(rawValue: raw) else {
                 continue
             }
             switch service {
-            case .openAI: item.title = "OpenAI"
-            case .server: item.title = host.map { "Eigener Server (\($0))" } ?? "Eigener Server (nicht eingerichtet)"
+            case .onThisMac:
+                item.title =
+                    hasTinyAsr ? "Auf dem Mac (TinyASR DACH · 31 MB)" : "Auf dem Mac (TinyASR DACH · Modell fehlt)"
+            case .openAI:
+                item.title = "OpenAI"
+            case .server:
+                item.title = host.map { "Eigener Server (\($0))" } ?? "Eigener Server (nicht eingerichtet)"
             }
             item.state = service == delegate.menuBarService ? .on : .off
-            item.isEnabled = enabled && (service == .openAI || host != nil)
+            let canPick: Bool =
+                switch service {
+                case .onThisMac: hasTinyAsr
+                case .openAI: true
+                case .server: host != nil
+                }
+            item.isEnabled = enabled && canPick
         }
     }
 
@@ -637,11 +665,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         let service = delegate.menuBarService
+        serviceMenuItem?.submenu = makeServiceSubmenu()
         serviceMenuItem?.title = Self.serviceTitle(service)
         markServices(in: serviceMenuItem?.submenu, enabled: true)
 
         let model = delegate.menuBarModel
-        modelMenuItem?.title = service == .openAI ? "Modell: \(model.rawValue)" : "Modell: siehe Eigener Server"
+        switch service {
+        case .onThisMac:
+            modelMenuItem?.title = "Modell: TinyASR DACH v2 (31 MB, lokal)"
+        case .openAI:
+            modelMenuItem?.title = "Modell: \(model.rawValue)"
+        case .server:
+            modelMenuItem?.title = "Modell: siehe Eigener Server"
+        }
         for item in modelMenuItem?.submenu?.items ?? [] {
             item.state = (item.representedObject as? String) == model.rawValue ? .on : .off
         }

@@ -715,6 +715,9 @@ final class KeyboardUITests: XCTestCase {
     private func switchToOpenDictate(in host: XCUIApplication) throws {
         let dictate = host.buttons["openDictate.dictate"]
         for _ in 0..<6 where !dictate.waitForExistence(timeout: 3) {
+            for label in ["Fortfahren", "Continue"] where host.buttons[label].firstMatch.exists {
+                host.buttons[label].firstMatch.tap()
+            }
             let next = host.buttons["Nächste Tastatur"].firstMatch
             guard next.waitForExistence(timeout: 5) else { break }
             next.tap()

@@ -125,6 +125,82 @@ struct DictationIndicatorSystemTests {
         let busy = try #require(controller.dailyMenu.items.first { $0.title.hasPrefix("Dienst:") })
         #expect(busy.submenu?.items.allSatisfy { !$0.isEnabled } == true)
     }
+
+    @Test func dailyMenuOffersOnThisMacWhenTinyAsrIsInstalled() throws {
+        let delegate = MenuDelegateStub()
+        delegate.hasLocalTinyAsr = true
+        delegate.service = .onThisMac
+        let controller = MenuBarController(delegate: delegate)
+        controller.menuNeedsUpdate(controller.dailyMenu)
+        let service = try #require(controller.dailyMenu.items.first { $0.title.hasPrefix("Dienst:") })
+        #expect(service.title == "Dienst: Auf dem Mac (TinyASR DACH)")
+        let choices = try #require(service.submenu?.items)
+        #expect(
+            choices.map(\.title) == [
+                "Auf dem Mac (TinyASR DACH · 31 MB)", "OpenAI", "Eigener Server (nicht eingerichtet)"
+            ])
+        #expect(choices.map(\.state) == [.on, .off, .off])
+        #expect(choices.map(\.isEnabled) == [true, true, false])
+    }
+
+    @Test func exportsLightAndDarkMacScreensWhenSnapshotDirectoryIsProvided() throws {
+        guard let rawDir = ProcessInfo.processInfo.environment["OPENDICTATE_MAC_UI_SNAPSHOT_DIR"], !rawDir.isEmpty
+        else { return }
+        BrandFonts.register()
+        let outDir = URL(fileURLWithPath: rawDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        func saveWindowPNG(_ window: NSWindow, appearanceName: NSAppearance.Name, filename: String) throws {
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            window.appearance = appearance
+            guard let contentView = window.contentView else { return }
+            contentView.appearance = appearance
+            contentView.layoutSubtreeIfNeeded()
+            contentView.needsDisplay = true
+            let bounds = contentView.bounds
+            let rep = try #require(contentView.bitmapImageRepForCachingDisplay(in: bounds))
+            appearance.performAsCurrentDrawingAppearance {
+                contentView.cacheDisplay(in: bounds, to: rep)
+            }
+            let png = try #require(rep.representation(using: .png, properties: [:]))
+            try png.write(to: outDir.appendingPathComponent(filename), options: .atomic)
+        }
+
+        let delegate = MenuDelegateStub()
+        delegate.hasLocalTinyAsr = true
+        delegate.service = .onThisMac
+        delegate.language = "de"
+        let controller = MenuBarController(delegate: delegate)
+        controller.install()
+        controller.showSettings()
+
+        let settingsWin = try #require(
+            NSApp.windows.first { $0.title == "OpenDictate – Einstellungen" })
+        // Expand "▸ Erweitert" so the local TinyASR model row is visible too.
+        func findButton(_ view: NSView, id: String) -> NSButton? {
+            if let btn = view as? NSButton, btn.identifier?.rawValue == id { return btn }
+            for sub in view.subviews {
+                if let found = findButton(sub, id: id) { return found }
+            }
+            return nil
+        }
+        if let root = settingsWin.contentView, let adv = findButton(root, id: "advanced") {
+            adv.performClick(nil)
+        }
+        settingsWin.setContentSize(NSSize(width: 460, height: 520))
+        try saveWindowPNG(settingsWin, appearanceName: .aqua, filename: "mac_settings_light.png")
+        try saveWindowPNG(settingsWin, appearanceName: .darkAqua, filename: "mac_settings_dark.png")
+        settingsWin.orderOut(nil)
+
+        let panel = DictationPanel()
+        defer { panel.close() }
+        panel.setShortcut("Fn-Taste · Antippen oder Halten")
+        panel.setStatus("TinyASR DACH v2 schreibt direkt auf diesem Mac — kein Schlüssel nötig.")
+        if let panelWin = panel.window {
+            try saveWindowPNG(panelWin, appearanceName: .aqua, filename: "mac_panel_light.png")
+            try saveWindowPNG(panelWin, appearanceName: .darkAqua, filename: "mac_panel_dark.png")
+        }
+    }
 }
 
 @MainActor
@@ -133,6 +209,8 @@ private final class MenuDelegateStub: MenuBarControllerDelegate {
     var needsSetup = false
     var service = Settings.Service.openAI
     var serverHost: String?
+    var hasLocalTinyAsr = false
+    var language: String?
     var selectedServices: [Settings.Service] = []
     var translationTarget: String?
     var translationEngine = Settings.TranslationEngine.service
@@ -169,8 +247,9 @@ private final class MenuDelegateStub: MenuBarControllerDelegate {
     var menuBarModel: TranscriptionModel { .default }
     var menuBarService: Settings.Service { service }
     var menuBarServerHost: String? { serverHost }
-    var menuBarLanguage: String? { nil }
+    var menuBarLanguage: String? { language }
     var menuBarTranslationTarget: String? { translationTarget }
     var menuBarTranslationEngine: Settings.TranslationEngine { translationEngine }
     var menuBarCanTranslateOnDevice: Bool { true }
+    var menuBarHasLocalTinyAsr: Bool { hasLocalTinyAsr }
 }

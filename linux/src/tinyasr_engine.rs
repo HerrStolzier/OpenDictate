@@ -101,11 +101,13 @@ impl TinyAsrEngine {
         })
     }
 
+    #[cfg(test)]
     /// Returns the languages supported by this `.tzf` pack (for example `["de", "en"]`).
     pub fn supported_languages(&self) -> &[String] {
         &self.supported_langs
     }
 
+    #[cfg(test)]
     /// Checks whether `code` (such as `"de"`, `"de-CH"`, `"en-US"`) is supported.
     pub fn supports_language(&self, code: &str) -> bool {
         self.match_language(code).is_some()
@@ -530,5 +532,26 @@ mod tests {
             speech_peak > 0.06 && speech_peak <= 0.98,
             "Expected gentle boost on quiet speech, got peak={speech_peak}"
         );
+    }
+
+    #[test]
+    fn loads_real_tinyasr_v2_and_streams_when_directory_provided() {
+        let Ok(dir) = std::env::var("OPENDICTATE_TEST_TINYASR_DIR") else {
+            return;
+        };
+        let path = Path::new(&dir);
+        if model_store::resolve_tinyasr_files_in_dir(path).is_none() {
+            return;
+        }
+        let engine = TinyAsrEngine::load(path).unwrap();
+        assert!(!engine.supported_languages().is_empty());
+        assert!(engine.supports_language("de-CH"));
+        let silence = vec![0.0f32; 8_000];
+        let mut live = engine
+            .start_live_session(Some("de"), &["OpenDictate".to_string()])
+            .unwrap();
+        let upd = live.push_pcm16k(&silence);
+        assert!(upd.preview.is_empty());
+        assert!(live.finish().is_empty());
     }
 }

@@ -56,11 +56,14 @@ struct SettingsView: View {
         Section {
             Picker(L10n.pick("Recognition", "Erkennung"), selection: $recognition) {
                 engineOptions
+                Text(L10n.pick("TinyASR DACH (31 MB)", "TinyASR DACH (31 MB)")).tag(Engine.tinyAsr.rawValue)
                 Text(verbatim: "Parakeet").tag(Engine.parakeet.rawValue)
             }
             .accessibilityIdentifier("recognition")
             if recognition == Engine.onDevice.rawValue {
                 onDeviceState
+            } else if recognition == Engine.tinyAsr.rawValue {
+                tinyAsrState
             } else if recognition == Engine.parakeet.rawValue {
                 parakeetState
             }
@@ -100,12 +103,36 @@ struct SettingsView: View {
             L10n.pick(
                 "Free and offline with Apple's speech recognition: the recording stays on this iPhone.",
                 "Kostenlos und offline mit Apples Spracherkennung: Die Aufnahme bleibt auf diesem iPhone.")
+        case .tinyAsr:
+            L10n.pick(
+                "Free and instant offline with OpenDictate TinyASR-DACH v2 (31 MB, Apache 2.0, with live word "
+                    + "preview): the recording stays on this iPhone.",
+                "Kostenlos und sofort offline mit OpenDictate TinyASR-DACH v2 (31 MB, Apache 2.0, mit Live-"
+                    + "Wortvorschau): Die Aufnahme bleibt auf diesem iPhone.")
         case .parakeet:
             L10n.pick(
                 "A trial: free and offline with NVIDIA's Parakeet model, the recording stays on this iPhone. "
                     + "The model (about 500 MB, CC BY 4.0) comes once from Hugging Face.",
                 "Eine Probe: kostenlos und offline mit NVIDIAs Parakeet-Modell, die Aufnahme bleibt auf diesem "
                     + "iPhone. Das Modell (etwa 500 MB, CC BY 4.0) kommt einmalig von Hugging Face.")
+        }
+    }
+
+    @ViewBuilder private var tinyAsrState: some View {
+        if TinyAsrTranscriber.isInstalled {
+            LabeledContent(
+                L10n.pick("Model", "Modell"),
+                value: TinyAsrTranscriber.isBundled
+                    ? L10n.pick("Ready (built in · 31 MB)", "Bereit (enthalten · 31 MB)")
+                    : L10n.pick("Ready (31 MB)", "Bereit (31 MB)"))
+        } else {
+            Text(
+                L10n.pick(
+                    "TinyASR-DACH v2 is not bundled in this build yet. Choose Parakeet or On this iPhone above.",
+                    "TinyASR-DACH v2 ist in diesem Build noch nicht enthalten. Wähl oben Parakeet oder Auf diesem iPhone."
+                )
+            )
+            .foregroundStyle(.secondary)
         }
     }
 
@@ -404,14 +431,22 @@ struct SettingsView: View {
         } header: {
             Text(L10n.pick("Keyboard", "Tastatur"))
         } footer: {
+            let modelSentence =
+                recognition == Engine.tinyAsr.rawValue
+                ? L10n.pick(
+                    "TinyASR writes the text live on this iPhone; nothing is sent.",
+                    "TinyASR schreibt den Text direkt beim Sprechen auf diesem iPhone; nichts wird gesendet.")
+                : L10n.pick(
+                    "Parakeet writes the text on this iPhone; nothing is sent.",
+                    "Parakeet schreibt den Text auf diesem iPhone; nichts wird gesendet.")
             Text(
                 L10n.pick(
                     "While the microphone is warm, the OpenDictate keyboard dictates without opening the app. "
-                        + "Parakeet writes the text on this iPhone; nothing is sent. iOS shows the orange dot "
+                        + "\(modelSentence) iOS shows the orange dot "
                         + "the whole time. “Learn how I type” keeps only where you hit each key, never the "
                         + "text, and only on this iPhone.",
                     "Solange das Mikro warm ist, diktiert die OpenDictate-Tastatur, ohne die App zu öffnen. "
-                        + "Parakeet schreibt den Text auf diesem iPhone; nichts wird gesendet. iOS zeigt die "
+                        + "\(modelSentence) iOS zeigt die "
                         + "ganze Zeit den orangen Punkt. „Tippen lernen“ merkt sich nur, wo du jede Taste "
                         + "triffst, nie den Text, und nur auf diesem iPhone."))
         }

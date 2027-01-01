@@ -25,6 +25,8 @@ final class OpenDictateUITests: XCTestCase {
         openSettings()
         snapshot("Einstellungen")
         let recognition = pickerValue("recognition")
+        choose("TinyASR DACH (31 MB)", in: "recognition")
+        snapshot("Einstellungen, TinyASR DACH")
         choose("Auf dem iPhone", in: "recognition")
         snapshot("Einstellungen, Erkennung auf dem iPhone")
         app.swipeUp()

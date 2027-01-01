@@ -44,8 +44,10 @@ internal sealed class SettingsWindow : Window
     private readonly TextBlock ready = Brand.Text("", DesignFont.Heading with { Size = 20, LineHeight = 24 }, DesignColor.Signal);
     private readonly TextBlock readyWhere = Brand.Text("", DesignFont.Label, DesignColor.InkMuted);
     private readonly TextBlock detected = Brand.Text("", DesignFont.Code, DesignColor.InkMuted);
+    private readonly RadioButton pcService = new() { GroupName = "service" };
     private readonly RadioButton openAiService = new() { GroupName = "service", Content = "OpenAI" };
     private readonly RadioButton serverService = new() { GroupName = "service" };
+    private readonly TextBlock pcHint = Brand.Text("", DesignFont.Small, DesignColor.InkMuted);
     private readonly ComboBox spoken = new();
     private readonly ComboBox target = new();
     private readonly CheckBox autoInsert = new();
@@ -96,7 +98,11 @@ internal sealed class SettingsWindow : Window
         shortcut.Children.Add(TestLine());
 
         var service = Card(panel, UiText.T("Dienst", "Service"));
-        service.Children.Add(Segments(openAiService, serverService, UiText.T("Wer macht aus deiner Aufnahme Text?", "Who turns your recording into text?")));
+        pcService.Content = UiText.T("Auf diesem PC", "On this PC");
+        service.Children.Add(Segments3(pcService, openAiService, serverService, UiText.T("Wer macht aus deiner Aufnahme Text?", "Who turns your recording into text?")));
+        pcHint.Visibility = Visibility.Collapsed;
+        pcHint.Margin = new Thickness(0, DesignMetric.Space3, 0, 0);
+        service.Children.Add(pcHint);
         // The address belongs to the custom server choice and shows with it.
         Label(serverPanel, UiText.T("Server-Adresse", "Server address"));
         AutomationProperties.SetName(server, UiText.T("Server-Adresse", "Server address"));
@@ -203,6 +209,16 @@ internal sealed class SettingsWindow : Window
         rightCtrl.Checked += (_, _) => Change(s => s with { Shortcut = ShortcutGesture.SettingsName(ShortcutKey.RightCtrl) });
         holdMode.Checked += (_, _) => Change(s => s with { ShortcutMode = ShortcutGesture.ModeName(TriggerMode.Hold) });
         tapMode.Checked += (_, _) => Change(s => s with { ShortcutMode = ShortcutGesture.ModeName(TriggerMode.Tap) });
+        pcService.Checked += (_, _) =>
+        {
+            pcHint.Visibility = Visibility.Visible;
+            ChooseService(DictationSettings.PcService);
+        };
+        pcService.Unchecked += (_, _) =>
+        {
+            pcHint.Visibility = Visibility.Collapsed;
+            ShowReady();
+        };
         openAiService.Checked += (_, _) => ChooseService(DictationSettings.OpenAiService);
         serverService.Checked += (_, _) =>
         {
@@ -387,6 +403,32 @@ internal sealed class SettingsWindow : Window
         };
     }
 
+    private static UIElement Segments3(RadioButton first, RadioButton second, RadioButton third, string question)
+    {
+        second.Margin = new Thickness(DesignMetric.Space1, 0, 0, 0);
+        third.Margin = new Thickness(DesignMetric.Space1, 0, 0, 0);
+        foreach (var btn in new[] { first, second, third })
+        {
+            btn.Style = Brand.Style("Segment");
+            btn.Padding = new Thickness(DesignMetric.Space2, 0, DesignMetric.Space2, 0);
+            AutomationProperties.SetHelpText(btn, question);
+        }
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.75, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.20, GridUnitType.Star) });
+        Grid.SetColumn(second, 1);
+        Grid.SetColumn(third, 2);
+        grid.Children.Add(first);
+        grid.Children.Add(second);
+        grid.Children.Add(third);
+        return new StepBorder
+        {
+            Background = Brand.Brush(DesignColor.SurfaceSunken), Padding = new Thickness(DesignMetric.Space1),
+            Child = OneTabStop(grid),
+        };
+    }
+
     private static UIElement SwitchLabel(string title, TextBlock hint)
     {
         var label = new StackPanel();
@@ -461,7 +503,7 @@ internal sealed class SettingsWindow : Window
         {
             readable = false;
             status.Text = error.Message + " " + UiText.T("Die Datei bleibt unverändert.", "The file stays unchanged.");
-            foreach (var control in new Control[] { ctrlWin, rightCtrl, holdMode, tapMode, openAiService, serverService, spoken, target, autoInsert, server,
+            foreach (var control in new Control[] { ctrlWin, rightCtrl, holdMode, tapMode, pcService, openAiService, serverService, spoken, target, autoInsert, server,
                 serverModel, serverTranslationModel, model, translationModel })
                 control.IsEnabled = false;
         }
@@ -496,10 +538,25 @@ internal sealed class SettingsWindow : Window
             AutomationProperties.SetName(serverService, host is null
                 ? UiText.T("Eigener Server (noch keine Adresse)", "Custom server (no address yet)")
                 : UiText.T($"Eigener Server ({host})", $"Custom server ({host})"));
+            bool usesPc = settings.UsesOnDevicePc;
             bool usesServer = settings.UsesServer(Environment.GetEnvironmentVariable(ProviderServer.BaseUrlVariable));
+            bool localReady = TinyAsrNativeEngine.IsModelInstalled;
+            pcService.IsEnabled = readable;
+            AutomationProperties.SetName(pcService, localReady
+                ? UiText.T("Auf diesem PC (TinyASR DACH · 31 MB bereit)", "On this PC (TinyASR DACH · 31 MB ready)")
+                : UiText.T("Auf diesem PC (Modell fehlt)", "On this PC (model missing)"));
+            pcHint.Text = localReady
+                ? UiText.T(
+                    "TinyASR DACH v2 (31 MB, Apache 2.0): kostenlos und komplett offline auf diesem PC — kein API-Schlüssel nötig.",
+                    "TinyASR DACH v2 (31 MB, Apache 2.0): free and completely offline on this PC — no API key needed.")
+                : UiText.T(
+                    $"TinyASR DACH v2 (31 MB) liegt noch nicht unter {TinyAsrNativeEngine.DefaultModelDirectory}.",
+                    $"TinyASR DACH v2 (31 MB) is not installed under {TinyAsrNativeEngine.DefaultModelDirectory} yet.");
+            pcHint.Visibility = usesPc ? Visibility.Visible : Visibility.Collapsed;
             serverService.IsEnabled = readable;
-            openAiService.IsChecked = !usesServer;
-            serverService.IsChecked = usesServer;
+            pcService.IsChecked = usesPc;
+            openAiService.IsChecked = !usesPc && !usesServer;
+            serverService.IsChecked = !usesPc && usesServer;
             spoken.SelectedItem = Choose(spoken, settings.Language);
             target.SelectedItem = Choose(target, settings.TargetLanguage);
             autoInsert.IsChecked = settings.AutoInsert;
@@ -535,12 +592,21 @@ internal sealed class SettingsWindow : Window
 
     private void ChooseService(string choice)
     {
-        // Choosing what is already in effect writes nothing.
-        if (stored.UsesServer(Environment.GetEnvironmentVariable(ProviderServer.BaseUrlVariable)) == (choice == DictationSettings.ServerService))
+        bool alreadyChosen = choice switch
         {
-            if (choice == DictationSettings.OpenAiService) status.Text = UiText.T("Diktate gehen an OpenAI.", "Dictations go to OpenAI.");
+            DictationSettings.PcService => stored.UsesOnDevicePc,
+            DictationSettings.ServerService => !stored.UsesOnDevicePc && stored.UsesServer(Environment.GetEnvironmentVariable(ProviderServer.BaseUrlVariable)),
+            _ => !stored.UsesOnDevicePc && !stored.UsesServer(Environment.GetEnvironmentVariable(ProviderServer.BaseUrlVariable)),
+        };
+        if (alreadyChosen)
+        {
+            if (choice == DictationSettings.PcService)
+                status.Text = UiText.T("TinyASR DACH schreibt direkt auf diesem PC.", "TinyASR DACH transcribes directly on this PC.");
+            else if (choice == DictationSettings.OpenAiService)
+                status.Text = UiText.T("Diktate gehen an OpenAI.", "Dictations go to OpenAI.");
             return;
         }
+        if (choice == DictationSettings.PcService) TinyAsrNativeEngine.WarmInBackground();
         if (Change(s => s with { Service = choice })) ShowDestination();
     }
 
@@ -615,6 +681,13 @@ internal sealed class SettingsWindow : Window
 
     private void ShowDestination()
     {
+        if (stored.UsesOnDevicePc)
+        {
+            status.Text = TinyAsrNativeEngine.IsModelInstalled
+                ? UiText.T("Gespeichert. TinyASR DACH (31 MB) schreibt direkt auf diesem PC.", "Saved. TinyASR DACH (31 MB) transcribes directly on this PC.")
+                : UiText.T("Gespeichert. Lege TinyASR DACH v2 im lokalen Modellordner ab oder wähl OpenAI.", "Saved. Place TinyASR DACH v2 in the local model folder or choose OpenAI.");
+            return;
+        }
         try
         {
             var resolved = stored.ResolveServer();
@@ -626,11 +699,30 @@ internal sealed class SettingsWindow : Window
         catch (UserFacingException error) { status.Text = UiText.T("Gespeichert. ", "Saved. ") + error.Message; }
     }
 
-    // "Ready" needs a destination that can take the recording: a custom server
-    // with a valid address, plus a saved key wherever the key is sent (OpenAI
-    // and servers on other computers).
+    // "Ready" needs a destination that can take the recording: on-device TinyASR
+    // with its 31 MB model present, a custom server with a valid address, or
+    // OpenAI / remote server with a saved key.
     private void ShowReady()
     {
+        if (stored.UsesOnDevicePc)
+        {
+            bool modelReady = TinyAsrNativeEngine.IsModelInstalled;
+            bool needsTranslationKey = stored.TargetLanguage is not null;
+            bool brokenPc = !readable || (needsTranslationKey && keyPresent is null);
+            bool readyPc = !brokenPc && modelReady && (!needsTranslationKey || keyPresent == true);
+            string wherePc = UiText.T("Auf diesem PC (31 MB)", "On this PC (31 MB)");
+            string statePc = readyPc ? UiText.T("Bereit", "Ready")
+                : brokenPc ? UiText.T("Hoppla", "Oops")
+                : !modelReady ? UiText.T("Modell fehlt", "Model missing")
+                : UiText.T("Schlüssel fehlt", "Key missing");
+            ready.Text = statePc;
+            readyWhere.Text = wherePc;
+            AutomationProperties.SetName(ready, $"{statePc} · {wherePc}");
+            var colorPc = readyPc ? DesignColor.Signal : brokenPc ? DesignColor.Rec : DesignColor.InkMuted;
+            ready.Foreground = Brand.Brush(colorPc);
+            readyMark.Fill = Brand.Brush(colorPc);
+            return;
+        }
         bool usesServer = stored.UsesServer(Environment.GetEnvironmentVariable(ProviderServer.BaseUrlVariable));
         ProviderServer? resolved = usesServer ? ResolvedServer() : null;
         bool needsKey = !usesServer || resolved is { SendsApiKey: true };

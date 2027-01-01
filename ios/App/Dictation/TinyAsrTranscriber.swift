@@ -32,41 +32,141 @@ enum TinyAsrTranscriber {
         return caches.appendingPathComponent("TinyASR/tinyasr-dach-v1", isDirectory: true)
     }
 
+    static var bundledDirectory: URL? {
+        if let dir = Bundle.main.resourceURL?.appendingPathComponent("TinyASRModels", isDirectory: true),
+            resolveFiles(in: dir) != nil
+        {
+            return dir
+        }
+        if let root = Bundle.main.resourceURL, resolveFiles(in: root) != nil {
+            return root
+        }
+        return nil
+    }
+
+    static var activeDirectory: URL? {
+        if resolveFiles(in: directory) != nil { return directory }
+        return bundledDirectory
+    }
+
     static var isRuntimeLinked: Bool { TinyAsrIOSBridge.shared != nil }
 
+    static var isBundled: Bool { isRuntimeLinked && bundledDirectory != nil }
+
     static var isInstalled: Bool {
-        isRuntimeLinked && resolveFiles(in: directory) != nil
+        isRuntimeLinked && activeDirectory != nil
     }
 
     static func hasModelFiles(in dir: URL) -> Bool {
         resolveFiles(in: dir) != nil
     }
 
+    static func prepare() {
+        guard let dir = activeDirectory else { return }
+        Task { _ = try? await LoadedTinyAsr.shared.instance(directory: dir) }
+    }
+
+    static func transcribe(
+        _ audio: Data,
+        language: String = "de",
+        vocabulary: [String] = []
+    ) async throws -> String {
+        guard !audio.isEmpty else { throw DictationFailure.tooShort }
+        guard let dir = activeDirectory else { throw DictationFailure.localModelMissing }
+        let samples = try decodeAudioDataTo16kMono(audio)
+        return try await transcribe(samples: samples, language: language, vocabulary: vocabulary, in: dir)
+    }
+
     static func transcribe(
         samples: [Float],
         language: String = "de",
         vocabulary: [String] = [],
-        in modelDirectory: URL = directory
+        in modelDirectory: URL? = nil
     ) async throws -> String {
         if samples.isEmpty { return "" }
-        let runtime = try await LoadedTinyAsr.shared.instance(directory: modelDirectory)
+        guard let dir = modelDirectory ?? activeDirectory else { throw DictationFailure.localModelMissing }
+        let runtime = try await LoadedTinyAsr.shared.instance(directory: dir)
         return try runtime.transcribe(samples16k: samples, language: language, vocabulary: vocabulary)
     }
 
     static func startLiveSession(
         language: String = "de",
         vocabulary: [String] = [],
-        in modelDirectory: URL = directory
+        in modelDirectory: URL? = nil
     ) async throws -> TinyAsrIOSInstance.LiveSession {
-        let runtime = try await LoadedTinyAsr.shared.instance(directory: modelDirectory)
+        guard let dir = modelDirectory ?? activeDirectory else { throw DictationFailure.localModelMissing }
+        let runtime = try await LoadedTinyAsr.shared.instance(directory: dir)
         return try runtime.startLiveSession(language: language, vocabulary: vocabulary)
+    }
+
+    private static func decodeAudioDataTo16kMono(_ audio: Data) throws -> [Float] {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "TinyAsrDecode", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let tmp = scratch.appendingPathComponent(UUID().uuidString).appendingPathExtension("m4a")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try audio.write(to: tmp, options: [.completeFileProtectionUntilFirstUserAuthentication])
+
+        let file = try AVAudioFile(forReading: tmp)
+        let srcFormat = file.processingFormat
+        guard
+            let dstFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+            let converter = AVAudioConverter(from: srcFormat, to: dstFormat)
+        else {
+            throw DictationFailure.recordingUnreadable
+        }
+        let estimatedOutFrames = AVAudioFrameCount(
+            max(1024, Int((Double(file.length) * 16_000.0 / max(srcFormat.sampleRate, 1.0)).rounded(.up)) + 1024))
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: estimatedOutFrames) else {
+            throw DictationFailure.recordingUnreadable
+        }
+        var decodeError: NSError?
+        var reachedEOF = false
+        let status = converter.convert(to: outBuf, error: &decodeError) { _, outStatus in
+            if reachedEOF {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            let chunkFrames: AVAudioFrameCount = 4096
+            guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: chunkFrames) else {
+                outStatus.pointee = .endOfStream
+                reachedEOF = true
+                return nil
+            }
+            do {
+                try file.read(into: inBuf, frameCount: chunkFrames)
+                if inBuf.frameLength == 0 {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return inBuf
+            } catch {
+                reachedEOF = true
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+        }
+        if status == .error || decodeError != nil || outBuf.frameLength == 0 {
+            throw DictationFailure.recordingUnreadable
+        }
+        guard let channel = outBuf.floatChannelData?[0] else {
+            throw DictationFailure.recordingUnreadable
+        }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(outBuf.frameLength)))
     }
 
     fileprivate static func resolveFiles(in dir: URL) -> (asr: URL, vad: URL, para: URL?)? {
         let fm = FileManager.default
         let asrCandidates = [
+            "opendictate-tinyasr-dach-v2.tzf.gz",
+            "opendictate-tinyasr-dach-v2-schweiz.tzf.gz",
+            "opendictate-dach-v2.tzf.gz",
             "opendictate-dach-v1-qat.tzf.gz",
             "opendictate-dach-v1.tzf.gz",
+            "opendictate-tinyasr-dach-v2.tzf",
             "opendictate-dach-v1-qat.tzf",
             "opendictate-dach-v1.tzf",
             "model.tzf.gz",

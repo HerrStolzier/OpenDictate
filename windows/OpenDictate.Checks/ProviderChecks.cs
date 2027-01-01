@@ -242,6 +242,10 @@ internal static class ProviderChecks
                 Check(new DictationSettings { Service = "server" }.WithServerAddress(null, "https://example.org/v1").Service == "server");
                 Check(new DictationSettings { Service = "openai" }.WithServerAddress(local, null) is { Service: "server", Server: local });
                 Check(new DictationSettings { Service = "openai", Server = local }.WithServerAddress("http://127.0.0.1:9000/v1", null).Service == "openai");
+                // On-device PC ("pc") keeps its keyless choice across server edits and ignores OPENAI_BASE_URL.
+                var onPc = new DictationSettings { Service = DictationSettings.PcService, Server = local };
+                Check(onPc.UsesOnDevicePc && !onPc.UsesServer("https://example.org/v1"));
+                Check(onPc.WithServerAddress("http://127.0.0.1:9000/v1", null).Service == DictationSettings.PcService);
                 // An address from OPENAI_BASE_URL counts as known: replacing it keeps OpenAI chosen.
                 Check(new DictationSettings { Service = "openai" }.WithServerAddress(local, "https://example.org/v1").Service == "openai");
                 Check(new DictationSettings { Service = "server", Server = local }.WithServerAddress("http://127.0.0.1:9000/v1", null).Service == "server");

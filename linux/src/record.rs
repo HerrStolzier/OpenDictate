@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,12 +21,15 @@ const ADAPTIVE_MIN_DYNAMIC_RANGE_DB: f64 = 10.0;
 const ADAPTIVE_FLOOR_HEADROOM_DB: f64 = 8.0;
 pub const SILENCE_PADDING: Duration = Duration::from_millis(250);
 const MINIMUM_TRIM_SAVING: Duration = Duration::from_millis(350);
+const LIVE_TAP_CHUNK_SAMPLES: usize = 3_200; // ~200 ms at 16 kHz, ~67 ms at 48 kHz
 
 struct Capture {
     writer: Option<WavWriter<std::io::BufWriter<std::fs::File>>>,
     frames: u64,
     channels: u16,
     error: Option<String>,
+    tap: Option<SyncSender<Vec<f32>>>,
+    tap_buf: Vec<f32>,
 }
 
 pub struct Recording {
@@ -290,7 +294,10 @@ fn sample_format_label(format: cpal::SampleFormat) -> &'static str {
     }
 }
 
-pub fn start(path: &Path) -> Result<RecordingHandle, String> {
+pub fn start_with_tap(
+    path: &Path,
+    tap: Option<SyncSender<Vec<f32>>>,
+) -> Result<RecordingHandle, String> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -308,11 +315,18 @@ pub fn start(path: &Path) -> Result<RecordingHandle, String> {
         sample_format: SampleFormat::Int,
     };
     let writer = WavWriter::create(path, spec).map_err(|_| io_error())?;
+    let tap_buf = if tap.is_some() {
+        Vec::with_capacity(LIVE_TAP_CHUNK_SAMPLES)
+    } else {
+        Vec::new()
+    };
     let capture = Arc::new(Mutex::new(Capture {
         writer: Some(writer),
         frames: 0,
         channels,
         error: None,
+        tap,
+        tap_buf,
     }));
     let stream = match open_stream(&device, config, &capture) {
         Ok(stream) => stream,
@@ -416,6 +430,8 @@ impl RecordingHandle {
         let Ok(mut capture) = self.capture.lock() else {
             return Some(false);
         };
+        capture.tap = None;
+        capture.tap_buf.clear();
         let writer = capture.writer.take();
         if capture.frames == 0 {
             drop(writer);
@@ -457,6 +473,14 @@ fn finish(capture: &Mutex<Capture>) -> Result<u64, StopError> {
         ),
         complete: false,
     })?;
+    if let Some(tx) = capture.tap.take() {
+        if !capture.tap_buf.is_empty() {
+            let tail = std::mem::take(&mut capture.tap_buf);
+            let _ = tx.try_send(tail);
+        }
+    } else {
+        capture.tap_buf.clear();
+    }
     let frames = capture.frames;
     let writer = capture.writer.take();
     if let Some(message) = capture.error.take() {
@@ -512,13 +536,33 @@ fn write_samples<T, F>(
     let Ok(mut guard) = capture.lock() else {
         return;
     };
-    let channels = guard.channels.max(1) as usize;
-    let Some(writer) = guard.writer.as_mut() else {
+    let Capture {
+        writer,
+        frames,
+        channels,
+        error,
+        tap,
+        tap_buf,
+    } = &mut *guard;
+    let channels = (*channels).max(1) as usize;
+    let Some(writer) = writer.as_mut() else {
         return;
     };
-    match write_downmixed(writer, channels, samples, convert) {
-        Ok(frames) => guard.frames += frames,
-        Err(error) => guard.error = Some(error),
+    let mut tap_sink = tap.as_ref().map(|tx| (tx, tap_buf));
+    match write_downmixed(writer, channels, samples, convert, &mut tap_sink) {
+        Ok(written) => *frames += written,
+        Err(err) => *error = Some(err),
+    }
+}
+
+fn push_tap_sample(tap_sink: &mut Option<(&SyncSender<Vec<f32>>, &mut Vec<f32>)>, mono: i16) {
+    let Some((tx, buf)) = tap_sink.as_mut() else {
+        return;
+    };
+    buf.push(f32::from(mono) / 32768.0);
+    if buf.len() >= LIVE_TAP_CHUNK_SAMPLES {
+        let chunk = std::mem::replace(*buf, Vec::with_capacity(LIVE_TAP_CHUNK_SAMPLES));
+        let _ = tx.try_send(chunk);
     }
 }
 
@@ -527,6 +571,7 @@ fn write_downmixed<T, F>(
     channels: usize,
     samples: impl IntoIterator<Item = T>,
     convert: F,
+    tap_sink: &mut Option<(&SyncSender<Vec<f32>>, &mut Vec<f32>)>,
 ) -> Result<u64, String>
 where
     F: Fn(T) -> i16,
@@ -534,9 +579,9 @@ where
     let mut frames = 0u64;
     if channels <= 1 {
         for sample in samples {
-            writer
-                .write_sample(convert(sample))
-                .map_err(|_| write_error())?;
+            let mono = convert(sample);
+            writer.write_sample(mono).map_err(|_| write_error())?;
+            push_tap_sample(tap_sink, mono);
             frames += 1;
         }
         return Ok(frames);
@@ -547,9 +592,9 @@ where
         acc += i32::from(convert(sample));
         index += 1;
         if index == channels {
-            writer
-                .write_sample((acc / channels as i32) as i16)
-                .map_err(|_| write_error())?;
+            let mono = (acc / channels as i32) as i16;
+            writer.write_sample(mono).map_err(|_| write_error())?;
+            push_tap_sample(tap_sink, mono);
             acc = 0;
             index = 0;
             frames += 1;
@@ -622,6 +667,8 @@ mod tests {
             frames: 0,
             channels: 1,
             error: None,
+            tap: None,
+            tap_buf: Vec::new(),
         }));
         set_error(&capture, cpal::ErrorKind::Xrun.into());
         assert!(capture.lock().unwrap().error.is_none());
@@ -648,6 +695,8 @@ mod tests {
                 frames,
                 channels: 1,
                 error: None,
+                tap: None,
+                tap_buf: Vec::new(),
             }));
             discard_if_silent(&capture, &path);
             assert_eq!(path.exists(), kept);
@@ -836,7 +885,37 @@ mod tests {
             frames: 0,
             channels,
             error: None,
+            tap: None,
+            tap_buf: Vec::new(),
         }))
+    }
+
+    #[test]
+    fn live_tap_receives_downmixed_mono_samples_and_flushes_tail_on_finish() {
+        let path = temp_wav("live-tap");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(8);
+        let capture = Arc::new(Mutex::new(Capture {
+            writer: Some(WavWriter::create(&path, spec).unwrap()),
+            frames: 0,
+            channels: 2,
+            error: None,
+            tap: Some(tx),
+            tap_buf: Vec::with_capacity(LIVE_TAP_CHUNK_SAMPLES),
+        }));
+        write_i16(&capture, &[16_384, 16_384, -16_384, -16_384]);
+        finish(&capture).unwrap();
+        let chunks: Vec<Vec<f32>> = rx.into_iter().collect();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 2);
+        assert!((chunks[0][0] - 0.5).abs() < 0.001);
+        assert!((chunks[0][1] + 0.5).abs() < 0.001);
+        crate::test_support::remove_temp_file(&path);
     }
 
     fn written(capture: &Arc<Mutex<Capture>>, path: &Path) -> Vec<i16> {

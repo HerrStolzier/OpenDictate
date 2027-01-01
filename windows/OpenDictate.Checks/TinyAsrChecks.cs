@@ -52,8 +52,10 @@ internal static class TinyAsrChecks
                 Directory.CreateDirectory(dir);
                 try
                 {
-                    string gzPath = Path.Combine(dir, "opendictate-dach-v1-qat.tzf.gz");
-                    byte[] payload = Encoding.UTF8.GetBytes("TZF7-synthetic-header");
+                    string v1Path = Path.Combine(dir, "opendictate-dach-v1-qat.tzf.gz");
+                    string gzPath = Path.Combine(dir, "opendictate-tinyasr-dach-v2.tzf.gz");
+                    byte[] payload = Encoding.UTF8.GetBytes("TZF5-v2-synthetic-header");
+                    File.WriteAllBytes(v1Path, [9, 9, 9]);
                     using (var fs = File.Create(gzPath))
                     using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
                     {
@@ -62,9 +64,15 @@ internal static class TinyAsrChecks
                     File.WriteAllBytes(Path.Combine(dir, "silero_vad.onnx"), [1, 2, 3, 4]);
 
                     var resolved = TinyAsrNativeEngine.ResolveModelFiles(dir);
-                    Require(resolved is not null);
-                    byte[] unpacked = TinyAsrNativeEngine.ReadPlainOrGzip(resolved.Value.AsrPath, 1024);
+                    if (resolved is not { } files) throw new InvalidOperationException("TinyASR check failed.");
+                    Require(Path.GetFileName(files.AsrPath) == "opendictate-tinyasr-dach-v2.tzf.gz");
+                    byte[] unpacked = TinyAsrNativeEngine.ReadPlainOrGzip(files.AsrPath, 1024);
                     Require(unpacked.AsSpan().SequenceEqual(payload));
+
+                    string replaced = TinyAsrNativeEngine.ApplyVocabularyReplacements(
+                        "Wir nutzen open diktat in zürich.",
+                        ["open diktat -> OpenDictate", "Zürich"]);
+                    Require(replaced == "Wir nutzen OpenDictate in Zürich.");
                 }
                 finally
                 {

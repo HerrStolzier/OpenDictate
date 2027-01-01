@@ -124,12 +124,24 @@ internal sealed class DictationController : IDisposable
         try
         {
             (settings, server) = SettingsFile.Load(SettingsFile.DefaultPath).ForDictation();
-            DictationSettings.ValidateModelFor(settings.Model, server);
+            if (!settings.UsesOnDevicePc)
+                DictationSettings.ValidateModelFor(settings.Model, server);
         }
         catch (UserFacingException error) { Oops(error.Message); return null; }
+        if (settings.UsesOnDevicePc && !TinyAsrNativeEngine.IsModelInstalled)
+        {
+            Oops(UiText.T(
+                "Das lokale Sprachmodell (TinyASR DACH · 31 MB) fehlt auf diesem PC. Wähl in den Einstellungen OpenAI oder einen eigenen Server.",
+                "The local speech model (TinyASR DACH · 31 MB) is missing on this PC. Choose OpenAI or a custom server in Settings."));
+            SettingsNeeded?.Invoke();
+            return null;
+        }
         string? key = null;
-        // A server on this computer gets no key and needs none.
-        if (server.SendsApiKey)
+        bool needsKey = settings.UsesOnDevicePc
+            ? settings.TargetLanguage is not null && server.SendsApiKey
+            : server.SendsApiKey;
+        // Local TinyASR and servers on this computer get no key and need none.
+        if (needsKey)
         {
             try { key = new CredentialStore().Read(); }
             catch (Exception) { Oops(UiText.T("Die Windows-Anmeldeinformationsverwaltung ist nicht erreichbar.", "Windows Credential Manager is not available.")); return null; }
@@ -264,10 +276,26 @@ internal sealed class DictationController : IDisposable
         // Settings, server and key are checked first, so the question names
         // where the recording really goes.
         if (closing || IsBusy || Prepare() is not { } prepared) return;
-        string where = prepared.Server.IsCustom ? UiText.T($"den eigenen Server ({prepared.Server.Host})", $"your server ({prepared.Server.Host})") : "OpenAI";
+        string prompt;
+        if (prepared.Settings.UsesOnDevicePc && prepared.Settings.TargetLanguage is null)
+        {
+            prompt = UiText.T(
+                "Diese Aufnahme nochmal lokal auf diesem PC (TinyASR DACH · 31 MB) erkennen?",
+                "Transcribe this recording locally on this PC (TinyASR DACH · 31 MB) again?");
+        }
+        else
+        {
+            string where = prepared.Settings.UsesOnDevicePc
+                ? UiText.T("diesem PC (mit OpenAI-Übersetzung)", "this PC (with OpenAI translation)")
+                : prepared.Server.IsCustom
+                    ? UiText.T($"den eigenen Server ({prepared.Server.Host})", $"your server ({prepared.Server.Host})")
+                    : "OpenAI";
+            prompt = UiText.T(
+                $"Diese Aufnahme nochmal an {where} senden? OpenAI rechnet jedes Senden ab.",
+                $"Send this recording to {where} again? OpenAI bills every send.");
+        }
         var answer = MessageBox.Show(
-            UiText.T($"Diese Aufnahme nochmal an {where} senden? OpenAI rechnet jedes Senden ab.",
-                $"Send this recording to {where} again? OpenAI bills every send."),
+            prompt,
             "OpenDictate", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
         if (answer != MessageBoxResult.Yes || IsBusy) return;
         indicator.Anchor = 0;

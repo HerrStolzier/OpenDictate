@@ -656,8 +656,10 @@ final class AutocorrectTests: XCTestCase {
         }
         XCTAssertEqual(autocorrect.suggestions(for: "geol").best, "geil")
         XCTAssertEqual(autocorrect.suggestions(for: "diggs").best, "digga")
-        // `dach-alltag.txt` ranks capitalized noun "Scheiße" (62000) above "scheiße" (58000), matching Android.
-        XCTAssertEqual(autocorrect.suggestions(for: "scgeiße").best, "Scheiße")
+        // `WordFrequency` keeps words often written lowercase ("scheiße") lowercase mid-sentence,
+        // while preserving uppercase when typed capitalized ("Scgeiße" -> "Scheiße").
+        XCTAssertEqual(autocorrect.suggestions(for: "scgeiße").best, "scheiße")
+        XCTAssertEqual(autocorrect.suggestions(for: "Scgeiße").best, "Scheiße")
         XCTAssertEqual(autocorrect.suggestions(for: "alwissend").best, "allwissend")
     }
 

@@ -85,11 +85,12 @@
     <Setter Property="FontWeight" Value="SemiBold" />
     <Setter Property="Foreground" Value="{DynamicResource InkMuted}" />
     <Setter Property="Height" Value="40" />
+    <Setter Property="Padding" Value="12,0" />
     <Setter Property="Cursor" Value="Hand" />
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="RadioButton">
-          <app:StepBorder x:Name="Face" Background="Transparent" Padding="12,0" SnapsToDevicePixels="True">
+          <app:StepBorder x:Name="Face" Background="Transparent" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
               <Rectangle x:Name="Mark" Width="6" Height="6" Fill="{DynamicResource Signal}" Margin="0,0,8,0" Visibility="Collapsed" VerticalAlignment="Center" />
               <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="False" />

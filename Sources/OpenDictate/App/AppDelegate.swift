@@ -63,10 +63,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 stop: { [unowned self] in try recorder.stop() },
                 prepare: { try await AudioPreprocessor.prepare(audioURL: $0) },
                 transcribeFile: { [unowned self] in
-                    try await transcriber.transcribe(audioURL: $0, options: requestOptions)
+                    if requestOptions?.service == .onThisMac {
+                        return try await TinyAsrTranscriber.transcribeLocalFile(
+                            audioURL: $0, language: requestOptions?.language, prompt: requestOptions?.prompt)
+                    }
+                    return try await transcriber.transcribe(audioURL: $0, options: requestOptions)
                 },
                 transcribeRetry: { [unowned self] in
-                    try await transcriber.transcribe(audioData: $0.data, options: requestOptions)
+                    if requestOptions?.service == .onThisMac {
+                        return try await TinyAsrTranscriber.transcribeLocalData(
+                            audioData: $0.data, filename: $0.url.lastPathComponent,
+                            language: requestOptions?.language, prompt: requestOptions?.prompt)
+                    }
+                    return try await transcriber.transcribe(audioData: $0.data, options: requestOptions)
                 },
                 keep: { [unowned self] in
                     guard let kept = FailedRecordingStore.keep($0, recordedAt: Date()) else { return false }
@@ -151,8 +160,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppLog.write("Build identity: \(AppVersionInfo().summary)")
         let settings = Config.settings
         settings.migrateServiceChoice()
-        let modelSource = settings.service == .openAI ? settings.modelSource : "own server settings"
-        AppLog.write("Transcription model: \(Config.model.rawValue) (from \(modelSource))")
+        if !settings.hasStoredService, settings.serverAddress == nil,
+            TinyAsrTranscriber.isModelInstalled(), KeychainAPIKeyStore.needsSetup
+        {
+            _ = settings.select(.onThisMac)
+            if OnDeviceTranslator.isSupported {
+                settings.translationEngine = .device
+            }
+            AppLog.write("Adopted local TinyASR-DACH v2 as default keyless service on this Mac")
+        }
+        if settings.service == .onThisMac {
+            TinyAsrTranscriber.warmInBackground()
+        }
+        let modelSource =
+            switch settings.service {
+            case .onThisMac: "built-in TinyASR-DACH v2"
+            case .openAI: settings.modelSource
+            case .server: "own server settings"
+            }
+        let activeModelName =
+            settings.service == .onThisMac ? "opendictate-tinyasr-dach-v2" : Config.model.rawValue
+        AppLog.write("Transcription model: \(activeModelName) (from \(modelSource))")
         var translatedBy = "model \(settings.translationModel(for: settings.service))"
         if settings.translationEngine == .device { translatedBy = "on this Mac" }
         AppLog.write("Translation: \(settings.translationTarget ?? "off") (\(translatedBy))")
@@ -301,9 +329,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let chosen = Config.settings.service
         pendingRetryFilename = entry.filename
         pendingRetryService = service ?? chosen
+        let retryTarget: DictationPanel.RetryTarget =
+            if service == .openAI, chosen != .openAI {
+                .openAIInstead
+            } else {
+                switch service ?? chosen {
+                case .onThisMac: .onThisMac
+                case .openAI: .openAI
+                case .server: .server
+                }
+            }
         dictationPanel.confirmRetry(
             description: entry.created.formatted(date: .abbreviated, time: .shortened),
-            target: service == .openAI ? .openAIInstead : chosen == .openAI ? .openAI : .server)
+            target: retryTarget)
     }
 
     // MARK: - Hotkey
@@ -546,7 +584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if try flow.start() {
                     pendingRetryFilename = nil
                     pendingRetryService = nil
-                    attempt = Attempt(viaServer: !options.endpoint.isOpenAI)
+                    attempt = Attempt(viaServer: options.service == .server)
                     indicator.setTranslating(options.translationTarget != nil)
                     scheduleAutoStop()
                 }
@@ -614,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if service == .openAI, Config.settings.service == .server {
                     AppLog.write("Saved recording resent to OpenAI once")
                 }
-                attempt = Attempt(recording: filename, viaServer: !options.endpoint.isOpenAI)
+                attempt = Attempt(recording: filename, viaServer: options.service == .server)
                 indicator.canRetry = false
                 indicator.setTranslating(options.translationTarget != nil)
             }
@@ -623,16 +661,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Host only, never path or key.
     private static var serviceDescription: String {
+        if Config.settings.service == .onThisMac {
+            return "on this Mac (TinyASR-DACH v2, no key)"
+        }
         guard let endpoint = Config.settings.endpoint else { return "invalid custom address" }
         if endpoint.isOpenAI { return endpoint.host }
         return "custom \(endpoint.host)\(endpoint.isLoopback ? " (this Mac, no key)" : "")"
     }
 
-    private static let localServerReadyMessage = "Dein Server auf diesem Mac braucht keinen Schlüssel."
+    private static var localServerReadyMessage: String {
+        if Config.settings.service == .onThisMac {
+            return "TinyASR DACH v2 schreibt direkt auf diesem Mac — kein Schlüssel nötig."
+        }
+        return "Dein Server auf diesem Mac braucht keinen Schlüssel."
+    }
 
-    /// Only a valid server outside this Mac needs a key; a local server never
-    /// waits for one, and an invalid address is reported on its own.
-    private static var needsAPIKey: Bool { Config.settings.endpoint?.isLoopback == false }
+    /// Only a valid remote server needs a key; on-device TinyASR and local servers
+    /// never wait for one unless cloud translation via OpenAI is explicitly enabled.
+    private static var needsAPIKey: Bool {
+        let settings = Config.settings
+        if settings.service == .onThisMac {
+            return settings.translationTarget != nil && settings.translationEngine == .service
+        }
+        return settings.endpoint?.isLoopback == false
+    }
 
     /// Missing languages for translating on this Mac stop before recording or
     /// resending, so no audio is transcribed and paid for only to fail
@@ -660,7 +712,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// An invalid configured address stops before the key or microphone is
     /// asked for; neither would help.
     private func hasUsableServer(for service: Settings.Service? = nil) -> Bool {
-        guard Config.settings.endpoint(for: service ?? Config.settings.service) == nil else { return true }
+        let effective = service ?? Config.settings.service
+        if effective == .onThisMac {
+            guard TinyAsrTranscriber.isModelInstalled() else {
+                let message =
+                    "Das lokale Sprachmodell (TinyASR DACH · 31 MB) fehlt auf diesem Mac. "
+                    + "Wähl unter Dienst OpenAI oder einen eigenen Server."
+                AppLog.write("Dictation did not start: local TinyASR model missing")
+                updateStatus(message)
+                dictationPanel.updateFailure(message)
+                indicator.showProblem(message)
+                return false
+            }
+            return true
+        }
+        guard Config.settings.endpoint(for: effective) == nil else { return true }
         AppLog.write("Dictation did not start: invalid custom server address")
         let message = OpenDictateError.invalidServerAddress.errorDescription ?? ""
         updateStatus(message)
@@ -845,6 +911,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// OPENAI_TRANSCRIBE_MODEL accepts anything, so catch the one mistake that
     /// would otherwise only surface as an API error after the first dictation.
     private func warnAboutUnusableModelIfNeeded() {
+        guard Config.settings.service != .onThisMac else { return }
         guard let reason = Config.model.uploadRejectionReason else { return }
         AppLog.write("Configured model is not usable: \(reason.replacingOccurrences(of: "\n", with: " "))")
         AlertPresenter.showWarning(title: "Dieses Modell funktioniert nicht", message: reason)
@@ -1257,11 +1324,24 @@ extension AppDelegate: MenuBarControllerDelegate {
         defer { lifecycle.finish(operation) }
         let settings = Config.settings
         guard service != settings.service else { return }
+        if service == .onThisMac, !TinyAsrTranscriber.isModelInstalled() {
+            updateStatus("TinyASR DACH (31 MB) ist auf diesem Mac noch nicht installiert")
+            return
+        }
         guard settings.select(service) else {
             updateStatus("Richte zuerst unter Erweitert → Eigener Server eine Adresse ein")
             return
         }
-        applyServiceChange(status: service == .openAI ? "OpenAI schreibt jetzt" : "Dein eigener Server schreibt jetzt")
+        if service == .onThisMac {
+            TinyAsrTranscriber.warmInBackground()
+        }
+        let statusMessage =
+            switch service {
+            case .onThisMac: "TinyASR DACH (31 MB) schreibt jetzt direkt auf diesem Mac"
+            case .openAI: "OpenAI schreibt jetzt"
+            case .server: "Dein eigener Server schreibt jetzt"
+            }
+        applyServiceChange(status: statusMessage)
     }
 
     func menuBarDidSelect(language: String?) {
@@ -1342,4 +1422,5 @@ extension AppDelegate: MenuBarControllerDelegate {
     var menuBarTranslationTarget: String? { Config.settings.translationTarget }
     var menuBarTranslationEngine: Settings.TranslationEngine { Config.settings.translationEngine }
     var menuBarCanTranslateOnDevice: Bool { OnDeviceTranslator.isSupported }
+    var menuBarHasLocalTinyAsr: Bool { TinyAsrTranscriber.isModelInstalled() }
 }

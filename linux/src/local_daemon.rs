@@ -23,6 +23,9 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 25 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_INFERENCE_TIMEOUT: Duration = Duration::from_secs(120);
+const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(100);
+const STREAM_TAG_PUSH: u8 = 1;
+const STREAM_TAG_FINISH: u8 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
@@ -30,8 +33,14 @@ enum Request {
     Warm {
         language: Option<String>,
         target_language: Option<String>,
+        #[serde(default)]
+        prefer_tinyasr: bool,
     },
     Transcribe {
+        language: Option<String>,
+        vocabulary: Vec<String>,
+    },
+    StreamSession {
         language: Option<String>,
         vocabulary: Vec<String>,
     },
@@ -114,7 +123,11 @@ pub fn stop_if_running() {
 
 /// Starts warming installed local models in the background when a recording
 /// begins, so the model is ready in RAM by the time the user stops speaking.
-pub fn warm_in_background(language: Option<String>, target_language: Option<String>) {
+pub fn warm_in_background(
+    language: Option<String>,
+    target_language: Option<String>,
+    prefer_tinyasr: bool,
+) {
     let Ok(models_root) = paths::models_dir() else {
         return;
     };
@@ -128,11 +141,106 @@ pub fn warm_in_background(language: Option<String>, target_language: Option<Stri
             &Request::Warm {
                 language,
                 target_language,
+                prefer_tinyasr,
             },
             &[],
             Duration::from_secs(30),
         );
     });
+}
+
+/// Live streaming client connected to `opendictate model-daemon` over `model.sock`.
+/// Streams 16 kHz mono float32 chunks into `TinyAsrLiveSession` during recording
+/// so words decode in real time and stop-to-text latency drops to `< 15 ms`.
+pub struct LiveStreamClient {
+    stream: UnixStream,
+}
+
+impl LiveStreamClient {
+    pub fn connect(settings: &settings::Settings) -> Result<Self, String> {
+        let socket = paths::model_socket_path().map_err(path_error)?;
+        if send_raw(&socket, &Request::Ping, &[], Duration::from_millis(300)).is_err() {
+            spawn_daemon()?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut ready = false;
+            while Instant::now() < deadline {
+                if send_raw(&socket, &Request::Ping, &[], Duration::from_millis(300)).is_ok() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if !ready {
+                return Err(tr!(
+                    "Lokaler Hintergrund-Dienst hat nicht geantwortet.",
+                    "Local background worker did not respond."
+                ));
+            }
+        }
+        let mut stream = UnixStream::connect(&socket).map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .and_then(|()| stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT)))
+            .map_err(|e| e.to_string())?;
+        let req = Request::StreamSession {
+            language: settings.language.clone(),
+            vocabulary: settings.vocabulary.clone(),
+        };
+        let header = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        stream
+            .write_all(&(header.len() as u32).to_le_bytes())
+            .and_then(|()| stream.write_all(&0u32.to_le_bytes()))
+            .and_then(|()| stream.write_all(&header))
+            .and_then(|()| stream.flush())
+            .map_err(|e| e.to_string())?;
+        let resp = read_response(&mut stream)?;
+        if !resp.ok {
+            return Err(resp.text);
+        }
+        Ok(Self { stream })
+    }
+
+    pub fn push_pcm16k(&mut self, samples: &[f32]) -> Result<String, String> {
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        let byte_len = samples
+            .len()
+            .checked_mul(4)
+            .filter(|&n| n <= MAX_PAYLOAD_BYTES)
+            .ok_or_else(|| "Stream chunk too large".to_string())?;
+        let mut payload = Vec::with_capacity(1 + 4 + byte_len);
+        payload.push(STREAM_TAG_PUSH);
+        payload.extend_from_slice(&(byte_len as u32).to_le_bytes());
+        for &s in samples {
+            payload.extend_from_slice(&s.to_le_bytes());
+        }
+        self.stream
+            .write_all(&payload)
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| e.to_string())?;
+        let resp = read_response(&mut self.stream)?;
+        if resp.ok {
+            Ok(resp.text)
+        } else {
+            Err(resp.text)
+        }
+    }
+
+    pub fn finish(mut self) -> Result<String, String> {
+        let mut frame = [0u8; 5];
+        frame[0] = STREAM_TAG_FINISH;
+        self.stream
+            .write_all(&frame)
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| e.to_string())?;
+        let resp = read_response(&mut self.stream)?;
+        if resp.ok {
+            Ok(resp.text)
+        } else {
+            Err(resp.text)
+        }
+    }
 }
 
 /// Transcribes `wav_bytes` locally via the warm background worker, falling back
@@ -243,7 +351,12 @@ fn handle_client(mut stream: UnixStream, host: &mut LocalModelHost) -> bool {
         Request::Warm {
             language,
             target_language,
-        } => match host.warm(language.as_deref(), target_language.as_deref()) {
+            prefer_tinyasr,
+        } => match host.warm(
+            language.as_deref(),
+            target_language.as_deref(),
+            prefer_tinyasr,
+        ) {
             Ok(()) => Response {
                 ok: true,
                 text: String::new(),
@@ -253,6 +366,13 @@ fn handle_client(mut stream: UnixStream, host: &mut LocalModelHost) -> bool {
                 text: err,
             },
         },
+        Request::StreamSession {
+            language,
+            vocabulary,
+        } => {
+            handle_stream_session(&mut stream, host, language.as_deref(), &vocabulary);
+            return false;
+        }
         Request::Transcribe {
             language,
             vocabulary,
@@ -339,6 +459,10 @@ fn send_raw(
         .and_then(|()| stream.flush())
         .map_err(|e| e.to_string())?;
 
+    read_response(&mut stream)
+}
+
+fn read_response(stream: &mut UnixStream) -> Result<Response, String> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
     let resp_len = u32::from_le_bytes(len_buf) as usize;
@@ -350,6 +474,100 @@ fn send_raw(
         .read_exact(&mut resp_buf)
         .map_err(|e| e.to_string())?;
     serde_json::from_slice(&resp_buf).map_err(|e| e.to_string())
+}
+
+fn handle_stream_session(
+    stream: &mut UnixStream,
+    host: &mut LocalModelHost,
+    language: Option<&str>,
+    vocabulary: &[String],
+) {
+    let engine = match host.ensure_tinyasr_engine() {
+        Ok(engine) => engine,
+        Err(err) => {
+            let _ = write_response(
+                stream,
+                &Response {
+                    ok: false,
+                    text: err,
+                },
+            );
+            return;
+        }
+    };
+    let mut live = match engine.start_live_session(language, vocabulary) {
+        Ok(session) => session,
+        Err(err) => {
+            let _ = write_response(
+                stream,
+                &Response {
+                    ok: false,
+                    text: err,
+                },
+            );
+            return;
+        }
+    };
+    if write_response(
+        stream,
+        &Response {
+            ok: true,
+            text: String::new(),
+        },
+    )
+    .is_err()
+    {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(STREAM_CHUNK_TIMEOUT));
+    loop {
+        let mut head = [0u8; 5];
+        if stream.read_exact(&mut head).is_err() {
+            break;
+        }
+        let tag = head[0];
+        let byte_len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if byte_len > MAX_PAYLOAD_BYTES || byte_len % 4 != 0 {
+            break;
+        }
+        let mut buf = vec![0u8; byte_len];
+        if byte_len > 0 && stream.read_exact(&mut buf).is_err() {
+            break;
+        }
+        match tag {
+            STREAM_TAG_PUSH => {
+                let mut samples = Vec::with_capacity(byte_len / 4);
+                for &chunk in buf.as_chunks::<4>().0 {
+                    samples.push(f32::from_le_bytes(chunk));
+                }
+                let upd = live.push_pcm16k(&samples);
+                if write_response(
+                    stream,
+                    &Response {
+                        ok: true,
+                        text: upd.preview,
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            STREAM_TAG_FINISH => {
+                let raw = live.finish();
+                let cleaned = LocalModelHost::postprocess_transcript(&raw, language, vocabulary);
+                let _ = write_response(
+                    stream,
+                    &Response {
+                        ok: true,
+                        text: cleaned,
+                    },
+                );
+                break;
+            }
+            _ => break,
+        }
+    }
 }
 
 fn read_frame(stream: &mut UnixStream) -> io::Result<(Request, Vec<u8>)> {

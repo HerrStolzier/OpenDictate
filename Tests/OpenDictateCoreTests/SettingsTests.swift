@@ -236,8 +236,13 @@ struct SettingsTests {
     func serverNeedsAnAddress() {
         let s = settings()
         #expect(s.service == .openAI)
+        #expect(!s.hasStoredService)
         #expect(!s.select(.server))
         #expect(s.service == .openAI)
+        #expect(s.endpoint == .openAI)
+        #expect(s.select(.onThisMac))
+        #expect(s.hasStoredService)
+        #expect(s.service == .onThisMac)
         #expect(s.endpoint == .openAI)
     }
 

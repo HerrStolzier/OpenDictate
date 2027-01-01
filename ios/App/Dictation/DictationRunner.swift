@@ -123,6 +123,9 @@ final class DictationRunner {
                 case .needsModel, .downloading: throw DictationFailure.onDeviceModelMissing
                 }
             }
+            if configuration.recognition == .tinyAsr, !TinyAsrTranscriber.isInstalled {
+                throw DictationFailure.localModelMissing
+            }
             if configuration.recognition == .parakeet, !ParakeetTranscriber.isInstalled {
                 throw DictationFailure.localModelMissing
             }
@@ -141,6 +144,7 @@ final class DictationRunner {
             let startedAt = Date()
             try startActivity(at: startedAt)
             try recorder.start(into: store.newRecordingURL(), limit: Self.limit)
+            if configuration.recognition == .tinyAsr { TinyAsrTranscriber.prepare() }
             if configuration.recognition == .parakeet { ParakeetTranscriber.prepare() }
             self.configuration = configuration
             self.startedAt = startedAt
@@ -325,6 +329,9 @@ final class DictationRunner {
         switch configuration.recognition {
         case .service: text = try await client.transcribe(audio, configuration: configuration)
         case .onDevice: text = try await OnDeviceTranscriber.transcribe(audio)
+        case .tinyAsr:
+            text = try await TinyAsrTranscriber.transcribe(
+                audio, language: "de", vocabulary: AppSettings.vocabularyWords)
         case .parakeet: text = try await ParakeetTranscriber.transcribe(audio)
         }
         guard !text.isEmpty else { throw DictationFailure.nothingRecognized }
@@ -333,8 +340,8 @@ final class DictationRunner {
             text, vocabularyPrompt: AppSettings.string(AppSettings.vocabularyPromptKey))
         if let target = configuration.translationTarget {
             switch configuration.translationEngine {
-            // Parakeet does not translate; `AppSettings.translationEngine` never picks it.
-            case .service, .parakeet:
+            // TinyASR and Parakeet do not translate; `AppSettings.translationEngine` never picks them.
+            case .service, .tinyAsr, .parakeet:
                 text = try await client.translate(text, into: target, configuration: configuration)
             case .onDevice: text = try await OnDeviceTranslator.translate(text, into: target)
             }

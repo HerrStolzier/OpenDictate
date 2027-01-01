@@ -56,9 +56,10 @@ Tastenkürzel ein — ohne Konto und ohne API-Schlüssel.
 Befehle:
   setup                  geführte Einrichtung: lokales Modell und Kürzel
   toggle                 Diktat starten oder beenden
+  live                   interaktives Terminal-Diktat mit Live-Wortvorschau
   model status           geladene lokale Modelle und Größen anzeigen
-  model download ZIEL    Modell laden (`speech` oder Sprachpaar wie `de-en`)
-  model remove ZIEL      lokales Modell löschen (`speech`, Paar oder `all`)
+  model download ZIEL    Modell laden (`tinyasr`, `speech` oder Sprachpaar wie `de-en`)
+  model remove ZIEL      lokales Modell löschen (`tinyasr`, `speech`, Paar oder `all`)
   vocabulary add WORT    eigenes Wort oder Ersetzung (`alt -> Neu`) speichern
   vocabulary remove WORT Eintrag entfernen; `list` zeigt, `clear` leert die Liste
 
@@ -98,9 +99,10 @@ shortcut — no account and no API key required.
 Commands:
   setup                  guided setup: local model and shortcut
   toggle                 start or stop a dictation
+  live                   interactive terminal dictation with live word preview
   model status           show installed local models and sizes
-  model download TARGET  download a model (`speech` or pair such as `de-en`)
-  model remove TARGET    delete a local model (`speech`, pair or `all`)
+  model download TARGET  download a model (`tinyasr`, `speech` or pair such as `de-en`)
+  model remove TARGET    delete a local model (`tinyasr`, `speech`, pair or `all`)
   vocabulary add WORD    save a word or replacement (`wrong -> Right`)
   vocabulary remove WORD remove an entry; `list` shows, `clear` empties the list
 
@@ -175,6 +177,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         ["shortcut", "status"] => shortcut_status(),
         ["shortcut", "set", id] => shortcut_set(id),
         ["toggle"] => toggle(),
+        ["live"] => live_dictate(),
         ["start"] => control(Control::Start),
         ["stop"] => control(Control::Stop),
         ["status"] => status(),
@@ -577,9 +580,20 @@ fn settings_show() -> Result<(), String> {
         } else {
             "local"
         };
+        let active_local_id = paths::models_dir()
+            .ok()
+            .filter(|root| local_engine::should_use_tinyasr(root, false, &settings))
+            .map(|_| model_store::manifest().tinyasr.id.as_str())
+            .unwrap_or_else(|| {
+                if settings.prefers_tinyasr() {
+                    model_store::manifest().tinyasr.id.as_str()
+                } else {
+                    model_store::manifest().speech.id.as_str()
+                }
+            });
         println!(
             "model={} language={} target={} translation-model={tr_model} insert={} server=local",
-            model_store::manifest().speech.id,
+            active_local_id,
             settings.language.as_deref().unwrap_or("auto"),
             settings.target_language.as_deref().unwrap_or("off"),
             if settings.auto_insert { "on" } else { "off" },
@@ -639,6 +653,18 @@ fn vocabulary(change: Option<(bool, &str)>) -> Result<(), String> {
 fn settings_model(model: &str) -> Result<(), String> {
     let path = paths::settings_path().map_err(path_error)?;
     let mut settings = settings::Settings::load(&path)?;
+    if let Some(local_choice) = settings::canonical_local_model(model) {
+        settings.local_model = Some(local_choice.to_string());
+        settings.save(&path)?;
+        println!(
+            "{}",
+            i18n::t(
+                "Lokales Sprachmodell gespeichert",
+                "Local speech model saved"
+            )
+        );
+        return Ok(());
+    }
     let (server, _) = settings.resolve_server()?;
     settings::validate_model_for(model, &server)?;
     if server.is_custom() {
@@ -1037,9 +1063,24 @@ fn worker() -> Result<(), String> {
     }
     let path = paths::next_pending_path().map_err(path_error)?;
     restrict_file_parent(&path)?;
+    let saved_at_start = paths::settings_path()
+        .ok()
+        .and_then(|p| settings::Settings::load(&p).ok());
+    let stream_tinyasr = saved_at_start.as_ref().is_some_and(|s| {
+        s.is_local()
+            && paths::models_dir()
+                .ok()
+                .is_some_and(|root| local_engine::should_use_tinyasr(&root, false, s))
+    });
+    let (tap_tx, tap_rx) = if stream_tinyasr {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(128);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     // This process runs detached: `toggle` reports a started recording only
     // once the state says so, and a failed start is shown as a notification.
-    let handle = record::start(&path).inspect_err(|error| {
+    let handle = record::start_with_tap(&path, tap_tx).inspect_err(|error| {
         log_ops("recording-failed");
         notify::status(error);
     })?;
@@ -1071,13 +1112,24 @@ fn worker() -> Result<(), String> {
         handle.channels(),
         handle.sample_format_name()
     ));
-    if let Ok(saved) =
-        paths::settings_path().and_then(|p| settings::Settings::load(&p).map_err(io::Error::other))
-    {
-        if saved.is_local() {
-            local_daemon::warm_in_background(saved.language, saved.target_language);
+    let src_rate = handle.sample_rate();
+    let stream_join = match (tap_rx, saved_at_start) {
+        (Some(rx), Some(saved)) => Some(std::thread::spawn(move || {
+            run_live_stream_worker(rx, src_rate, &saved, None)
+        })),
+        (None, Some(saved)) => {
+            if saved.is_local() {
+                let prefer_tiny = saved.prefers_tinyasr();
+                local_daemon::warm_in_background(
+                    saved.language,
+                    saved.target_language,
+                    prefer_tiny,
+                );
+            }
+            None
         }
-    }
+        _ => None,
+    };
     prune_stale_pending();
     let event = ipc::wait_for_stop(&listener, Instant::now() + record::MAX_RECORDING, &log_ops);
     state_guard
@@ -1094,7 +1146,97 @@ fn worker() -> Result<(), String> {
         "recording-stopped milliseconds={}",
         recording.duration.as_millis()
     ));
-    process_new_recording(&recording.path, target.as_ref(), &state_guard)
+    let precomputed = if state_guard.is_cancelled() {
+        None
+    } else {
+        stream_join
+            .and_then(|j| j.join().ok())
+            .and_then(Result::ok)
+            .filter(|s| !s.is_empty())
+    };
+    process_new_recording_with_stream(&recording.path, target.as_ref(), &state_guard, precomputed)
+}
+
+fn run_live_stream_worker(
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    src_rate: u32,
+    settings: &settings::Settings,
+    mut on_preview: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, String> {
+    let mut client = local_daemon::LiveStreamClient::connect(settings)?;
+    while let Ok(chunk) = rx.recv() {
+        let pcm16k = local_engine::resample_to_16k(&chunk, src_rate);
+        if let Ok(preview) = client.push_pcm16k(&pcm16k) {
+            if let Some(cb) = on_preview.as_mut() {
+                cb(&preview);
+            }
+        }
+    }
+    client.finish()
+}
+
+/// Interactive terminal dictation (`opendictate live`) displaying a real-time
+/// word-by-word preview directly on terminal stdout (never written to logs or
+/// Waybar) and copying the finalized text to the clipboard when Enter is pressed.
+fn live_dictate() -> Result<(), String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(tr!(
+            "`opendictate live` benötigt ein interaktives Terminal.",
+            "`opendictate live` requires an interactive terminal."
+        ));
+    }
+    let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
+    let models_root = paths::models_dir().map_err(path_error)?;
+    if !model_store::is_tinyasr_installed(&models_root) {
+        return Err(tr!(
+            "Live-Wortvorschau benötigt TinyASR (`opendictate model download tinyasr`).",
+            "Live word preview requires TinyASR (`opendictate model download tinyasr`)."
+        ));
+    }
+    let path = paths::next_pending_path().map_err(path_error)?;
+    restrict_file_parent(&path)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(128);
+    let handle = record::start_with_tap(&path, Some(tx))?;
+    let src_rate = handle.sample_rate();
+    println!(
+        "{}",
+        i18n::t(
+            "Live-Diktat läuft — sprich jetzt, drück Enter zum Beenden:",
+            "Live dictation running — speak now, press Enter to finish:"
+        )
+    );
+    let saved_clone = saved.clone();
+    let join = std::thread::spawn(move || {
+        let mut last = String::new();
+        let mut render = |preview: &str| {
+            if preview != last && !preview.is_empty() {
+                print!("\r\x1b[2K  {preview}");
+                let _ = io::stdout().flush();
+                last = preview.to_string();
+            }
+        };
+        run_live_stream_worker(rx, src_rate, &saved_clone, Some(&mut render))
+    });
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    let recording = handle.stop().map_err(|e| e.message)?;
+    let _ = restrict_file(&recording.path);
+    let text = join
+        .join()
+        .map_err(|_| tr!("Live-Stream unterbrochen.", "Live stream interrupted."))??;
+    println!();
+    if text.is_empty() {
+        let _ = fs::remove_file(&recording.path);
+        return Err(tr!("Kein Text erkannt.", "No text came back."));
+    }
+    let delivered = match saved.target_language.as_deref() {
+        None => text,
+        Some(target) => local_daemon::translate(&text, saved.language.as_deref(), target)?,
+    };
+    clipboard::copy_text(&delivered)?;
+    let _ = fs::remove_file(&recording.path);
+    println!("{delivered}");
+    Ok(())
 }
 
 fn normalize_german_numbers(transcript: String, settings: &settings::Settings) -> String {
@@ -1115,6 +1257,7 @@ fn recognize_and_translate(
     openai_override: bool,
     state_guard: &state::StateGuard,
     is_retry: bool,
+    precomputed_local_transcript: Option<String>,
 ) -> Result<(settings::Settings, String, Option<usage::Receipt>), String> {
     let start_event = if is_retry {
         "retry-started"
@@ -1124,9 +1267,12 @@ fn recognize_and_translate(
 
     if !openai_override && saved.is_local() {
         log_ops(&format!("{start_event} service=local"));
-        let transcript = local_daemon::transcribe_bytes(audio_bytes, saved).inspect_err(|_| {
-            log_ops("transcription-failed");
-        })?;
+        let transcript = match precomputed_local_transcript.filter(|s| !s.is_empty()) {
+            Some(streamed) => streamed,
+            None => local_daemon::transcribe_bytes(audio_bytes, saved).inspect_err(|_| {
+                log_ops("transcription-failed");
+            })?,
+        };
         ensure_not_cancelled(state_guard)?;
         if transcript.is_empty() {
             log_ops("transcription-failed");
@@ -1205,10 +1351,20 @@ fn recognize_and_translate(
     Ok((settings, text, usage_receipt))
 }
 
+#[cfg(test)]
 fn process_new_recording(
     path: &Path,
     target: Option<&window::TargetWindow>,
     state_guard: &state::StateGuard,
+) -> Result<(), String> {
+    process_new_recording_with_stream(path, target, state_guard, None)
+}
+
+fn process_new_recording_with_stream(
+    path: &Path,
+    target: Option<&window::TargetWindow>,
+    state_guard: &state::StateGuard,
+    precomputed_local_transcript: Option<String>,
 ) -> Result<(), String> {
     clear_network_hint();
     let result: Result<Option<(String, record::AudioSummary)>, String> = (|| {
@@ -1230,8 +1386,14 @@ fn process_new_recording(
         let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
         let audio = fs::read(prepared.path())
             .map_err(|_| tr!("Aufnahme nicht lesbar.", "Recording unreadable."))?;
-        let (settings, text, usage_receipt) =
-            recognize_and_translate(&audio, &saved, false, state_guard, false)?;
+        let (settings, text, usage_receipt) = recognize_and_translate(
+            &audio,
+            &saved,
+            false,
+            state_guard,
+            false,
+            precomputed_local_transcript,
+        )?;
         finish_usage(state_guard, usage_receipt)?;
         state_guard
             .set(state::State::Delivering)
@@ -1395,8 +1557,14 @@ fn retry(skipped: bool, openai: bool) -> Result<(), String> {
     ensure_not_cancelled(&state_guard)?;
     let saved = settings::Settings::load(&paths::settings_path().map_err(path_error)?)?;
     clear_network_hint();
-    let (settings, text, usage_receipt) =
-        recognize_and_translate(&authenticated_bytes, &saved, openai, &state_guard, true)?;
+    let (settings, text, usage_receipt) = recognize_and_translate(
+        &authenticated_bytes,
+        &saved,
+        openai,
+        &state_guard,
+        true,
+        None,
+    )?;
     finish_usage(&state_guard, usage_receipt)?;
     state_guard
         .set(state::State::Delivering)

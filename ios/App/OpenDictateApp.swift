@@ -2,6 +2,10 @@ import SwiftUI
 
 @main
 struct OpenDictateApp: App {
+    init() {
+        AppSettings.adoptBundledTinyAsrIfUnconfigured()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()

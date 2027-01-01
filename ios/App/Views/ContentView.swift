@@ -54,6 +54,7 @@ struct ContentView: View {
             refresh()
             runner.copyUncopied()
             // Loading takes a moment, the first time after an install or update much longer.
+            if AppSettings.recognition == .tinyAsr, TinyAsrTranscriber.isInstalled { TinyAsrTranscriber.prepare() }
             if AppSettings.recognition == .parakeet, ParakeetTranscriber.isInstalled { ParakeetTranscriber.prepare() }
         }
         .task { await runner.reachServer() }

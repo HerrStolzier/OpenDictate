@@ -88,6 +88,8 @@ struct KeyboardSnapshot: Codable, Equatable, Sendable {
     /// The finished text, only until the keyboard confirmed it.
     var text: String?
     var resultAt: TimeInterval?
+    /// Live streaming partial transcript while `.recording` with TinyASR.
+    var previewText: String?
     /// Why the last dictation failed, in the app's language.
     var message: String?
     var messageAt: TimeInterval?

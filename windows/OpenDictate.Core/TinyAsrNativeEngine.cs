@@ -130,6 +130,8 @@ public sealed class TinyAsrNativeEngine : IDisposable
 {
     private const int DefaultBeam = 4;
     private const int MaxDecompressedModelBytes = 128 * 1024 * 1024;
+    private static readonly object SharedGate = new();
+    private static (string Directory, TinyAsrNativeEngine Engine)? SharedCached;
 
     private readonly NativeApi _api;
     private IntPtr _models;
@@ -149,11 +151,63 @@ public sealed class TinyAsrNativeEngine : IDisposable
 
     public static uint NativeRuntimeVersion => NativeApi.Shared?.Version() ?? 0u;
 
+    public static string DefaultModelDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "OpenDictate",
+        "Models",
+        "tinyasr-dach-v2");
+
+    public static IReadOnlyList<string> CandidateModelDirectories =>
+    [
+        Path.Combine(AppContext.BaseDirectory, "TinyASRModels"),
+        DefaultModelDirectory,
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OpenDictate",
+            "models",
+            "tinyasr")
+    ];
+
+    public static string? ResolveInstalledDirectory() =>
+        CandidateModelDirectories.FirstOrDefault(dir => ResolveModelFiles(dir) is not null);
+
+    public static bool IsModelInstalled =>
+        IsNativeRuntimeAvailable && ResolveInstalledDirectory() is not null;
+
+    public static TinyAsrNativeEngine GetShared()
+    {
+        string dir = ResolveInstalledDirectory()
+            ?? throw new FileNotFoundException($"TinyASR model files missing in {DefaultModelDirectory}.");
+        lock (SharedGate)
+        {
+            if (SharedCached is { } cached && string.Equals(cached.Directory, dir, StringComparison.Ordinal))
+                return cached.Engine;
+            var loaded = Load(dir);
+            SharedCached = (dir, loaded);
+            return loaded;
+        }
+    }
+
+    public static void WarmInBackground()
+    {
+        if (!IsModelInstalled) return;
+        _ = Task.Run(() =>
+        {
+            try { _ = GetShared(); }
+            catch (Exception) { /* Surfaced on actual dictation attempt if damaged. */ }
+        });
+    }
+
     public static (string AsrPath, string VadPath, string? ParaPath)? ResolveModelFiles(string directory)
     {
         if (!Directory.Exists(directory)) return null;
         string[] asrNames =
         [
+            "opendictate-tinyasr-dach-v2.tzf.gz",
+            "opendictate-tinyasr-dach-v2-schweiz.tzf.gz",
+            "opendictate-tinyasr-dach-en-v2.tzf.gz",
+            "opendictate-dach-v2.tzf.gz",
+            "opendictate-tinyasr-dach-v2.tzf",
             "opendictate-dach-v1-qat.tzf.gz",
             "opendictate-dach-v1.tzf.gz",
             "opendictate-dach-v1-qat.tzf",
@@ -459,6 +513,51 @@ public sealed class TinyAsrNativeEngine : IDisposable
         return string.Join(", ", ordered);
     }
 
+    public static string ApplyVocabularyReplacements(string text, IEnumerable<string>? vocabulary)
+    {
+        string current = TranscriptText.Sanitize(text);
+        if (current.Length == 0 || vocabulary is null) return current;
+
+        foreach (string entry in vocabulary)
+        {
+            int arrow = entry.IndexOf("->", StringComparison.Ordinal);
+            string from = (arrow >= 0 ? entry[..arrow] : entry).Trim();
+            string to = (arrow >= 0 ? entry[(arrow + 2)..] : entry).Trim();
+            if (from.Length == 0 || to.Length == 0) continue;
+            current = ReplaceWordBoundaryIgnoreCase(current, from, to);
+        }
+        return TranscriptText.Sanitize(current);
+    }
+
+    private static string ReplaceWordBoundaryIgnoreCase(string input, string needle, string replacement)
+    {
+        int start = 0;
+        StringBuilder? sb = null;
+        while (start <= input.Length - needle.Length)
+        {
+            int idx = input.IndexOf(needle, start, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) break;
+            bool leftBoundary = idx == 0 || !char.IsLetterOrDigit(input[idx - 1]);
+            int end = idx + needle.Length;
+            bool rightBoundary = end == input.Length || !char.IsLetterOrDigit(input[end]);
+            if (leftBoundary && rightBoundary)
+            {
+                sb ??= new StringBuilder(input.Length + 16);
+                sb.Append(input, start, idx - start);
+                sb.Append(replacement);
+                start = end;
+            }
+            else
+            {
+                sb?.Append(input, start, idx + 1 - start);
+                start = idx + 1;
+            }
+        }
+        if (sb is null) return input;
+        if (start < input.Length) sb.Append(input, start, input.Length - start);
+        return sb.ToString();
+    }
+
     public static float[] Decode16kMonoPcm16Wave(ReadOnlySpan<byte> wavBytes)
     {
         if (wavBytes.Length < 44)
@@ -694,12 +793,15 @@ public sealed class TinyAsrNativeEngine : IDisposable
         private static NativeApi? TryOpen()
         {
             string baseDir = AppContext.BaseDirectory;
+            string defaultDir = DefaultModelDirectory;
             string[] candidates =
             [
                 Path.Combine(baseDir, "opendictate_tinyasr_jni.dll"),
                 Path.Combine(baseDir, "tinyasr.dll"),
                 Path.Combine(baseDir, "libopendictate_tinyasr_jni.so"),
                 Path.Combine(baseDir, "libopendictate_tinyasr_jni.dylib"),
+                Path.Combine(defaultDir, "opendictate_tinyasr_jni.dll"),
+                Path.Combine(defaultDir, "tinyasr.dll"),
                 "opendictate_tinyasr_jni",
                 "tinyasr"
             ];

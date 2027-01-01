@@ -36,6 +36,7 @@ public final class Settings: Sendable {
 
     /// Who turns the recording into text.
     public enum Service: String, Sendable, CaseIterable {
+        case onThisMac = "mac"
         case openAI = "openai"
         case server
     }
@@ -241,11 +242,16 @@ public final class Settings: Sendable {
         return serverAddress == nil ? .openAI : .server
     }
 
+    /// Whether an explicit service choice is stored.
+    public var hasStoredService: Bool {
+        store.object(forKey: Key.service) != nil
+    }
+
     /// Switches the service and keeps the stored address. The own server
     /// needs an address; returns false and changes nothing without one.
     @discardableResult
     public func select(_ service: Service) -> Bool {
-        guard service == .openAI || serverAddress != nil else { return false }
+        guard service != .server || serverAddress != nil else { return false }
         store.set(service.rawValue, forKey: Key.service)
         return true
     }
@@ -257,7 +263,7 @@ public final class Settings: Sendable {
 
     public func endpoint(for service: Service) -> ServiceEndpoint? {
         switch service {
-        case .openAI: return .openAI
+        case .onThisMac, .openAI: return .openAI
         case .server: return serverAddress.flatMap { ServiceEndpoint($0) }
         }
     }

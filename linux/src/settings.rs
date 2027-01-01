@@ -65,6 +65,10 @@ pub struct Settings {
     pub custom_model: String,
     #[serde(default = "default_translation_model")]
     pub custom_translation_model: String,
+    /// Optional local speech engine choice (`"tinyasr"` or `"parakeet"`), kept
+    /// separate from OpenAI (`model`) and custom-server (`custom_model`) names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
 }
 
 fn default_custom_model() -> String {
@@ -96,6 +100,7 @@ impl Default for Settings {
             service: None,
             custom_model: default_custom_model(),
             custom_translation_model: default_translation_model(),
+            local_model: None,
         }
     }
 }
@@ -160,8 +165,23 @@ impl Settings {
         self.service == Some(Service::Local)
     }
 
+    pub fn prefers_tinyasr(&self) -> bool {
+        matches!(
+            self.local_model.as_deref(),
+            Some("tinyasr" | "tinyasr-dach-v2" | "tinyasr-dach-v1" | "local-fast")
+        )
+    }
+
     fn validate(&self) -> Result<(), String> {
         validate_vocabulary(&self.vocabulary)?;
+        if let Some(local) = self.local_model.as_deref() {
+            if canonical_local_model(local).is_none() {
+                return Err(crate::tr!(
+                    "Unbekanntes lokales Sprachmodell. Möglich: `tinyasr` oder `parakeet`.",
+                    "Unknown local speech model. Possible: `tinyasr` or `parakeet`."
+                ));
+            }
+        }
         // Which models a server offers is checked when it is used: a custom
         // server names its models freely, OpenAI only takes the known ones.
         validate_model(&self.model)?;
@@ -320,6 +340,16 @@ impl Settings {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+}
+
+pub fn canonical_local_model(model: &str) -> Option<&'static str> {
+    match model {
+        "tinyasr" | "tinyasr-dach-v2" | "tinyasr-dach-v1" | "local-fast" | "dach-fast" => {
+            Some("tinyasr")
+        }
+        "parakeet" | "speech" | "parakeet-tdt-0.6b-v3-int8" => Some("parakeet"),
+        _ => None,
     }
 }
 
@@ -541,6 +571,7 @@ mod tests {
             service: Some(Service::Custom),
             custom_model: "large-v3".to_string(),
             custom_translation_model: "local-text".to_string(),
+            local_model: None,
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), settings);

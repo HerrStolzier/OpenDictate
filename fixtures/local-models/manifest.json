@@ -72,6 +72,27 @@
       }
     }
   },
+  "tinyasr": {
+    "id": "opendictate-tinyasr-dach-v2",
+    "name": "OpenDictate TinyASR DACH v2 (TZF5 INT4)",
+    "license": "Apache-2.0",
+    "attribution": "Telegram TinyASR Zapformer/Zipformer (Apache 2.0), fine-tuned for DACH German by OpenDictate, paired with Silero VAD v5 (MIT)",
+    "base_url": "https://github.com/HerrStolzier/OpenDictate/releases/download/tinyasr-dach-v2.0.0",
+    "languages": [
+      "de",
+      "fr"
+    ],
+    "files": {
+      "opendictate-tinyasr-dach-v2.tzf.gz": {
+        "bytes": 32247272,
+        "sha256": "e85ae0a944434d8319e134924b0765b1eb50e588c12726d7b62dee4ef23c3146"
+      },
+      "silero_vad.onnx": {
+        "bytes": 2204103,
+        "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+      }
+    }
+  },
   "translation": {
     "name": "Mozilla Firefox Translations (Bergamot ONNX INT8)",
     "license": "MPL-2.0",

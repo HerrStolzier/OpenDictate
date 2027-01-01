@@ -73,8 +73,8 @@ wird nicht verarbeitet; sie wird auch gesichert, aber `retry` übergeht sie
 - Eine normale Desktop-Sitzung, die `XDG_RUNTIME_DIR` setzt (systemd tut das).
   Das CLI legt seinen Zustand dort ab und weicht nicht auf `/tmp` aus.
 - Etwa 660 MiB freien Speicherplatz im Home-Verzeichnis für das lokale
-  Sprachmodell (oder ~38 MiB mit dem kompakten Apache-2.0-TinyASR-DACH-Paket
-  unter `~/.local/share/opendictate/models/tinyasr/`, plus je rund 35–55 MiB pro
+  Parakeet-Sprachmodell oder ~33 MiB mit dem kompakten Apache-2.0-Paket TinyASR
+  DACH v2 (`opendictate model download tinyasr`, plus je rund 35–55 MiB pro
   lokalem Übersetzungspaar), oder unter *Erweitert* einen
   [eigenen Server](#eigenen-server-verwenden) bzw. einen OpenAI-API-Schlüssel
   ([platform.openai.com](https://platform.openai.com/api-keys)).
@@ -155,16 +155,24 @@ nie etwas still nachgeladen:
 
 ```bash
 opendictate model status            # installierte Modelle, Sprachpaare und Größen
-opendictate model download speech   # lokales Sprachmodell laden (~640 MiB, CC BY 4.0)
+opendictate model download tinyasr  # kompaktes DACH-v2-Sprachmodell laden (~33 MiB, Apache 2.0, Live-Stream)
+opendictate model download speech   # mehrsprachiges Parakeet-v3-Modell laden (~640 MiB, CC BY 4.0)
 opendictate model download de-en    # lokales Übersetzungspaar laden (z. B. de-en, en-fr)
+opendictate model remove tinyasr    # kompaktes TinyASR-Modell löschen
 opendictate model remove de-en      # einzelnes Sprachpaar löschen
 opendictate model remove all        # alle lokalen Modelle löschen und Helfer stoppen
 ```
 
-- **Unterstützte lokale Sprachen:** Parakeet erkennt 25 europäische Sprachen
-  (darunter Deutsch, Englisch, Französisch, Spanisch, Italienisch,
-  Portugiesisch, Niederländisch, Polnisch und Ukrainisch) inklusive Satzzeichen
-  und Groß-/Kleinschreibung.
+- **Zwei lokale Sprachmodelle:** Parakeet (`speech`, ~640 MiB, CC BY 4.0)
+  erkennt 25 europäische Sprachen (darunter Deutsch, Englisch, Französisch,
+  Spanisch, Italienisch, Portugiesisch, Niederländisch, Polnisch und Ukrainisch)
+  inklusive Satzzeichen und Groß-/Kleinschreibung. TinyASR DACH v2 (`tinyasr`,
+  ~33 MiB, Apache 2.0) kommt ohne ONNX Runtime aus, streamt Audio schon beim
+  Sprechen live in `opendictate model-daemon` (unter 15 ms Wartezeit nach dem
+  Loslassen) und bietet über `opendictate live` eine interaktive
+  Live-Wortvorschau im Terminal. Sind beide geladen, wechselst du mit
+  `opendictate settings model tinyasr` bzw.
+  `opendictate settings model parakeet`.
 - **Lokale Übersetzung:** Firefox Translations übersetzt offline in alle 13
   Zielsprachen von OpenDictate (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`,
   `tr`, `uk`, `ja`, `zh`, `ko`) — direkt nach oder aus Englisch in einem
@@ -356,9 +364,11 @@ diesen Dienst (und bei Übersetzung danach der Text). Details:
 ```bash
 opendictate setup                   # geführte Einrichtung: Lokalmodell und Kürzel
 opendictate toggle                  # Diktat starten oder beenden
+opendictate live                    # interaktives Terminal-Diktat mit Live-Wortvorschau
 opendictate model status            # installierte lokale Modelle und Größen anzeigen
+opendictate model download tinyasr  # kompaktes DACH-v2-Modell laden (~33 MiB, Apache 2.0)
 opendictate model download speech   # lokales Sprachmodell laden (`de-en` usw. für Übersetzung)
-opendictate model remove all        # lokale Modelle löschen (`speech`, Paar oder `all`)
+opendictate model remove all        # lokale Modelle löschen (`tinyasr`, `speech`, Paar oder `all`)
 opendictate status                  # idle / starting / recording / processing / delivering
 opendictate bar                     # Status als JSON-Zeile für die Leiste (`waybar` gleichwertig)
 opendictate cancel                  # Aufnahme/Verarbeitung sicher abbrechen

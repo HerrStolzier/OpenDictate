@@ -10,6 +10,7 @@ public sealed record DictationSettings
 {
     public const string DefaultModel = "gpt-transcribe";
     public const string DefaultTranslationModel = "gpt-5.4-mini";
+    public const string PcService = "pc";
     public const string OpenAiService = "openai";
     public const string ServerService = "server";
     private const string DefaultToggleTarget = "en";
@@ -55,10 +56,14 @@ public sealed record DictationSettings
     [JsonIgnore]
     public TriggerMode TriggerMode => ShortcutGesture.ParseMode(ShortcutMode) ?? TriggerMode.Hold;
 
+    [JsonIgnore]
+    public bool UsesOnDevicePc => Service == PcService;
+
     private static string? EnvironmentServer => Environment.GetEnvironmentVariable(ProviderServer.BaseUrlVariable);
 
     public bool UsesServer(string? environment) => Service switch
     {
+        PcService => false,
         OpenAiService => false,
         ServerService => true,
         _ => Server is not null || !string.IsNullOrWhiteSpace(environment),
@@ -96,6 +101,11 @@ public sealed record DictationSettings
     {
         bool hadAddress = Server is not null || !string.IsNullOrWhiteSpace(environment);
         bool known = address is not null || !string.IsNullOrWhiteSpace(environment);
+        if (Service == PcService)
+        {
+            bool pickFirstServer = known && !hadAddress && address is not null;
+            return this with { Server = address, Service = pickFirstServer ? ServerService : PcService };
+        }
         bool server = known && ((!hadAddress && address is not null) || UsesServer(environment));
         return this with { Server = address, Service = server ? ServerService : OpenAiService };
     }
@@ -137,7 +147,7 @@ public sealed record DictationSettings
         ValidateModelName(ServerModel);
         if (!IsModelName(TranslationModel) || !IsModelName(ServerTranslationModel))
             throw new UserFacingException(UiText.T("Ungültiges Übersetzungsmodell.", "Invalid translation model."));
-        if (Service is not (null or OpenAiService or ServerService))
+        if (Service is not (null or PcService or OpenAiService or ServerService))
             throw new UserFacingException(UiText.T("Unbekannter Dienst.", "Unknown service."));
         if (Server is not null) ProviderServer.Parse(Server);
         if (ShortcutGesture.Parse(Shortcut) is null)

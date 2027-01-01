@@ -2,7 +2,8 @@ import Foundation
 import OpenDictateCore
 
 struct TranscriptionOptions: Sendable {
-    /// nil for a server on this Mac: it gets no key, and none is required.
+    let service: Settings.Service
+    /// nil for on-device recognition or a server on this Mac: it gets no key, and none is required.
     let apiKey: String?
     let endpoint: ServiceEndpoint
     let model: TranscriptionModel
@@ -17,8 +18,10 @@ struct TranscriptionOptions: Sendable {
     init(
         apiKey: String?, model: TranscriptionModel, language: String?, prompt: String?,
         translationTarget: String? = nil, translationModel: String = Translation.defaultModel,
-        translationEngine: Settings.TranslationEngine = .service, endpoint: ServiceEndpoint = .openAI
+        translationEngine: Settings.TranslationEngine = .service, endpoint: ServiceEndpoint = .openAI,
+        service: Settings.Service = .openAI
     ) {
+        self.service = service
         self.apiKey = apiKey
         self.endpoint = endpoint
         self.model = model
@@ -37,20 +40,27 @@ struct TranscriptionOptions: Sendable {
         // An invalid configured address stops the dictation; falling back to
         // OpenAI would send audio where the user chose not to.
         guard let endpoint = settings.endpoint(for: service) else { throw OpenDictateError.invalidServerAddress }
+        let needsCloudTranslationKey =
+            service == .onThisMac && settings.translationTarget != nil && settings.translationEngine == .service
+            && !endpoint.isLoopback
         let key: String?
-        if endpoint.isLoopback {
+        if service == .onThisMac && !needsCloudTranslationKey {
+            key = nil
+        } else if endpoint.isLoopback {
             key = nil
         } else {
             guard let stored = Config.apiKey else { throw OpenDictateError.missingAPIKey }
             key = stored
         }
         let model = settings.model(for: service)
-        guard model.isUsableForUpload else { throw OpenDictateError.unusableTranscriptionModel }
+        if service != .onThisMac {
+            guard model.isUsableForUpload else { throw OpenDictateError.unusableTranscriptionModel }
+        }
         return Self(
             apiKey: key, model: model, language: Config.language, prompt: Config.prompt,
             translationTarget: settings.translationTarget,
             translationModel: settings.translationModel(for: service),
-            translationEngine: settings.translationEngine, endpoint: endpoint)
+            translationEngine: settings.translationEngine, endpoint: endpoint, service: service)
     }
 
     /// Sets the bearer header only when a key belongs to this request.
