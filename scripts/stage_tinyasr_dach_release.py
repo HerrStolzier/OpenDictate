@@ -54,6 +54,11 @@ DACH & English speech fine-tuning corpora (100% commercial-safe, zero NC / zero 
 - Multilingual LibriSpeech (MLS) DE & EN (CC-BY-4.0, Meta Platforms; German casing/punctuation restored)
 - Google FLEURS DE & EN (CC-BY-4.0, Google LLC)
 - LibriSpeech EN (CC-BY-4.0, Vassil Panayotov / OpenSLR)
+- YODAS2 German conversational subset (`espnet/yodas2`, CC-BY-4.0; curated via 2-of-3 teacher consensus)
+- Saar-Voice German regional speech (`UdS-LSV/Saar-Voice`, CC-BY-4.0, Saarland University)
+- MUSAN ambient noise (`CC-BY-4.0`, OpenSLR SLR17) & RIRS_NOISES room impulse responses (`Apache-2.0`, OpenSLR SLR28)
+- Multi-teacher casing/consensus verification powered by `CohereLabs/cohere-transcribe-2.0` (Apache-2.0),
+  `Qwen/Qwen3-ASR-1.7B` (Apache-2.0), and `OpenDictate Parakeet-DACH v2.1` (adapted from NVIDIA Parakeet-TDT-0.6B-v3, CC-BY-4.0)
 """
 
 
@@ -172,6 +177,7 @@ def stage_tinyasr_release(
     hf_repo_id: str = "OpenDictate/tinyasr-dach-v1",
     gh_repo: str = "HerrStolzier/OpenDictate",
     gh_tag: str = "tinyasr-dach-v1.0.0",
+    version_slug: str = "v1",
 ) -> dict:
     if out_dir.exists():
         raise FileExistsError(f"Refusing to overwrite existing staging directory: {out_dir}")
@@ -185,17 +191,17 @@ def stage_tinyasr_release(
     asset_specs = [
         (
             pro_dir / "opendictate-tinyasr-dach-allrounder-31mb.tzf.gz",
-            "opendictate-tinyasr-dach-v1.tzf.gz",
-            "DACH Allrounder (WiSE-FT enc75/dec50, TZF5 INT4, recommended default)",
+            f"opendictate-tinyasr-dach-{version_slug}.tzf.gz",
+            "DACH Allrounder (Subsystem-Split WiSE-FT Model Soup, TZF5 INT4, recommended default)",
         ),
         (
             pro_dir / "opendictate-tinyasr-dach-schweiz-max-31mb.tzf.gz",
-            "opendictate-tinyasr-dach-v1-schweiz.tzf.gz",
-            "Swiss-German Specialist (27.66% Swiss WER, TZF5 INT4)",
+            f"opendictate-tinyasr-dach-{version_slug}-schweiz.tzf.gz",
+            "Swiss-German Specialist (TZF5 INT4)",
         ),
         (
             bilingual_dir / "opendictate-dach-v1-ptq.tzf.gz",
-            "opendictate-tinyasr-dach-en-v1.tzf.gz",
+            f"opendictate-tinyasr-dach-en-{version_slug}.tzf.gz",
             "Bilingual German + English Zapformer v10 (TZF7 INT4)",
         ),
         (
@@ -236,13 +242,8 @@ def stage_tinyasr_release(
     write_exclusive_text(hf_dir / "NOTICE", NOTICE_TEXT)
     write_exclusive_text(gh_dir / "NOTICE.txt", NOTICE_TEXT)
 
-    for report_name in (
-        "final_30clip_wiseft_comparison_report.json",
-        "pixel_tinyasr_dach_31mb_e2e_report_v3_verified.json",
-    ):
-        rpt = pro_dir / report_name
-        if rpt.is_file():
-            shutil.copy2(rpt, hf_bench_dir / report_name)
+    for rpt in sorted(pro_dir.glob("*.json")):
+        shutil.copy2(rpt, hf_bench_dir / rpt.name)
 
     write_exclusive_text(
         hf_dir / "README.md",
@@ -253,18 +254,19 @@ def stage_tinyasr_release(
         build_gh_release_notes(hf_repo_id=hf_repo_id, gh_tag=gh_tag, assets=assets_meta),
     )
 
+    manifest_filename = f"manifest-tinyasr-dach-{version_slug}.json"
     manifest = {
         "schema_version": 1,
-        "id": "opendictate-tinyasr-dach-v1",
+        "id": f"opendictate-tinyasr-dach-{version_slug}",
         "license": "Apache-2.0",
         "github_release_tag": gh_tag,
         "huggingface_repo_id": hf_repo_id,
-        "default_model": "opendictate-tinyasr-dach-v1.tzf.gz",
+        "default_model": f"opendictate-tinyasr-dach-{version_slug}.tzf.gz",
         "vad_model": "silero_vad.onnx",
         "assets": {a["target_name"]: a for a in assets_meta},
     }
-    write_exclusive_text(gh_dir / "manifest-tinyasr-dach-v1.json", json.dumps(manifest, indent=2) + "\n")
-    write_exclusive_text(hf_dir / "manifest-tinyasr-dach-v1.json", json.dumps(manifest, indent=2) + "\n")
+    write_exclusive_text(gh_dir / manifest_filename, json.dumps(manifest, indent=2) + "\n")
+    write_exclusive_text(hf_dir / manifest_filename, json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
@@ -293,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hf-repo-id", default="OpenDictate/tinyasr-dach-v1")
     parser.add_argument("--gh-repo", default="HerrStolzier/OpenDictate")
     parser.add_argument("--gh-tag", default="tinyasr-dach-v1.0.0")
+    parser.add_argument("--version-slug", default="v1")
     args = parser.parse_args(argv)
 
     manifest = stage_tinyasr_release(
@@ -303,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         hf_repo_id=args.hf_repo_id,
         gh_repo=args.gh_repo,
         gh_tag=args.gh_tag,
+        version_slug=args.version_slug,
     )
     print(json.dumps(manifest, indent=2))
     return 0

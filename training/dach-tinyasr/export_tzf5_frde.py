@@ -76,8 +76,9 @@ def _quantize(weight, bits: int, group: int):
     rows, cols = flat.shape
     if group > 0:
         padded = torch.nn.functional.pad(flat, (0, (-cols) % group)).reshape(rows, -1, group)
-        scales = (padded.abs().amax(-1, keepdim=True) / qmax).clamp_min(1e-12).half()
-        codes = (padded / scales.float()).round().clamp(-qmax, qmax).to(torch.int8).reshape(rows, -1)
+        scales = (padded.abs().amax(-1, keepdim=True) / qmax).half()
+        safe_scales = scales.float().clamp_min(1e-7)
+        codes = (padded / safe_scales).round().clamp(-qmax, qmax).to(torch.int8).reshape(rows, -1)
         return codes, scales.reshape(rows, -1), group, 1
     scales = (flat.abs().amax(-1, keepdim=True) / qmax).clamp_min(1e-12)
     codes = (flat / scales).round().clamp(-qmax, qmax).to(torch.int8)
@@ -100,7 +101,8 @@ def export_tzf5(
 
     raw_sd = _load_state(ckpt_path)
     tensors = {}
-    for key, tensor in raw_sd.items():
+    for raw_key, tensor in raw_sd.items():
+        key = raw_key.replace(".parametrizations.weight.original", ".weight")
         if key.startswith(SKIP_PREFIXES) or key.endswith(".bypass_scale_unused"):
             continue
         if not tensor.is_floating_point():

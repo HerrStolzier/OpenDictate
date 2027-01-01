@@ -86,6 +86,12 @@ class TinyAsrDachConfigAndFirewallTests(unittest.TestCase):
         self.assertEqual(tzf5_exp._part_kind("decoder.lstm.weight_ih"), "dec")
         self.assertEqual(tzf5_exp._part_kind("joiner.output_linear.weight"), "join")
         self.assertEqual(tzf5_exp._part_kind("encoder.encoders.0.layers.0.linear.weight"), "enc")
+        if HAS_TORCH:
+            zeros = torch.zeros((2, 64), dtype=torch.float32)
+            codes, scales, g_used, stype = tzf5_exp._quantize(zeros, 4, 64)
+            self.assertEqual((g_used, stype), (64, 1))
+            self.assertEqual(int(codes.abs().sum().item()), 0)
+            self.assertFalse(torch.isnan(scales).any())
         with tempfile.TemporaryDirectory() as td:
             existing = Path(td) / "out.tzf"
             existing.write_bytes(b"TZF5")
@@ -94,6 +100,41 @@ class TinyAsrDachConfigAndFirewallTests(unittest.TestCase):
         wiseft_script = TINYASR_DIR / "spark-ring" / "run_4spark_frde_wiseft.sh"
         self.assertTrue(wiseft_script.is_file())
         self.assertIn("Refusing to overwrite non-empty export directory", wiseft_script.read_text(encoding="utf-8"))
+
+    def test_teacher_jury_v2_consensus_and_word_exact_lock(self) -> None:
+        import teacher_jury_v2 as jury
+
+        # 1. Word-exact lock on lowercase MLS-DE allows casing + punctuation only
+        accepted, reason = jury.select_consensus_transcript(
+            t_cohere="Wir fahren heute nach München.",
+            t_qwen="Wir fahren morgen auf der Straße nach München.",
+            t_parakeet="Wir fahren morgen auf der Straße nach München.",
+            raw_human_text="wir fahren morgen auf der strasse nach münchen",
+        )
+        self.assertEqual(accepted, "Wir fahren morgen auf der Straße nach München.")
+        self.assertTrue(reason.startswith("word_exact_"))
+
+        # 2. Free conversational 2-of-3 consensus drops single-teacher hallucination
+        accepted2, reason2 = jury.select_consensus_transcript(
+            t_cohere="Das neue Update läuft lokal auf dem Smartphone.",
+            t_qwen="Das neue Update läuft lokal auf dem Smartphone.",
+            t_parakeet="Das neue Abteil läuft lokal auf dem Smartfon. Das ist gut.",
+        )
+        self.assertEqual(accepted2, "Das neue Update läuft lokal auf dem Smartphone.")
+        self.assertIn("consensus_cohere2_qwen3", reason2)
+
+        # 3. 3-way disagreement is rejected
+        rejected, reason3 = jury.select_consensus_transcript(
+            t_cohere="Im Sommer regnet es selten.",
+            t_qwen="Am Sonntag schneit es stark.",
+            t_parakeet="Ein Schiff fährt über das Meer.",
+        )
+        self.assertIsNone(rejected)
+        self.assertIn("disagreement_wer_", reason3)
+
+        # 4. Repetition loop guard
+        self.assertTrue(jury.has_repetition_hallucination("Das ist ja ja ja wirklich gut."))
+        self.assertFalse(jury.has_repetition_hallucination("Das ist wirklich sehr gut gelungen."))
 
     def test_stage_tinyasr_release_dual_bundle_and_no_overwrite(self) -> None:
         import importlib.util
@@ -145,6 +186,55 @@ class TinyAsrDachConfigAndFirewallTests(unittest.TestCase):
                     vad_path=vad_path,
                     out_dir=out_dir,
                 )
+
+            out_v2 = root / "staged-v2"
+            manifest_v2 = stage_mod.stage_tinyasr_release(
+                pro_dir=pro_dir,
+                bilingual_dir=bi_dir,
+                vad_path=vad_path,
+                out_dir=out_v2,
+                hf_repo_id="OpenDictate/tinyasr-dach-v2",
+                gh_tag="tinyasr-dach-v2.0.0",
+                version_slug="v2",
+            )
+            self.assertEqual(manifest_v2["id"], "opendictate-tinyasr-dach-v2")
+            self.assertEqual(manifest_v2["default_model"], "opendictate-tinyasr-dach-v2.tzf.gz")
+            self.assertTrue((out_v2 / "huggingface" / "opendictate-tinyasr-dach-v2.tzf.gz").is_file())
+            self.assertTrue((out_v2 / "github-release" / "manifest-tinyasr-dach-v2.json").is_file())
+
+    def test_eval_bench300_wer_and_swiss_orthography_normalization(self) -> None:
+        import eval_bench300 as eb
+
+        # Swiss standard German writes 'ss' instead of 'ß'; normalize_words(..., swiss_ss=True) treats both fairly
+        self.assertEqual(
+            eb.normalize_words("Die größte Straße in Zürich.", swiss_ss=True),
+            eb.normalize_words("Die grösste Strasse in Zürich!", swiss_ss=True),
+        )
+        self.assertEqual(eb.edit_distance(["das", "schafft", "klarheit"], ["das", "schafft", "klarheit"]), 0)
+        stream_txt = eb.extract_text_from_tinyasr_events(
+            [
+                [{"type": "partial", "open": [{"text": "Für"}], "tail": []}],
+                [{"type": "commit", "words": [{"text": "Für"}, {"text": "die"}, {"text": "Insel."}]}],
+            ]
+        )
+        self.assertEqual(stream_txt, "Für die Insel.")
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            (bdir / "bench300_manifest.jsonl").write_text(
+                json.dumps({"id": "c1", "category": "schweizerdeutsch", "text": "Die grösste Strasse.", "duration": 2.0})
+                + "\n"
+                + json.dumps({"id": "c2", "category": "satzende_stille", "text": "Das geht so nicht.", "duration": 2.0})
+                + "\n",
+                encoding="utf-8",
+            )
+            rpt = eb.score_predictions(
+                bdir,
+                {"c1": "Die größte Straße.", "c2": "Das geht so nicht vielen Dank fürs Zuschauen"},
+                label="unit_test",
+            )
+            self.assertEqual(rpt["categories_wer_pct"]["schweizerdeutsch"], 0.0)
+            self.assertEqual(rpt["tail_ghost_clips_out_of_20"], 1)
+            self.assertEqual(rpt["unk_leaks"], 0)
 
     def test_mls_restoration_filter_keeps_only_word_exact_and_never_overwrites(self) -> None:
         with tempfile.TemporaryDirectory() as td:
