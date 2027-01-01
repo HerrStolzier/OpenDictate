@@ -796,6 +796,9 @@ final class KeyboardViewController: UIInputViewController {
             expect(.recording)
         case .recording:
             guard let jobID else { return }
+            // An external recording (Back Tap / App) had no bound field yet;
+            // tapping "Fertig" right on this keyboard inserts into this field.
+            if startDocument == nil { startDocument = documentID }
             stoppedAt = now
             bridge.send(KeyboardCommand(kind: .stop, jobID: jobID))
             expect(.writing)
@@ -843,17 +846,30 @@ final class KeyboardViewController: UIInputViewController {
         }
         // Only into the field it was started in; anywhere else, or where iOS
         // names the field anew, it waits for a tap, and the recording stays kept.
+        let insertedID = bridge.insertedResultID
         let sameField = KeyboardSnapshot.isSameField(started: startDocument, current: documentID)
-        let text = snapshot.deliverableText(forJob: jobID, insertedResultID: bridge.insertedResultID, at: time)
-        offer = isShown && !sameField ? text.map { ($0, snapshot.resultID) } : nil
-        if isShown, sameField, let text {
-            insert(text)
-            bridge.insertedResultID = snapshot.resultID
-            jobID = nil
-            #if DEBUG
-                if let stoppedAt { lastLatency = Int((time - stoppedAt) * 1000) }
-            #endif
-            stoppedAt = nil
+        let text = snapshot.deliverableText(forJob: jobID, insertedResultID: insertedID, at: time)
+        if let text {
+            if isShown, sameField {
+                self.offer = nil
+                insert(text)
+                bridge.insertedResultID = snapshot.resultID
+                jobID = nil
+                #if DEBUG
+                    if let stoppedAt { lastLatency = Int((time - stoppedAt) * 1000) }
+                #endif
+                stoppedAt = nil
+            } else if isShown {
+                offer = (text, snapshot.resultID)
+            } else {
+                offer = nil
+            }
+        } else if isShown, jobID == nil,
+            let unclaimed = snapshot.unclaimedOffer(insertedResultID: insertedID, at: time)
+        {
+            offer = (unclaimed.text, unclaimed.resultID)
+        } else {
+            offer = nil
         }
         if let message = snapshot.currentMessage(forJob: jobID, at: time) {
             note = (message, time + 4)

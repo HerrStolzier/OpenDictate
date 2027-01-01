@@ -111,12 +111,22 @@ struct ContentView: View {
                         "Triple-tap the back of your iPhone to start.",
                         "Tippe dreimal auf die Rückseite deines iPhones, um zu starten."))
         case .listening(let since):
-            TimelineView(.periodic(from: since, by: 1)) { context in
-                let elapsed = context.date.timeIntervalSince(since)
-                let left = IndicatorText.remaining(elapsed: elapsed, limit: DictationRunner.limit)
-                Text(left <= 10 ? L10n.stopsIn(left) : "REC " + IndicatorText.clock(elapsed))
-                    .font(BrandFont.mono(16))
-                    .monospacedDigit()
+            VStack(spacing: DesignMetric.space2) {
+                TimelineView(.periodic(from: since, by: 1)) { context in
+                    let elapsed = context.date.timeIntervalSince(since)
+                    let left = IndicatorText.remaining(elapsed: elapsed, limit: DictationRunner.limit)
+                    Text(left <= 10 ? L10n.stopsIn(left) : "REC " + IndicatorText.clock(elapsed))
+                        .font(BrandFont.mono(16))
+                        .monospacedDigit()
+                }
+                if let preview = runner.livePreview, !preview.isEmpty {
+                    Text("🎙 " + preview)
+                        .accessibilityIdentifier("livePreview")
+                        .font(BrandFont.sans(16, semibold: true))
+                        .foregroundStyle(Color(design: .ink, theme: theme))
+                        .lineLimit(3)
+                        .multilineTextAlignment(.center)
+                }
             }
         case .writing:
             Text(L10n.pick("Turning into text …", "Wird zu Text …"))

@@ -47,9 +47,14 @@ final class KeyboardDictation {
     /// The recording behind the text the keyboard has not confirmed yet.
     @ObservationIgnored private var unconfirmed: (resultID: String, url: URL)?
     @ObservationIgnored private var liveChunks: LiveChunkSession?
-    @ObservationIgnored private var tinyAsrStream: TinyAsrKeyboardStream?
+    @ObservationIgnored private var tinyAsrStream: TinyAsrLiveAudioStream?
     @ObservationIgnored private var activeUsesTinyAsr = false
     @ObservationIgnored private var duration = WarmDuration.standard
+    @ObservationIgnored private var awaitingBackTapSpeech = false
+    @ObservationIgnored private var voicedFrameStreak = 0
+    @ObservationIgnored private var backTapFallbackSamples: [Float] = []
+    @ObservationIgnored private var backTapPeakDb: Float = -120
+    @ObservationIgnored private var lastActivityPreviewAt: TimeInterval = 0
     private static let log = Logger(subsystem: "app.opendictate.ios", category: "keyboard")
 
     private init() {
@@ -67,20 +72,34 @@ final class KeyboardDictation {
         ) { _ in
             MainActor.assumeIsolated { KeyboardDictation.shared.interrupted() }
         }
-        // A session of an earlier process cannot be running any more.
-        bridge.publish(.off)
+        // A session of an earlier process cannot be running any more,
+        // while keeping any fresh uninserted offer intact.
+        var initial = bridge.snapshot()
+        initial.state = .off
+        initial.heartbeat = 0
+        initial.warmUntil = 0
+        initial.previewText = nil
+        initial.recordingSince = nil
+        bridge.publish(initial)
     }
 
     /// Opens the microphone for the chosen time, from the app or from the
     /// shortcut "Keep microphone warm" in the background. A Live Activity
     /// shows it; iOS ends a background recording without one.
-    func startSession() async throws {
+    /// When `autoRecordOnSpeech` is true (triggered via Back Tap / Action Button),
+    /// speaking right away starts recording + live streaming automatically
+    /// (with a ~0.85 s pre-roll so the first syllable is preserved).
+    func startSession(autoRecordOnSpeech: Bool = false) async throws {
+        AppSettings.adoptBundledTinyAsrIfUnconfigured()
         problem = nil
         if isStale {
             // The engine stopped without notice (a route change): start over.
             endSession()
         }
         guard phase == .off else {
+            if autoRecordOnSpeech, phase == .ready {
+                armBackTapSpeechWatch()
+            }
             extendSession()
             return
         }
@@ -116,14 +135,103 @@ final class KeyboardDictation {
         } else {
             ParakeetTranscriber.prepare()
         }
-        // Nothing of an earlier session, a text included, carries over.
+        // Nothing of an earlier session carries over.
         snapshot = .off
         phase = .ready
+        if autoRecordOnSpeech {
+            armBackTapSpeechWatch()
+        } else {
+            disarmBackTapSpeechWatch()
+        }
         extendSession()
         heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             MainActor.assumeIsolated { KeyboardDictation.shared.tick() }
         }
-        Self.log.info("warm session started for \(Int(self.duration.seconds)) s")
+        Self.log.info("warm session started for \(Int(self.duration.seconds)) s (autoSpeech=\(autoRecordOnSpeech))")
+    }
+
+    private func armBackTapSpeechWatch() {
+        awaitingBackTapSpeech = true
+        voicedFrameStreak = 0
+        backTapPeakDb = -120
+        backTapFallbackSamples.removeAll(keepingCapacity: true)
+        microphone.onWarmPCM16k = { samples16k, db in
+            Task { @MainActor in
+                KeyboardDictation.shared.observeWarmSamples(samples16k, db: db)
+            }
+        }
+    }
+
+    private func disarmBackTapSpeechWatch() {
+        awaitingBackTapSpeech = false
+        voicedFrameStreak = 0
+        backTapPeakDb = -120
+        backTapFallbackSamples.removeAll(keepingCapacity: false)
+        microphone.onWarmPCM16k = nil
+    }
+
+    private func observeWarmSamples(_ samples16k: [Float], db: Float) {
+        guard phase == .ready, awaitingBackTapSpeech, !DictationRunner.shared.isBusy else { return }
+        if db > backTapPeakDb { backTapPeakDb = db }
+        let maxSamples = 25 * 16_000
+        if backTapFallbackSamples.count + samples16k.count > maxSamples {
+            let overflow = (backTapFallbackSamples.count + samples16k.count) - maxSamples
+            if overflow < backTapFallbackSamples.count {
+                backTapFallbackSamples.removeFirst(overflow)
+            } else {
+                backTapFallbackSamples.removeAll(keepingCapacity: true)
+            }
+        }
+        backTapFallbackSamples.append(contentsOf: samples16k)
+
+        if db >= -38.0 {
+            voicedFrameStreak += 1
+        } else {
+            voicedFrameStreak = 0
+        }
+        if voicedFrameStreak >= 2 {
+            disarmBackTapSpeechWatch()
+            startRecording(
+                job: "backtap-\(UUID().uuidString)",
+                document: nil,
+                includePreRoll: true)
+        }
+    }
+
+    /// Stops from Back Tap / Live Activity: awaits any active (or quiet buffered)
+    /// dictation so the finished text is published to the keyboard before iOS
+    /// suspends the background intent.
+    func stopSessionFromIntent() async {
+        guard phase != .off else { return }
+        if phase == .recording {
+            await finish(endingSession: true)
+            return
+        }
+        if phase == .ready, awaitingBackTapSpeech,
+            backTapFallbackSamples.count >= 12_000,
+            backTapPeakDb >= SpeechCheck.thresholdDb,
+            Self.prefersTinyAsr
+        {
+            let buffered = backTapFallbackSamples
+            disarmBackTapSpeechWatch()
+            phase = .writing
+            publish()
+            if let raw = try? await TinyAsrTranscriber.transcribe(
+                samples: buffered, language: "de", vocabulary: AppSettings.vocabularyWords),
+                let final = try? await Self.finalizeTranscript(raw),
+                !final.isEmpty
+            {
+                let resultID = UUID().uuidString
+                snapshot.jobID = "backtap-\(UUID().uuidString)"
+                snapshot.document = nil
+                snapshot.resultID = resultID
+                snapshot.text = final
+                snapshot.resultAt = Date().timeIntervalSince1970
+                DictationRunner.shared.acceptExternalResult(final)
+            }
+            phase = .ready
+        }
+        endSession()
     }
 
     /// Ends the session; a running recording is written first.
@@ -133,6 +241,7 @@ final class KeyboardDictation {
             Task { await finish(endingSession: true) }
             return
         }
+        disarmBackTapSpeechWatch()
         // A text being written finishes and is delivered while the app runs.
         microphone.stop()
         heartbeat?.invalidate()
@@ -142,6 +251,8 @@ final class KeyboardDictation {
         warmUntil = nil
         if phase == .ready { phase = .off }
         snapshot.warmUntil = 0
+        snapshot.previewText = nil
+        snapshot.recordingSince = nil
         publish()
         // Taken now, so a session started right after keeps its own activity.
         if let ending = activity {
@@ -212,6 +323,8 @@ final class KeyboardDictation {
         bridge.publish(snapshot)
     }
 
+    @ObservationIgnored private var activeCaptureToken = UUID()
+
     // MARK: Commands
 
     private func readCommand() {
@@ -219,7 +332,18 @@ final class KeyboardDictation {
         handledCommand = command.id
         guard command.isFresh(at: Date().timeIntervalSince1970) else { return }
         switch command.kind {
-        case .start: startRecording(job: command.jobID, document: command.document)
+        case .start:
+            disarmBackTapSpeechWatch()
+            if phase == .recording,
+                snapshot.jobID?.hasPrefix("backtap-") == true,
+                snapshot.document == nil
+            {
+                snapshot.jobID = command.jobID
+                snapshot.document = command.document
+                publish()
+            } else {
+                startRecording(job: command.jobID, document: command.document, includePreRoll: false)
+            }
         case .stop:
             guard snapshot.jobID == command.jobID else { return }
             Task { await finish(endingSession: false) }
@@ -233,16 +357,29 @@ final class KeyboardDictation {
         return false
     }
 
-    private func updateLivePreview(_ preview: String, job: String) {
-        guard phase == .recording, snapshot.jobID == job else { return }
+    private func updateLivePreview(_ preview: String, token: UUID) {
+        guard phase == .recording, activeCaptureToken == token else { return }
         let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, snapshot.previewText != trimmed else { return }
         snapshot.previewText = trimmed
         publish()
+        let now = Date().timeIntervalSince1970
+        if now - lastActivityPreviewAt >= 0.9, let until = warmUntil {
+            lastActivityPreviewAt = now
+            let started = snapshot.recordingSince.map(Date.init(timeIntervalSince1970:)) ?? Date()
+            let clipped = trimmed.count > 72 ? "…" + String(trimmed.suffix(71)) : trimmed
+            let state = DictationAttributes.ContentState(
+                phase: .listening, startedAt: started, endsAt: until, detail: "🎙 " + clipped)
+            Task { await activity?.update(ActivityContent(state: state, staleDate: until)) }
+        }
     }
 
-    private func startRecording(job: String, document: String?) {
+    private func startRecording(job: String, document: String?, includePreRoll: Bool) {
         guard phase == .ready, !DictationRunner.shared.isBusy else { return }
+        disarmBackTapSpeechWatch()
+        let token = UUID()
+        activeCaptureToken = token
+        lastActivityPreviewAt = 0
         snapshot.jobID = job
         snapshot.document = document
         snapshot.message = nil
@@ -253,12 +390,15 @@ final class KeyboardDictation {
         activeUsesTinyAsr = useTiny
         let tinyStream =
             useTiny
-            ? TinyAsrKeyboardStream(vocabulary: AppSettings.vocabularyWords) { preview in
-                Task { @MainActor in KeyboardDictation.shared.updateLivePreview(preview, job: job) }
+            ? TinyAsrLiveAudioStream(vocabulary: AppSettings.vocabularyWords) { preview in
+                Task { @MainActor in KeyboardDictation.shared.updateLivePreview(preview, token: token) }
             } : nil
         let session = useTiny ? nil : LiveChunkSession()
         do {
-            try microphone.beginCapture(into: store.newRecordingURL()) { samples16k, db in
+            try microphone.beginCapture(
+                into: store.newRecordingURL(),
+                includePreRoll: includePreRoll
+            ) { samples16k, db in
                 if let tinyStream {
                     tinyStream.feed(samples16k: samples16k)
                 } else {
@@ -274,8 +414,14 @@ final class KeyboardDictation {
         tinyAsrStream = tinyStream
         liveChunks = session
         phase = .recording
-        snapshot.recordingSince = Date().timeIntervalSince1970
+        let started = Date()
+        snapshot.recordingSince = started.timeIntervalSince1970
         publish()
+        if let until = warmUntil {
+            let state = DictationAttributes.ContentState(
+                phase: .listening, startedAt: started, endsAt: until, detail: nil)
+            Task { await activity?.update(ActivityContent(state: state, staleDate: until)) }
+        }
         limitTimer = Timer.scheduledTimer(withTimeInterval: DictationRunner.limit, repeats: false) { _ in
             Task { @MainActor in await KeyboardDictation.shared.finish(endingSession: false) }
         }
@@ -344,6 +490,7 @@ final class KeyboardDictation {
             snapshot.resultID = resultID
             snapshot.text = text
             snapshot.resultAt = Date().timeIntervalSince1970
+            DictationRunner.shared.acceptExternalResult(text)
             let elapsed = Int(Date().timeIntervalSince(stoppedAt) * 1000)
             Self.log.info(
                 "keyboard text ready \(elapsed) ms after stop, \(Int(capture.duration)) s audio, chunks=\(usedChunkCount)"
@@ -415,103 +562,5 @@ final class KeyboardDictation {
         } else {
             endSession()
         }
-    }
-}
-
-/// Streams live 16 kHz microphone blocks through `TinyAsrTranscriber` while the keyboard records,
-/// publishing throttled live word-by-word previews over the App Group snapshot.
-private final class TinyAsrKeyboardStream: @unchecked Sendable {
-    private let worker: TinyAsrStreamActor
-
-    init(vocabulary: [String], onPreview: @escaping @Sendable (String) -> Void) {
-        self.worker = TinyAsrStreamActor(vocabulary: vocabulary, onPreview: onPreview)
-    }
-
-    func feed(samples16k: [Float]) {
-        guard !samples16k.isEmpty else { return }
-        let actor = worker
-        Task { await actor.push(samples16k) }
-    }
-
-    func finish() async -> String? {
-        await worker.finish()
-    }
-
-    func cancel() {
-        let actor = worker
-        Task { await actor.cancel() }
-    }
-}
-
-private actor TinyAsrStreamActor {
-    private let vocabulary: [String]
-    private let onPreview: @Sendable (String) -> Void
-    private var session: TinyAsrIOSInstance.LiveSession?
-    private var pendingSamples: [Float] = []
-    private var closed = false
-    private var failed = false
-    private var lastPublishTime: TimeInterval = 0
-    private var lastPublishedText = ""
-
-    init(vocabulary: [String], onPreview: @escaping @Sendable (String) -> Void) {
-        self.vocabulary = vocabulary
-        self.onPreview = onPreview
-    }
-
-    func push(_ samples: [Float]) async {
-        guard !closed, !failed else { return }
-        pendingSamples.append(contentsOf: samples)
-        // Batch into >= 100 ms (1600 samples) chunks for steady streaming throughput
-        guard pendingSamples.count >= 1600 else { return }
-        let batch = pendingSamples
-        pendingSamples.removeAll(keepingCapacity: true)
-        do {
-            if session == nil {
-                session = try await TinyAsrTranscriber.startLiveSession(language: "de", vocabulary: vocabulary)
-            }
-            if let state = try session?.push(samples16k: batch) {
-                let preview = state.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let now = Date().timeIntervalSince1970
-                if !preview.isEmpty, preview != lastPublishedText, now - lastPublishTime >= 0.18 {
-                    lastPublishedText = preview
-                    lastPublishTime = now
-                    onPreview(preview)
-                }
-            }
-        } catch {
-            failed = true
-            session = nil
-        }
-    }
-
-    func finish() async -> String? {
-        guard !closed else { return nil }
-        closed = true
-        guard !failed else {
-            session = nil
-            return nil
-        }
-        do {
-            if session == nil, !pendingSamples.isEmpty {
-                session = try await TinyAsrTranscriber.startLiveSession(language: "de", vocabulary: vocabulary)
-            }
-            if !pendingSamples.isEmpty {
-                let tail = pendingSamples
-                pendingSamples.removeAll(keepingCapacity: false)
-                _ = try session?.push(samples16k: tail)
-            }
-            let text = try session?.finish()
-            session = nil
-            return text?.trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch {
-            session = nil
-            return nil
-        }
-    }
-
-    func cancel() {
-        closed = true
-        pendingSamples.removeAll(keepingCapacity: false)
-        session = nil
     }
 }

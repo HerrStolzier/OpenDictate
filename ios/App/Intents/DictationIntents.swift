@@ -19,6 +19,7 @@ struct ToggleDictationIntent: AudioRecordingIntent, LiveActivityIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String?> {
+        AppSettings.adoptBundledTinyAsrIfUnconfigured()
         // The shortcut runs, even if this dictation fails for another reason.
         UserDefaults.standard.set(true, forKey: AppSettings.shortcutUsedKey)
         let text: String?
@@ -50,20 +51,22 @@ struct WarmMicrophoneIntent: AudioRecordingIntent, LiveActivityIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        AppSettings.adoptBundledTinyAsrIfUnconfigured()
         // Like "Dictate", a second run turns it off (Basti, 24 November):
-        // the same Back Tap starts and ends it. A session that only looks
-        // warm is started over instead.
+        // the same Back Tap starts and ends it. If speech was spoken into the
+        // warm session, stopping awaits transcription and publishes the text
+        // to the OpenDictate keyboard before closing the microphone.
         if KeyboardDictation.shared.isWarm {
-            KeyboardDictation.shared.endSession()
+            await KeyboardDictation.shared.stopSessionFromIntent()
             return .result()
         }
         do {
-            try await KeyboardDictation.shared.startSession()
+            try await KeyboardDictation.shared.startSession(autoRecordOnSpeech: true)
         } catch let failure as DictationFailure {
             guard case .recordingFailed = failure else { throw failure }
             guard #available(iOS 26.0, *), systemContext.currentMode.canContinueInForeground else { throw failure }
             try await continueInForeground(alwaysConfirm: false)
-            try await KeyboardDictation.shared.startSession()
+            try await KeyboardDictation.shared.startSession(autoRecordOnSpeech: true)
         }
         return .result()
     }
@@ -74,9 +77,10 @@ enum DictationEntry {
     /// The stop button of a dictation, or of the warm microphone.
     @MainActor
     static func stop() async {
+        AppSettings.adoptBundledTinyAsrIfUnconfigured()
         // Also while the keyboard records or writes: that dictation finishes, then the microphone closes.
         if KeyboardDictation.shared.phase != .off {
-            KeyboardDictation.shared.endSession()
+            await KeyboardDictation.shared.stopSessionFromIntent()
         } else {
             DictationRunner.shared.stopFromLiveActivity()
         }

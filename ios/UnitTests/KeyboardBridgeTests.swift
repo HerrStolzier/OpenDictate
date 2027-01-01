@@ -97,4 +97,23 @@ final class KeyboardBridgeTests: XCTestCase {
         XCTAssertFalse(KeyboardLink.isStartSession(URL(string: "opendictate://keyboard/other")!))
         XCTAssertFalse(KeyboardLink.isStartSession(URL(string: "https://keyboard/start")!))
     }
+
+    func testUnclaimedBackTapOrAppOfferRemainsAvailableAfterMicrophoneCloses() {
+        var closed = KeyboardSnapshot(
+            state: .off,
+            heartbeat: 0,
+            warmUntil: 0,
+            jobID: "backtap-1",
+            document: nil,
+            resultID: "res-42",
+            text: "Das ist unerhört wichtig.",
+            resultAt: now - 3
+        )
+        let offer = closed.unclaimedOffer(insertedResultID: nil, at: now)
+        XCTAssertEqual(offer?.text, "Das ist unerhört wichtig.")
+        XCTAssertEqual(offer?.resultID, "res-42")
+        XCTAssertNil(closed.unclaimedOffer(insertedResultID: "res-42", at: now))
+        closed.resultAt = now - KeyboardSnapshot.resultLifetime - 1
+        XCTAssertNil(closed.unclaimedOffer(insertedResultID: nil, at: now))
+    }
 }

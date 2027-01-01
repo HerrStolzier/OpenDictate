@@ -99,7 +99,7 @@ struct KeyboardSnapshot: Codable, Equatable, Sendable {
     /// The app writes at least every second while it holds the microphone.
     static let heartbeatTimeout: TimeInterval = 3
     /// A text not inserted by then belongs to a field the person left.
-    static let resultLifetime: TimeInterval = 60
+    static let resultLifetime: TimeInterval = 5 * 60
     static let messageLifetime: TimeInterval = 8
 
     func isAlive(at now: TimeInterval) -> Bool {
@@ -120,6 +120,16 @@ struct KeyboardSnapshot: Codable, Equatable, Sendable {
             let text, !text.isEmpty, let resultAt, now - resultAt < Self.resultLifetime
         else { return nil }
         return text
+    }
+
+    /// A finished text from Back Tap, the app, or an earlier keyboard showing
+    /// that has not been inserted yet: offered as a one-tap button at the top
+    /// of the keyboard instead of auto-typing into an unknown field.
+    func unclaimedOffer(insertedResultID: String?, at now: TimeInterval) -> (text: String, resultID: String)? {
+        guard let resultID, resultID != insertedResultID,
+            let text, !text.isEmpty, let resultAt, now - resultAt < Self.resultLifetime
+        else { return nil }
+        return (text, resultID)
     }
 
     /// The text goes only into the field its dictation was started in: an

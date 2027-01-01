@@ -46,14 +46,19 @@ final class OpenDictateUITests: XCTestCase {
         snapshot("Start nach den Einstellungen")
     }
 
-    /// A dictation from the app's button with the current settings.
+    /// A dictation from the app's button with the current settings, asserting
+    /// live streaming preview while speaking and one-tap keyboard insertion.
     func testDictationInApp() throws {
         let keywords = try liveKeywords()
         app.launch()
         app.buttons["Diktat starten"].tap()
         snapshot("Aufnahme")
-        // The Mac speaks the sentence while the app records.
-        sleep(8)
+        // The Mac speaks the sentence while the app records; assert live preview appears mid-speech.
+        let preview = app.staticTexts["livePreview"]
+        let sawPreview = preview.waitForExistence(timeout: 10)
+        snapshot("Aufnahme mit Live-Streaming")
+        XCTAssertTrue(sawPreview, "No live streaming preview appeared during in-app recording")
+        sleep(5)
         app.buttons["Stopp"].tap()
         let text = app.staticTexts["lastText"]
         let state = app.descendants(matching: .any)["state"]

@@ -7,6 +7,7 @@ import XCTest
 /// live tests; it needs the Parakeet model loaded in the app.
 @MainActor
 final class KeyboardUITests: XCTestCase {
+    private static var keyboardVerifiedInRun = false
     private let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
     private var app: XCUIApplication!
 
@@ -90,6 +91,125 @@ final class KeyboardUITests: XCTestCase {
         XCTAssertNotEqual(app.state, .runningForeground, "OpenDictate came to the front")
         XCTAssertEqual(app.state, .runningBackground, "OpenDictate does not run in the background")
         try dictateIntoNewNote(keywords)
+    }
+
+    /// Simulates Basti's exact Back Tap workflow ("Keep microphone warm" #1 -> speak right away
+    /// without tapping Dictate on the keyboard -> live streaming appears -> "Keep microphone warm" #2
+    /// stops and offers one-tap "⤵︎ …" insertion in the OpenDictate keyboard).
+    func testBackTapWarmSpeechAutoStreamsAndInsertsIntoNotes() throws {
+        let keywords = try liveKeywords()
+        try addKeyboard()
+        app.terminate()
+
+        // Back Tap #1: trigger "Mikro warm halten" via Spotlight without opening OpenDictate.
+        try triggerWarmShortcutFromSpotlight()
+
+        // Open Notes WITHOUT tapping "Diktieren": speaking aloud must auto-start recording & live streaming.
+        let notes = XCUIApplication(bundleIdentifier: "com.apple.mobilenotes")
+        notes.launch()
+        let compose = notes.buttons["Neue Notiz"].firstMatch
+        XCTAssertTrue(compose.waitForExistence(timeout: 10), "Notes has no “Neue Notiz” button")
+        compose.tap()
+        let body = notes.textViews.firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        try ensureKeyboardMountedOnScreen(in: notes, body: body)
+        let status = notes.staticTexts["openDictate.status"]
+
+        let sawLiveStream = waitForLiveStreamPrefix(on: status, timeout: 12)
+        snapshot("BackTap, Live-Streaming automatisch", of: notes)
+        XCTAssertTrue(
+            sawLiveStream,
+            "Speaking after Back Tap did not produce live streaming in keyboard; status was “\(status.label)”"
+        )
+        sleep(5)
+
+        // Back Tap #2: run "Mikro warm halten" again to finish recording & close microphone.
+        try triggerWarmShortcutFromSpotlight()
+
+        notes.activate()
+        try ensureKeyboardMountedOnScreen(in: notes, body: body)
+
+        let offer = notes.buttons["openDictate.offer"]
+        XCTAssertTrue(
+            offer.waitForExistence(timeout: 15) && offer.frame.minY > 400,
+            "Finished Back Tap dictation was not offered via on-screen ⤵︎ button in keyboard; status was “\(status.label)”, frame=\(offer.frame)"
+        )
+        snapshot("BackTap, Einfuege-Angebot in Tastatur", of: notes)
+        offer.tap()
+
+        let result = XCTWaiter().wait(for: [arrival(of: keywords, in: body)], timeout: 10)
+        snapshot("BackTap, Text in Notiz eingefuegt", of: notes)
+        let inserted = body.value as? String ?? ""
+        cleanUp(note: body, text: inserted, in: notes)
+        XCTAssertEqual(result, .completed, "Tapped ⤵︎ offer did not insert expected keywords; got “\(inserted)”")
+    }
+
+    /// Re-focuses `body` cleanly when returning from Spotlight so iOS mounts the
+    /// out-of-process keyboard window at the bottom of `notes` (`frame.minY > 400`).
+    private func ensureKeyboardMountedOnScreen(in notes: XCUIApplication, body: XCUIElement) throws {
+        let dictate = notes.buttons["openDictate.dictate"]
+        if !(dictate.exists && dictate.frame.minY > 400) {
+            body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22)).tap()
+            _ = dictate.waitForExistence(timeout: 3)
+        }
+        if !(dictate.exists && dictate.frame.minY > 400) {
+            // If Spotlight stole the remote keyboard session while Notes stayed in edit mode,
+            // toggle Notes' top-right Done checkmark once and re-tap the note body.
+            let navDone = notes.navigationBars.buttons.allElementsBoundByIndex.last
+            if let navDone, navDone.exists {
+                navDone.tap()
+                sleep(1)
+            }
+            body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22)).tap()
+        }
+        try switchToOpenDictate(in: notes)
+        for _ in 0..<10 where !(dictate.exists && dictate.frame.minY > 400) {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        XCTAssertTrue(
+            dictate.exists && dictate.frame.minY > 400,
+            "OpenDictate keyboard was not mounted on screen (frame=\(dictate.frame))"
+        )
+    }
+
+    private func triggerWarmShortcutFromSpotlight() throws {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        XCUIDevice.shared.press(.home)
+        sleep(1)
+        let searchButton = springboard.buttons["Suchen"].firstMatch
+        if searchButton.waitForExistence(timeout: 2) {
+            searchButton.tap()
+        } else {
+            let middle = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+            middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: 250)))
+        }
+        let spotlight = XCUIApplication(bundleIdentifier: "com.apple.Spotlight")
+        let search = spotlight.textFields["SpotlightSearchField"]
+        _ = search.waitForExistence(timeout: 5)
+        XCTAssertTrue(search.exists, "No Spotlight search")
+        let heading = spotlight.staticTexts["Toptreffer"]
+        let currentQuery = (search.value as? String ?? "").lowercased()
+        if !(currentQuery.contains("mikro") && heading.exists) {
+            let clear = spotlight.buttons["Text löschen"].firstMatch
+            if clear.exists { clear.tap() }
+            search.typeText("Mikro warm")
+        }
+        XCTAssertTrue(heading.waitForExistence(timeout: 10), "No top hit in Spotlight")
+        let action = heading.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .withOffset(CGVector(dx: 100, dy: heading.frame.height / 2 + 48))
+        action.tap()
+        sleep(2)
+    }
+
+    private func waitForLiveStreamPrefix(on status: XCUIElement, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if status.exists, status.label.contains("🎙") {
+                return true
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        return status.exists && status.label.contains("🎙")
     }
 
     /// The Live Activity's stop button while the keyboard records: the warm
@@ -582,8 +702,7 @@ final class KeyboardUITests: XCTestCase {
         compose.tap()
         let body = notes.textViews.firstMatch
         XCTAssertTrue(body.waitForExistence(timeout: 10))
-        body.tap()
-        try switchToOpenDictate(in: notes)
+        try ensureKeyboardMountedOnScreen(in: notes, body: body)
         let dictate = notes.buttons["openDictate.dictate"]
         dictate.tap()
         XCTAssertTrue(waitUntil(dictate, labelContains: "Fertig"), "The key does not show “Fertig”")
@@ -622,8 +741,7 @@ final class KeyboardUITests: XCTestCase {
         compose.tap()
         let body = notes.textViews.firstMatch
         XCTAssertTrue(body.waitForExistence(timeout: 10))
-        body.tap()
-        try switchToOpenDictate(in: notes)
+        try ensureKeyboardMountedOnScreen(in: notes, body: body)
         let dictate = notes.buttons["openDictate.dictate"]
         XCTAssertTrue(dictate.waitForExistence(timeout: 5))
         let status = notes.staticTexts["openDictate.status"]
@@ -633,8 +751,14 @@ final class KeyboardUITests: XCTestCase {
             notes.buttons.matching(NSPredicate(format: "label CONTAINS 'Fertig'")).firstMatch.waitForExistence(
                 timeout: 5), "The key does not show “Fertig”")
         snapshot("Notiz, Tastatur hört zu", of: notes)
-        // The Mac speaks the sentence meanwhile.
-        sleep(6)
+        // The Mac speaks the sentence meanwhile; verify live streaming words appear before stop.
+        let sawLivePreview = waitForLiveStreamPrefix(on: status, timeout: 9)
+        snapshot("Notiz, Tastatur Live-Streaming", of: notes)
+        XCTAssertTrue(
+            sawLivePreview,
+            "Live streaming preview (🎙 …) never appeared in keyboard header while speaking; status was “\(status.label)”"
+        )
+        sleep(5)
         dictate.tap()
         let arrived = NSPredicate { object, _ in
             let text = ((object as? XCUIElement)?.value as? String ?? "").lowercased()
@@ -659,8 +783,32 @@ final class KeyboardUITests: XCTestCase {
     /// Settings → General → Keyboard → Keyboards: adds OpenDictate with Full
     /// Access unless it is there already.
     private func addKeyboard() throws {
+        if Self.keyboardVerifiedInRun { return }
         // iOS lists a freshly installed keyboard only after its app ran once.
         app.launch()
+        // Fast path when OpenDictate keyboard with Full Access is already active on the device.
+        settings.terminate()
+        settings.launch()
+        let quickSearch = settings.searchFields.firstMatch
+        if quickSearch.waitForExistence(timeout: 5) {
+            quickSearch.tap()
+            let dictate = settings.buttons["openDictate.dictate"]
+            for _ in 0..<4 where !dictate.waitForExistence(timeout: 1) {
+                let next = settings.buttons["Nächste Tastatur"].firstMatch
+                guard next.exists else { break }
+                next.tap()
+            }
+            let offerExists = settings.buttons["openDictate.offer"].exists
+            let statusEl = settings.staticTexts["openDictate.status"]
+            let statusText = statusEl.exists ? statusEl.label : ""
+            if dictate.exists,
+                offerExists || (!statusText.contains("Vollen Zugriff") && !statusText.contains("Full Access"))
+            {
+                Self.keyboardVerifiedInRun = true
+                settings.terminate()
+                return
+            }
+        }
         // A search left open by an earlier test would hide the rows.
         settings.terminate()
         settings.launch()
@@ -693,6 +841,7 @@ final class KeyboardUITests: XCTestCase {
         }
         snapshot("Einstellungen, Voller Zugriff", of: settings)
         XCTAssertEqual(fullAccess.value as? String, "1", "Full Access is off")
+        Self.keyboardVerifiedInRun = true
     }
 
     /// By the extension's bundle ID: a search by name can match a cell iOS cannot tap.
@@ -768,8 +917,8 @@ final class KeyboardUITests: XCTestCase {
         return keywords
     }
 
-    private func snapshot(_ name: String, of target: XCUIApplication) {
-        let attachment = XCTAttachment(screenshot: target.screenshot())
+    private func snapshot(_ name: String, of _: XCUIApplication) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)

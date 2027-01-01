@@ -18,6 +18,8 @@ enum AppSettings {
     static let translationEngineKey = "translationEngine"
     /// Optional personal vocabulary terms (comma/newline-separated) protected & aligned after dictation.
     static let vocabularyPromptKey = "vocabularyPrompt"
+    /// One-time marker so upgrading to the bundled TinyASR-DACH v2 build activates it once automatically.
+    static let adoptedBundledTinyAsrV2Key = "adoptedBundledTinyAsrV2"
 
     static func string(_ key: String) -> String {
         (UserDefaults.standard.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -50,14 +52,18 @@ enum AppSettings {
             .filter { !$0.isEmpty }
     }
 
-    /// On a fresh key-less install where the 31-MB TinyASR-DACH v2 model is bundled,
-    /// select TinyASR automatically so offline dictation works out-of-the-box at 0 seconds.
+    /// On first launch with the bundled 31-MB TinyASR-DACH v2 model (unless a custom server is set),
+    /// select TinyASR once automatically so offline dictation & live streaming work out-of-the-box.
     static func adoptBundledTinyAsrIfUnconfigured() {
         let defaults = UserDefaults.standard
-        guard defaults.object(forKey: recognitionKey) == nil else { return }
-        guard KeychainStore.apiKey() == nil, string(serverAddressKey).isEmpty else { return }
+        guard !defaults.bool(forKey: adoptedBundledTinyAsrV2Key) else { return }
         guard TinyAsrTranscriber.isInstalled else { return }
-        defaults.set(Engine.tinyAsr.rawValue, forKey: recognitionKey)
+        defaults.set(true, forKey: adoptedBundledTinyAsrV2Key)
+        guard string(serverAddressKey).isEmpty else { return }
+        let current = defaults.string(forKey: recognitionKey)
+        if current == nil || current == "" || current == Engine.parakeet.rawValue {
+            defaults.set(Engine.tinyAsr.rawValue, forKey: recognitionKey)
+        }
     }
 
     /// What "the service" is right now, for the settings.

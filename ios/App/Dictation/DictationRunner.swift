@@ -31,6 +31,8 @@ final class DictationRunner {
     }
 
     private(set) var phase: Phase = .ready
+    /// Live word-by-word partial transcript while listening with TinyASR-DACH v2.
+    private(set) var livePreview: String?
     /// The last result, in memory only, so "Copy again" works while the app runs.
     private(set) var lastText: String?
     /// The recording behind `lastText` while that text missed the clipboard.
@@ -55,9 +57,16 @@ final class DictationRunner {
     @ObservationIgnored private let recorder = Recorder()
     @ObservationIgnored private let store = PendingRecordings()
     @ObservationIgnored private let client = ServiceClient()
+    @ObservationIgnored private let bridge = KeyboardBridge()
     @ObservationIgnored private var configuration: DictationConfiguration?
     @ObservationIgnored private var activity: Activity<DictationAttributes>?
     @ObservationIgnored private var startedAt = Date()
+    @ObservationIgnored private var tinyStream: TinyAsrLiveAudioStream?
+    @ObservationIgnored private var runnerJobID: String?
+    @ObservationIgnored private var runnerResultID: String?
+    @ObservationIgnored private var runnerHeartbeat: Timer?
+    @ObservationIgnored private var handledBridgeCommand: String?
+    @ObservationIgnored private var lastActivityPreviewAt: TimeInterval = 0
     /// The custom server already contacted from the foreground in this process.
     @ObservationIgnored private var reachedServer: ServiceEndpoint?
 
@@ -67,6 +76,8 @@ final class DictationRunner {
         ParakeetTranscriber.removeLeftovers()
         retryable = pendingRetry()
         recorder.onUnexpectedStop = { Task { try? await DictationRunner.shared.finish() } }
+        KeyboardBridge.observe(KeyboardBridge.commandNotification) { DictationRunner.shared.readBridgeCommand() }
+        KeyboardBridge.observe(KeyboardBridge.insertedNotification) { DictationRunner.shared.readBridgeInserted() }
         // A phone call or Siri takes the microphone: send what was said so far.
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
@@ -79,6 +90,75 @@ final class DictationRunner {
         let leftovers = Activity<DictationAttributes>.activities
         Task {
             for leftover in leftovers { await leftover.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
+
+    /// Populates "Last text" when a Back Tap / keyboard session completed a dictation.
+    func acceptExternalResult(_ text: String) {
+        guard !isBusy, !text.isEmpty else { return }
+        lastText = text
+    }
+
+    private func readBridgeCommand() {
+        guard let command = bridge.command(), command.id != handledBridgeCommand else { return }
+        guard case .listening = phase, let runnerJobID, command.jobID == runnerJobID else { return }
+        handledBridgeCommand = command.id
+        guard command.kind == .stop, command.isFresh(at: Date().timeIntervalSince1970) else { return }
+        Task { try? await DictationRunner.shared.finish() }
+    }
+
+    private func readBridgeInserted() {
+        guard let runnerResultID, bridge.insertedResultID == runnerResultID else { return }
+        self.runnerResultID = nil
+        if handOverUntil != nil {
+            handOverUntil = nil
+            Task { await Self.endShownActivities() }
+        }
+        if let uncopiedRecording {
+            store.remove(uncopiedRecording)
+            self.uncopiedRecording = nil
+            retryable = pendingRetry()
+        }
+        if !KeyboardDictation.shared.isWarm {
+            var snap = bridge.snapshot()
+            if snap.resultID == bridge.insertedResultID {
+                snap.text = nil
+                bridge.publish(snap)
+            }
+        }
+    }
+
+    private func publishBridgeRecording(jobID: String) {
+        guard !KeyboardDictation.shared.isWarm else { return }
+        let now = Date().timeIntervalSince1970
+        let snap = KeyboardSnapshot(
+            state: .recording,
+            heartbeat: now,
+            warmUntil: (startedAt + Self.limit).timeIntervalSince1970,
+            recordingSince: startedAt.timeIntervalSince1970,
+            jobID: jobID,
+            document: nil,
+            resultID: nil,
+            text: nil,
+            resultAt: nil,
+            previewText: livePreview,
+            message: nil,
+            messageAt: nil
+        )
+        bridge.publish(snap)
+    }
+
+    private func handleLivePreview(_ preview: String, jobID: String) {
+        guard case .listening = phase, runnerJobID == jobID else { return }
+        let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, livePreview != trimmed else { return }
+        livePreview = trimmed
+        publishBridgeRecording(jobID: jobID)
+        let now = Date().timeIntervalSince1970
+        if now - lastActivityPreviewAt >= 0.9 {
+            lastActivityPreviewAt = now
+            let clipped = trimmed.count > 72 ? "…" + String(trimmed.suffix(71)) : trimmed
+            Task { await updateListeningDetail("🎙 " + clipped) }
         }
     }
 
@@ -112,6 +192,7 @@ final class DictationRunner {
     }
 
     func start() async throws {
+        AppSettings.adoptBundledTinyAsrIfUnconfigured()
         // The keyboard's dictation holds the warm microphone.
         guard !isBusy, !KeyboardDictation.shared.isBusy else { return }
         do {
@@ -142,16 +223,59 @@ final class DictationRunner {
             // Its own recording sets up the audio session differently.
             KeyboardDictation.shared.endSession()
             let startedAt = Date()
+            livePreview = nil
+            lastActivityPreviewAt = 0
             try startActivity(at: startedAt)
-            try recorder.start(into: store.newRecordingURL(), limit: Self.limit)
-            if configuration.recognition == .tinyAsr { TinyAsrTranscriber.prepare() }
+            let jobID = "runner-\(UUID().uuidString)"
+            let stream: TinyAsrLiveAudioStream?
+            if configuration.recognition == .tinyAsr {
+                TinyAsrTranscriber.prepare()
+                let live = TinyAsrLiveAudioStream(vocabulary: AppSettings.vocabularyWords) { preview in
+                    Task { @MainActor in
+                        DictationRunner.shared.handleLivePreview(preview, jobID: jobID)
+                    }
+                }
+                stream = live
+                do {
+                    try recorder.start(
+                        into: store.newRecordingURL(),
+                        limit: Self.limit,
+                        onPCM16k: { live.feed(samples16k: $0) }
+                    )
+                } catch {
+                    live.cancel()
+                    throw error
+                }
+            } else {
+                stream = nil
+                try recorder.start(into: store.newRecordingURL(), limit: Self.limit)
+            }
             if configuration.recognition == .parakeet { ParakeetTranscriber.prepare() }
             self.configuration = configuration
             self.startedAt = startedAt
+            self.tinyStream = stream
+            self.runnerJobID = jobID
             phase = .listening(since: startedAt)
+            publishBridgeRecording(jobID: jobID)
+            runnerHeartbeat?.invalidate()
+            runnerHeartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    guard case .listening = DictationRunner.shared.phase,
+                        let jid = DictationRunner.shared.runnerJobID
+                    else { return }
+                    DictationRunner.shared.publishBridgeRecording(jobID: jid)
+                    DictationRunner.shared.readBridgeCommand()
+                }
+            }
         } catch {
             // A start that ran during the checks owns the phase and the activity.
             guard !isBusy else { return }
+            livePreview = nil
+            runnerHeartbeat?.invalidate()
+            runnerHeartbeat = nil
+            runnerJobID = nil
+            tinyStream?.cancel()
+            tinyStream = nil
             phase = .oops(DictationFailure(error).message)
             // After the phase, so a start during the wait is not overwritten.
             // Awaited: the shortcut returns right after, and without a
@@ -171,22 +295,55 @@ final class DictationRunner {
         // background mode that kept the app running.
         let background = BackgroundActivity(name: "Dictation")
         defer { background.end() }
-        guard let recording = recorder.stop() else { return "" }
+        runnerHeartbeat?.invalidate()
+        runnerHeartbeat = nil
+        let stream = tinyStream
+        tinyStream = nil
+        let finishedJobID = runnerJobID
+        runnerJobID = nil
+        livePreview = nil
+        guard let recording = recorder.stop() else {
+            stream?.cancel()
+            if !KeyboardDictation.shared.isWarm { bridge.publish(.off) }
+            return ""
+        }
         self.configuration = nil
         phase = .writing
+        if let finishedJobID, !KeyboardDictation.shared.isWarm {
+            let now = Date().timeIntervalSince1970
+            bridge.publish(
+                KeyboardSnapshot(
+                    state: .writing, heartbeat: now, warmUntil: now + 60, jobID: finishedJobID))
+        }
         // Even a too short recording is the only copy of what was said. It is
         // kept, but too short to send, so not offered for "Send again".
         let tooShort = recording.duration < Self.minimumDuration
         let kept = store.keep(recording.url, retryable: !tooShort)
-        guard !tooShort else { throw await fail(.tooShort) }
+        guard !tooShort else {
+            stream?.cancel()
+            throw await fail(.tooShort, bridgeJobID: finishedJobID)
+        }
         var setsUpModel = false
         if configuration.recognition == .parakeet { setsUpModel = await ParakeetTranscriber.setsUpModel() }
         await updateActivity(.writing, setsUpModel: setsUpModel)
         // Not sent, but kept for a deliberate "Send again", as on the Mac.
         let heardSpeech = await Task.detached { SpeechCheck.heardSpeech(at: kept) }.value
-        guard heardSpeech else { throw await fail(.tooQuiet) }
-        guard let audio = try? Data(contentsOf: kept) else { throw await fail(.recordingUnreadable) }
-        return try await deliver(audio, keptAt: kept, configuration: configuration, forShortcut: forShortcut)
+        guard heardSpeech else {
+            stream?.cancel()
+            throw await fail(.tooQuiet, bridgeJobID: finishedJobID)
+        }
+        guard let audio = try? Data(contentsOf: kept) else {
+            stream?.cancel()
+            throw await fail(.recordingUnreadable, bridgeJobID: finishedJobID)
+        }
+        return try await deliver(
+            audio,
+            keptAt: kept,
+            configuration: configuration,
+            forShortcut: forShortcut,
+            stream: stream,
+            bridgeJobID: finishedJobID
+        )
     }
 
     /// The Live Activity's stop button: returns once the recording stopped,
@@ -277,12 +434,17 @@ final class DictationRunner {
     /// when the app is in the background.
     @discardableResult
     private func deliver(
-        _ audio: Data, keptAt url: URL, configuration: DictationConfiguration, forShortcut: Bool = false
+        _ audio: Data,
+        keptAt url: URL,
+        configuration: DictationConfiguration,
+        forShortcut: Bool = false,
+        stream: TinyAsrLiveAudioStream? = nil,
+        bridgeJobID: String? = nil
     ) async throws -> String {
         do {
             // Its own task: when Shortcuts gives up waiting, the requests still
             // finish, and the cancelled caller below hands the text over.
-            let job = Task { try await self.write(audio, configuration: configuration) }
+            let job = Task { try await self.write(audio, configuration: configuration, stream: stream) }
             let text = try await job.value
             // A text the app could not copy itself may not have reached the
             // clipboard; once this one replaces it, its recording is offered
@@ -290,6 +452,28 @@ final class DictationRunner {
             lastText = text
             uncopiedRecording = nil
             handOverUntil = nil
+
+            let resID = UUID().uuidString
+            runnerResultID = resID
+            if !KeyboardDictation.shared.isWarm {
+                let now = Date().timeIntervalSince1970
+                bridge.publish(
+                    KeyboardSnapshot(
+                        state: .off,
+                        heartbeat: 0,
+                        warmUntil: 0,
+                        recordingSince: nil,
+                        jobID: bridgeJobID ?? "runner-\(UUID().uuidString)",
+                        document: nil,
+                        resultID: resID,
+                        text: text,
+                        resultAt: now,
+                        previewText: nil,
+                        message: nil,
+                        messageAt: nil
+                    ))
+            }
+
             do {
                 try Self.copy(text)
             } catch {
@@ -305,10 +489,11 @@ final class DictationRunner {
                     return text
                 }
                 guard UIApplication.shared.applicationState != .active else {
-                    _ = await fail(.clipboardFailed)
+                    _ = await fail(.clipboardFailed, bridgeJobID: bridgeJobID, preserveResult: true)
                     return text
                 }
-                // In the background only the shortcut or the open app can copy.
+                // In the background only the shortcut, the open app, or the
+                // OpenDictate keyboard offer button can insert/copy.
                 handOverUntil = Date() + Self.handOverTime
                 phase = .copied
                 await endActivity(.done, detail: L10n.handOverDetail, after: Self.handOverTime)
@@ -320,18 +505,27 @@ final class DictationRunner {
             await endActivity(.copied, detail: L10n.copiedDetail, after: 4)
             return text
         } catch {
-            throw await fail(DictationFailure(error))
+            stream?.cancel()
+            throw await fail(DictationFailure(error), bridgeJobID: bridgeJobID)
         }
     }
 
-    private func write(_ audio: Data, configuration: DictationConfiguration) async throws -> String {
+    private func write(
+        _ audio: Data,
+        configuration: DictationConfiguration,
+        stream: TinyAsrLiveAudioStream? = nil
+    ) async throws -> String {
         var text: String
         switch configuration.recognition {
         case .service: text = try await client.transcribe(audio, configuration: configuration)
         case .onDevice: text = try await OnDeviceTranscriber.transcribe(audio)
         case .tinyAsr:
-            text = try await TinyAsrTranscriber.transcribe(
-                audio, language: "de", vocabulary: AppSettings.vocabularyWords)
+            if let streamed = await stream?.finish(), !streamed.isEmpty {
+                text = streamed
+            } else {
+                text = try await TinyAsrTranscriber.transcribe(
+                    audio, language: "de", vocabulary: AppSettings.vocabularyWords)
+            }
         case .parakeet: text = try await ParakeetTranscriber.transcribe(audio)
         }
         guard !text.isEmpty else { throw DictationFailure.nothingRecognized }
@@ -350,9 +544,25 @@ final class DictationRunner {
         return text
     }
 
-    private func fail(_ failure: DictationFailure) async -> DictationFailure {
+    private func fail(
+        _ failure: DictationFailure,
+        bridgeJobID: String? = nil,
+        preserveResult: Bool = false
+    ) async -> DictationFailure {
         retryable = pendingRetry()
         phase = .oops(failure.message)
+        if !preserveResult, !KeyboardDictation.shared.isWarm {
+            let now = Date().timeIntervalSince1970
+            bridge.publish(
+                KeyboardSnapshot(
+                    state: .off,
+                    heartbeat: 0,
+                    warmUntil: 0,
+                    jobID: bridgeJobID,
+                    message: failure.message,
+                    messageAt: now
+                ))
+        }
         // A text that missed the clipboard is waiting in the app; no need to send it again.
         // A too short recording is not offered; another one may be, but this
         // message is about this dictation.
@@ -410,6 +620,11 @@ final class DictationRunner {
         } catch {
             throw DictationFailure.liveActivityFailed
         }
+    }
+
+    private func updateListeningDetail(_ detail: String) async {
+        let content = state(.listening, detail: detail)
+        await activity?.update(ActivityContent(state: content, staleDate: startedAt + Self.limit + 30))
     }
 
     /// "Writing" turns stale after the longest possible request, in case iOS

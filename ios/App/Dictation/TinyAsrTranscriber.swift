@@ -475,12 +475,19 @@ final class TinyAsrIOSInstance: @unchecked Sendable {
         }
 
         deinit {
-            if let ptr { bridge.sessionFree(ptr) }
+            if let ptr {
+                owner.lock.lock()
+                bridge.sessionFree(ptr)
+                owner.lock.unlock()
+            }
         }
 
         func push(samples16k: [Float]) throws -> TinyAsrLiveState {
-            guard let ptr, !samples16k.isEmpty else { return state }
+            guard !samples16k.isEmpty else { return state }
             let clean = dcFilter.process(samples16k)
+            owner.lock.lock()
+            defer { owner.lock.unlock() }
+            guard let ptr else { return state }
             let jsonPtr = clean.withUnsafeBufferPointer { buf in
                 bridge.sessionPush(ptr, buf.baseAddress, buf.count)
             }
@@ -491,6 +498,8 @@ final class TinyAsrIOSInstance: @unchecked Sendable {
         }
 
         func finish() throws -> String {
+            owner.lock.lock()
+            defer { owner.lock.unlock() }
             guard let current = ptr else { return state.committedText }
             let json = bridge.sessionFinish(current).map { String(cString: $0) }
             let final = try state.finish(eventsJSON: json)
@@ -549,5 +558,151 @@ final class TinyAsrIOSInstance: @unchecked Sendable {
             }
         }
         return output
+    }
+}
+
+/// Strictly ordered FIFO live audio streamer for 16 kHz mono microphone chunks.
+/// Appends synchronously on the CoreAudio realtime tap thread under a lock without spawning
+/// unordered unstructured tasks, then drains sequentially on a single actor into `TinyASR`.
+final class TinyAsrLiveAudioStream: @unchecked Sendable {
+    fileprivate final class SampleQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var samples: [Float] = []
+        private var draining = false
+        private var closed = false
+
+        /// Appends samples in exact arrival order. Returns `true` when the caller
+        /// should wake the single serial drain task.
+        func enqueue(_ chunk: [Float], wakeThreshold: Int = 1600) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !closed else { return false }
+            samples.append(contentsOf: chunk)
+            guard !draining, samples.count >= wakeThreshold else { return false }
+            draining = true
+            return true
+        }
+
+        /// Takes the next batch if at least `minCount` samples are waiting;
+        /// otherwise marks draining idle atomically so the next `enqueue` wakes it.
+        func takeBatchOrIdle(minCount: Int = 1600) -> [Float]? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !closed, samples.count >= minCount else {
+                draining = false
+                return nil
+            }
+            let out = samples
+            samples.removeAll(keepingCapacity: true)
+            return out
+        }
+
+        func closeAndDrainRemaining() -> [Float] {
+            lock.lock()
+            defer { lock.unlock() }
+            closed = true
+            draining = false
+            let out = samples
+            samples.removeAll(keepingCapacity: false)
+            return out
+        }
+    }
+
+    private let queue = SampleQueue()
+    private let worker: TinyAsrLiveStreamActor
+
+    init(vocabulary: [String], onPreview: @escaping @Sendable (String) -> Void) {
+        self.worker = TinyAsrLiveStreamActor(vocabulary: vocabulary, onPreview: onPreview)
+    }
+
+    func feed(samples16k: [Float]) {
+        guard !samples16k.isEmpty else { return }
+        guard queue.enqueue(samples16k) else { return }
+        let q = queue
+        let actor = worker
+        Task { await actor.drain(from: q) }
+    }
+
+    func finish() async -> String? {
+        let q = queue
+        return await worker.finish(from: q)
+    }
+
+    func cancel() {
+        _ = queue.closeAndDrainRemaining()
+        let actor = worker
+        Task { await actor.cancel() }
+    }
+}
+
+private actor TinyAsrLiveStreamActor {
+    private let vocabulary: [String]
+    private let onPreview: @Sendable (String) -> Void
+    private var session: TinyAsrIOSInstance.LiveSession?
+    private var closed = false
+    private var failed = false
+    private var lastPublishTime: TimeInterval = 0
+    private var lastPublishedText = ""
+
+    init(vocabulary: [String], onPreview: @escaping @Sendable (String) -> Void) {
+        self.vocabulary = vocabulary
+        self.onPreview = onPreview
+    }
+
+    func drain(from queue: TinyAsrLiveAudioStream.SampleQueue) async {
+        while let batch = queue.takeBatchOrIdle(minCount: 1600) {
+            guard !closed, !failed else { return }
+            do {
+                if session == nil {
+                    session = try await TinyAsrTranscriber.startLiveSession(
+                        language: "de", vocabulary: vocabulary)
+                }
+                if let state = try session?.push(samples16k: batch) {
+                    let preview = state.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let now = Date().timeIntervalSince1970
+                    if !preview.isEmpty, preview != lastPublishedText,
+                        lastPublishedText.isEmpty || now - lastPublishTime >= 0.14
+                    {
+                        lastPublishedText = preview
+                        lastPublishTime = now
+                        onPreview(preview)
+                    }
+                }
+            } catch {
+                failed = true
+                session = nil
+                return
+            }
+        }
+    }
+
+    func finish(from queue: TinyAsrLiveAudioStream.SampleQueue) async -> String? {
+        let tail = queue.closeAndDrainRemaining()
+        guard !closed else { return nil }
+        closed = true
+        guard !failed else {
+            session = nil
+            return nil
+        }
+        do {
+            if session == nil, !tail.isEmpty {
+                session = try await TinyAsrTranscriber.startLiveSession(
+                    language: "de", vocabulary: vocabulary)
+            }
+            if !tail.isEmpty {
+                _ = try session?.push(samples16k: tail)
+            }
+            let text = try session?.finish()
+            session = nil
+            return text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            session = nil
+            return nil
+        }
+    }
+
+    func cancel() {
+        closed = true
+        session = nil
     }
 }

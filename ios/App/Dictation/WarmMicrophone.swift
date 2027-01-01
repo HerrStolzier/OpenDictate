@@ -22,6 +22,10 @@ final class WarmMicrophone {
 
     var isRunning: Bool { engine?.isRunning ?? false }
     var isCapturing: Bool { captureURL != nil }
+    var onWarmPCM16k: (@Sendable ([Float], Float) -> Void)? {
+        get { sink.warmHandler }
+        set { sink.warmHandler = newValue }
+    }
 
     func start() throws {
         switch AVAudioApplication.shared.recordPermission {
@@ -50,6 +54,7 @@ final class WarmMicrophone {
             throw DictationFailure.recordingFailed("warm format")
         }
         // A tap with another format than the hardware's raises an exception Swift cannot catch.
+        sink.configureWarm(sampleRate: format.sampleRate)
         input.installTap(onBus: 0, bufferSize: 4096, format: format, block: Self.tap(into: sink))
         engine.prepare()
         do {
@@ -83,6 +88,7 @@ final class WarmMicrophone {
     /// Ends a running capture first; its file stays where it is.
     func stop() {
         _ = endCapture()
+        sink.resetWarm()
         guard let engine else { return }
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
         routeObserver = nil
@@ -97,6 +103,7 @@ final class WarmMicrophone {
 
     func beginCapture(
         into url: URL,
+        includePreRoll: Bool = false,
         onPCM16k: (@Sendable ([Float], Float) -> Void)? = nil
     ) throws {
         guard let engine, engine.isRunning, captureURL == nil else {
@@ -118,7 +125,8 @@ final class WarmMicrophone {
             throw DictationFailure.recordingFailed("warm file \((error as NSError).code)")
         }
         sampleRate = format.sampleRate
-        sink.begin(file, sampleRate: format.sampleRate, onPCM16k: onPCM16k)
+        sink.begin(
+            file, sampleRate: format.sampleRate, includePreRoll: includePreRoll, onPCM16k: onPCM16k)
         captureURL = url
     }
 
@@ -137,41 +145,116 @@ final class WarmMicrophone {
 }
 
 /// The file the tap writes into, swapped under a lock between the main
-/// actor and the audio thread. When a live chunk consumer is attached, mono
-/// 16 kHz PCM copies are forwarded outside the lock while the full AAC file
-/// keeps recording untouched.
+/// actor and the audio thread. While warm and idle, keeps a ~0.85 s circular
+/// pre-roll ring so speech-triggered Back Tap capture never clips the first syllable.
 private final class CaptureSink: @unchecked Sendable {
+    private struct PreRollItem {
+        let buffer: AVAudioPCMBuffer
+        let samples16k: [Float]
+        let db: Float
+    }
+
+    private static let maxPreRollBuffers = 10
+
     private let lock = NSLock()
     private var file: AVAudioFile?
     private var frames: AVAudioFramePosition = 0
     private var sampleRate: Double = 0
     private var onPCM16k: (@Sendable ([Float], Float) -> Void)?
+    private var _warmHandler: (@Sendable ([Float], Float) -> Void)?
+    private var preRoll: [PreRollItem] = []
 
-    func begin(_ file: AVAudioFile, sampleRate: Double, onPCM16k: (@Sendable ([Float], Float) -> Void)?) {
+    var warmHandler: (@Sendable ([Float], Float) -> Void)? {
+        get { lock.withLock { _warmHandler } }
+        set { lock.withLock { _warmHandler = newValue } }
+    }
+
+    func configureWarm(sampleRate: Double) {
         lock.withLock {
-            self.file = file
             self.sampleRate = sampleRate
-            self.onPCM16k = onPCM16k
+            self.preRoll.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func resetWarm() {
+        lock.withLock {
+            file?.close()
+            file = nil
+            onPCM16k = nil
+            _warmHandler = nil
+            preRoll.removeAll(keepingCapacity: false)
             frames = 0
         }
     }
 
+    func begin(
+        _ file: AVAudioFile,
+        sampleRate: Double,
+        includePreRoll: Bool,
+        onPCM16k: (@Sendable ([Float], Float) -> Void)?
+    ) {
+        lock.withLock {
+            self.sampleRate = sampleRate
+            self.frames = 0
+            let saved = includePreRoll ? self.preRoll : []
+            self.preRoll.removeAll(keepingCapacity: true)
+            for item in saved where (try? file.write(from: item.buffer)) != nil {
+                self.frames += AVAudioFramePosition(item.buffer.frameLength)
+            }
+            self.file = file
+            self.onPCM16k = onPCM16k
+            if let onPCM16k, !saved.isEmpty {
+                var merged: [Float] = []
+                var peakDb: Float = -120
+                for item in saved {
+                    merged.append(contentsOf: item.samples16k)
+                    if item.db > peakDb { peakDb = item.db }
+                }
+                if !merged.isEmpty {
+                    onPCM16k(merged, peakDb)
+                }
+            }
+        }
+    }
+
     func write(_ buffer: AVAudioPCMBuffer) {
-        let tapTarget: (Double, (@Sendable ([Float], Float) -> Void)?) = lock.withLock {
-            guard let file, (try? file.write(from: buffer)) != nil else { return (0, nil) }
-            frames += AVAudioFramePosition(buffer.frameLength)
-            return (sampleRate, onPCM16k)
+        let rateSnapshot = lock.withLock { sampleRate }
+        let extracted: ([Float], Float)? = {
+            guard rateSnapshot > 0, let mono = Self.extractMonoFloat(from: buffer), !mono.isEmpty else {
+                return nil
+            }
+            let s16k = PCMResampler.resampleTo16k(mono: mono, sourceSampleRate: rateSnapshot)
+            guard !s16k.isEmpty else { return nil }
+            var sumSquares: Float = 0
+            for sample in s16k { sumSquares += sample * sample }
+            let db = AudioLevels.decibels(sumSquares: sumSquares, count: s16k.count)
+            return (s16k, db)
+        }()
+
+        let copiedForPreRoll: AVAudioPCMBuffer? = lock.withLock {
+            file == nil ? Self.copyBuffer(buffer) : nil
         }
-        guard let callback = tapTarget.1, tapTarget.0 > 0 else { return }
-        guard let mono = Self.extractMonoFloat(from: buffer), !mono.isEmpty else { return }
-        let samples16k = PCMResampler.resampleTo16k(mono: mono, sourceSampleRate: tapTarget.0)
-        guard !samples16k.isEmpty else { return }
-        var sumSquares: Float = 0
-        for sample in samples16k {
-            sumSquares += sample * sample
+
+        let target: ((@Sendable ([Float], Float) -> Void)?, (@Sendable ([Float], Float) -> Void)?) = lock.withLock {
+            if let file {
+                guard (try? file.write(from: buffer)) != nil else { return (nil, nil) }
+                frames += AVAudioFramePosition(buffer.frameLength)
+                return (onPCM16k, nil)
+            }
+            if let extracted, let copied = copiedForPreRoll {
+                if preRoll.count >= Self.maxPreRollBuffers {
+                    preRoll.removeFirst(preRoll.count - Self.maxPreRollBuffers + 1)
+                }
+                preRoll.append(PreRollItem(buffer: copied, samples16k: extracted.0, db: extracted.1))
+            }
+            return (nil, _warmHandler)
         }
-        let db = AudioLevels.decibels(sumSquares: sumSquares, count: samples16k.count)
-        callback(samples16k, db)
+        guard let extracted else { return }
+        if let captureCb = target.0 {
+            captureCb(extracted.0, extracted.1)
+        } else if let warmCb = target.1 {
+            warmCb(extracted.0, extracted.1)
+        }
     }
 
     /// Closes the file so its last block is on disk before anyone reads it.
@@ -180,8 +263,27 @@ private final class CaptureSink: @unchecked Sendable {
             file?.close()
             file = nil
             onPCM16k = nil
+            preRoll.removeAll(keepingCapacity: true)
             return frames
         }
+    }
+
+    private static func copyBuffer(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = src.frameLength
+        guard frames > 0, let dst = AVAudioPCMBuffer(pcmFormat: src.format, frameCapacity: frames) else {
+            return nil
+        }
+        dst.frameLength = frames
+        let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: src.audioBufferList))
+        let dstList = UnsafeMutableAudioBufferListPointer(dst.mutableAudioBufferList)
+        guard srcList.count == dstList.count else { return nil }
+        for idx in 0..<srcList.count {
+            let byteCount = min(Int(srcList[idx].mDataByteSize), Int(dstList[idx].mDataByteSize))
+            guard byteCount > 0, let sPtr = srcList[idx].mData, let dPtr = dstList[idx].mData else { continue }
+            memcpy(dPtr, sPtr, byteCount)
+            dstList[idx].mDataByteSize = UInt32(byteCount)
+        }
+        return dst
     }
 
     private static func extractMonoFloat(from buffer: AVAudioPCMBuffer) -> [Float]? {
