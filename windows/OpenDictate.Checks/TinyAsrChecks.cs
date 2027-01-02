@@ -95,6 +95,53 @@ internal static class TinyAsrChecks
                 Console.WriteLine($"FAIL {name}: {ex.GetType().Name}: {ex.Message}");
             }
         }
+
+        string? verifyWav = Environment.GetEnvironmentVariable("OPENDICTATE_VERIFY_TINYASR_WAV");
+        if (!string.IsNullOrWhiteSpace(verifyWav))
+        {
+            try
+            {
+                Require(TinyAsrNativeEngine.IsNativeRuntimeAvailable);
+                Require(TinyAsrNativeEngine.IsModelInstalled);
+                var engine = TinyAsrNativeEngine.GetShared();
+                Require(engine.SupportedLanguages.Count > 0);
+                byte[] wavBytes = File.ReadAllBytes(verifyWav);
+                var swBatch = System.Diagnostics.Stopwatch.StartNew();
+                string batchTranscript = engine.TranscribeWavBytes(wavBytes, "de");
+                swBatch.Stop();
+
+                float[] pcm = TinyAsrNativeEngine.Decode16kMonoPcm16Wave(wavBytes);
+                var swStream = System.Diagnostics.Stopwatch.StartNew();
+                string streamTranscript;
+                using (var session = engine.StartLiveSession("de"))
+                {
+                    for (int offset = 0; offset < pcm.Length; offset += 1600)
+                    {
+                        int count = Math.Min(1600, pcm.Length - offset);
+                        _ = session.PushPcm16k(pcm.AsSpan(offset, count));
+                    }
+                    streamTranscript = session.Finish();
+                }
+                swStream.Stop();
+
+                Require(!string.IsNullOrWhiteSpace(batchTranscript));
+                Require(!string.IsNullOrWhiteSpace(streamTranscript));
+                string? expectedToken = Environment.GetEnvironmentVariable("OPENDICTATE_VERIFY_TINYASR_EXPECT");
+                if (!string.IsNullOrWhiteSpace(expectedToken))
+                {
+                    Require(batchTranscript.Contains(expectedToken, StringComparison.OrdinalIgnoreCase));
+                    Require(streamTranscript.Contains(expectedToken, StringComparison.OrdinalIgnoreCase));
+                }
+                Console.WriteLine($"PASS TinyASR native x64 batch ({swBatch.ElapsedMilliseconds} ms): {batchTranscript}");
+                Console.WriteLine($"PASS TinyASR native x64 live-stream ({swStream.ElapsedMilliseconds} ms): {streamTranscript}");
+            }
+            catch (Exception ex)
+            {
+                failures++;
+                Console.WriteLine($"FAIL TinyASR native x64 verification: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
         return failures;
     }
 

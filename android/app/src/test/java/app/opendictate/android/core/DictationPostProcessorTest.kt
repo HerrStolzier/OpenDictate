@@ -97,7 +97,7 @@ class DictationPostProcessorTest {
             wordsStream = "Haus\t50000\nProblem\t30000\nheute\t40000\nStraße\t25000\n".byteInputStream()
         )
         val processor = DictationPostProcessor(frequency = freq, typingLM = NoOpTypingLanguageModel)
-        val vocab = setOf("OpenDictate", "Pull-Request", "Claessens", "FluidAudio", "Haushalt")
+        val vocab = setOf("OpenDictate", "Pull-Request", "Kübler", "FluidAudio", "Haushalt")
 
         // 2-word split brand & hyphenated Denglisch join:
         assertEquals(
@@ -113,8 +113,8 @@ class DictationPostProcessorTest {
 
         // Close phonetic / spelling match for rare/OOV names:
         assertEquals(
-            "Hallo Herr Claessens, Opendictate-Update: OpenDictate läuft!",
-            processor.refine("Hallo Herr Claessen, Opendictate-Update: Opendiktat läuft!", personalWords = vocab).text
+            "Hallo Herr Kübler, Opendictate-Update: OpenDictate läuft!",
+            processor.refine("Hallo Herr Kuebler, Opendictate-Update: Opendiktat läuft!", personalWords = vocab).text
         )
 
         // Common German words must NEVER be clobbered by a similar personal word:

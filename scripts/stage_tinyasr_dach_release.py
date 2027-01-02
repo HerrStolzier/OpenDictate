@@ -385,7 +385,7 @@ Released under **Apache-2.0** (`silero_vad.onnx` companion file under **MIT**). 
 ```bibtex
 @misc{{tinyasr_dach_v2_2027,
   title        = {{TinyASR-DACH v2: 31 MiB INT4 On-Device Streaming Speech Recognition for German, Austrian, and Swiss German}},
-  author       = {{Claessens, Sebastian and OpenDictate Contributors}},
+  author       = {{Kübler, Basti and OpenDictate Contributors}},
   year         = {{2027}},
   publisher    = {{Hugging Face}},
   howpublished = {{\\url{{https://huggingface.co/{hf_repo_id}}}}}

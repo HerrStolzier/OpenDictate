@@ -15,6 +15,7 @@ IF_AVAILABLE=0
 BUILD_HOST=0
 ANDROID_OUT=""
 IOS_OUT=""
+WINDOWS_OUT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,15 +35,19 @@ while [[ $# -gt 0 ]]; do
       IOS_OUT="$2"
       shift 2
       ;;
+    --windows-out)
+      WINDOWS_OUT="$2"
+      shift 2
+      ;;
     *)
       echo "Unknown argument: $1" >&2
-      echo "Usage: $0 [--if-available] [--host] [--android-out DIR] [--ios-out DIR]" >&2
+      echo "Usage: $0 [--if-available] [--host] [--android-out DIR] [--ios-out DIR] [--windows-out DIR]" >&2
       exit 2
       ;;
   esac
 done
 
-if [[ "$BUILD_HOST" -eq 0 && -z "$ANDROID_OUT" && -z "$IOS_OUT" ]]; then
+if [[ "$BUILD_HOST" -eq 0 && -z "$ANDROID_OUT" && -z "$IOS_OUT" && -z "$WINDOWS_OUT" ]]; then
   BUILD_HOST=1
 fi
 
@@ -156,4 +161,31 @@ if [[ -n "$IOS_OUT" ]]; then
   done
   cp "$ROOT/third_party/tinyasr/include/tinyasr.h" "$IOS_OUT/"
   cp "$ROOT/third_party/tinyasr/include/tinylid.h" "$IOS_OUT/"
+fi
+
+if [[ -n "$WINDOWS_OUT" ]]; then
+  INSTALLED_TARGETS="$(rustup target list --installed 2>/dev/null || true)"
+  if ! grep -qx "x86_64-pc-windows-gnu" <<<"$INSTALLED_TARGETS"; then
+    if [[ "$IF_AVAILABLE" -eq 1 ]]; then
+      echo "tinyasr-native: Rust target x86_64-pc-windows-gnu not installed; skipping Windows build."
+      exit 0
+    fi
+    echo "Missing Rust target x86_64-pc-windows-gnu" >&2
+    exit 1
+  fi
+  if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    if [[ "$IF_AVAILABLE" -eq 1 ]]; then
+      echo "tinyasr-native: x86_64-w64-mingw32-gcc not installed; skipping Windows build."
+      exit 0
+    fi
+    echo "x86_64-w64-mingw32-gcc is required for --windows-out (brew install mingw-w64)." >&2
+    exit 1
+  fi
+  mkdir -p "$WINDOWS_OUT"
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="x86_64-w64-mingw32-gcc" \
+    cargo build --release --manifest-path "$JNI_MANIFEST" --target x86_64-pc-windows-gnu
+  cp "$ROOT/third_party/tinyasr-jni/target/x86_64-pc-windows-gnu/release/opendictate_tinyasr_jni.dll" \
+    "$WINDOWS_OUT/opendictate_tinyasr_jni.dll"
+  cp "$ROOT/third_party/tinyasr/include/tinyasr.h" "$WINDOWS_OUT/"
+  cp "$ROOT/third_party/tinyasr/include/tinylid.h" "$WINDOWS_OUT/"
 fi
