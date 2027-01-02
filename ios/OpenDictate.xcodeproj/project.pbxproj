@@ -176,6 +176,7 @@
 				0D1C00000000000000000016 /* Sources */,
 				0D1C00000000000000000017 /* Frameworks */,
 				0D1C00000000000000000018 /* Resources */,
+				0D1C00000000000000000061 /* Compile DACH Lexicon (App) */,
 				0D1C00000000000000000060 /* Embed Optional TinyASR Runtime */,
 				0D1C00000000000000000015 /* Embed Foundation Extensions */,
 			);
@@ -274,6 +275,7 @@
 				0D1C00000000000000000044 /* Sources */,
 				0D1C00000000000000000045 /* Frameworks */,
 				0D1C00000000000000000046 /* Resources */,
+				0D1C00000000000000000062 /* Compile DACH Lexicon (Keyboard) */,
 			);
 			buildRules = (
 			);
@@ -402,6 +404,44 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "bash \"${SRCROOT}/../scripts/embed_tinyasr_ios_bundle.sh\"\n";
+		};
+		0D1C00000000000000000061 /* Compile DACH Lexicon (App) */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Compile DACH Lexicon (App)";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"${SRCROOT}/../scripts/compile_ios_oddict.sh\"\n";
+		};
+		0D1C00000000000000000062 /* Compile DACH Lexicon (Keyboard) */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Compile DACH Lexicon (Keyboard)";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"${SRCROOT}/../scripts/compile_ios_oddict.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -716,6 +756,7 @@
 				CODE_SIGN_ENTITLEMENTS = Config/Keyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/Keyboard-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = OpenDictate;
@@ -738,6 +779,7 @@
 				CODE_SIGN_ENTITLEMENTS = Config/Keyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/Keyboard-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = OpenDictate;

@@ -310,15 +310,20 @@ Die Aufnahme bleibt wie eine fehlgeschlagene gesichert, bis die Tastatur den
 Text bestätigt hat. Während die Tastatur schreibt, startet kein App-Diktat
 und kein „Nochmal senden“; startet ein App-Diktat, endet das warme Mikro.
 
-Grenzen: Am iPhone 15 bestand am 22. November ein Diktat in Notizen per
-UI-Test (Text direkt im Feld, 0,3 s nach „Fertig“, Tastatur 14 MB); weitere
-offene Punkte in [remaining-acceptance](../docs/remaining-acceptance.md#ios).
-Das Öffnen der App aus der Tastatur nutzt
-denselben Umweg über die `UIApplication` der Erweiterung wie Hex; ob Apple
-das bei der Prüfung annimmt, ist offen. Kein Wischtippen, nur Deutsch;
-Umschalten nur einmal, nach Satzende von selbst. Autokorrektur, Leertaste als
-Cursor, Löschtaste halten, Emojis und der Kurzbefehl „Mikro warm halten“ sind
-am 23. November am iPhone 15 per UI-Test bestanden; ob Kontaktnamen ankommen,
+Grenzen & Funktionsstand (Stand 1. Januar 2027): Am iPhone 15 läuft das lokale
+Diktat jetzt standardmäßig sofort offline über `OpenDictate-TinyASR-DACH v2`
+(31 MB, Apache 2.0, mit Live-Wortvorschau im Tastaturkopf während des Sprechens;
+`Parakeet` bleibt als 500-MB-Option wählbar). Die Tastatur nutzt dasselbe
+210.000-Wörter-DACH-Binärlexikon (`dach-v3.oddict` per `mmap`, `< 300 KB`
+Zusatz-Heap) wie Android — inklusive QWERTZ-Wischtippen (`SwipeDecoder`),
+Wortvorschlägen nach Leerzeichen, rückwirkender `t-1`-Wortkorrektur,
+Langdruck-Zahlen (`1–0`) und Umlauten/Sonderzeichen (`ä/ö/ü/ß/€`),
+Doppel-Leerzeichen für Punkt, Einhand-Modus (`Links`/`Rechts`), rein im RAM
+gehaltener Zwischenablage (max. 15 Einträge, 60 Min.), Emoji-/Sticker-/0-Log-GIF-Tafel
+und gemeinsamem „Eigenen Vokabular“ (`alt -> Neu` + Begriffe); weitere offene
+Punkte in [remaining-acceptance](../docs/remaining-acceptance.md#ios).
+Das Öffnen der App aus der Tastatur nutzt denselben Umweg über die
+`UIApplication` der Erweiterung wie Hex; ob Apple das bei der Prüfung annimmt,
 ist offen.
 
 ## Tastatur-Prototyp (September 2026, abgelöst)

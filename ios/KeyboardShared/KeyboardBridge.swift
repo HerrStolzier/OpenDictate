@@ -7,6 +7,51 @@ import Foundation
 // ios/Keyboard/THIRD_PARTY_NOTICES.md). Neither side ever puts audio here,
 // only the finished text for the keyboard to insert.
 
+/// One-handed thumb reach mode for the iOS keyboard (`off` = full width, `left` / `right` = docked).
+enum OneHandedMode: String, CaseIterable, Codable, Sendable {
+    case off
+    case left
+    case right
+}
+
+/// Parses `Eigenes Vokabular` entries (`OpenDictate, Zürich` and `alt -> Neu` rules) shared by
+/// both `TinyASR-DACH v2` dictation biasing and the keyboard (`ownWords` + `shortcuts`).
+enum KeyboardPersonalVocabulary {
+    struct Parsed: Equatable, Sendable {
+        var biasingWords: [String]
+        var ownWords: [String]
+        var shortcuts: [String: String]
+    }
+
+    static func parse(_ raw: String) -> Parsed {
+        var biasing: [String] = []
+        var own: [String] = []
+        var shortcuts: [String: String] = [:]
+        var seenBias: Set<String> = []
+
+        let segments = raw.split { $0 == "\n" || $0 == "," || $0 == ";" }
+        for seg in segments {
+            let line = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            let arrowRange = line.range(of: "->") ?? line.range(of: "=>")
+            if let arrowRange {
+                let lhs = line[..<arrowRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                let rhs = line[arrowRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !lhs.isEmpty, !rhs.isEmpty {
+                    shortcuts[lhs] = rhs
+                    shortcuts[lhs.lowercased()] = rhs
+                    if seenBias.insert(rhs).inserted { biasing.append(rhs) }
+                    if !rhs.contains(" ") { own.append(rhs) }
+                }
+            } else {
+                if seenBias.insert(line).inserted { biasing.append(line) }
+                if !line.contains(" ") { own.append(line) }
+            }
+        }
+        return Parsed(biasingWords: biasing, ownWords: own, shortcuts: shortcuts)
+    }
+}
+
 /// How long the app keeps the microphone open after the last dictation, so
 /// the keyboard can dictate without bringing the app to the front.
 enum WarmDuration: String, CaseIterable, Codable, Sendable {
@@ -163,12 +208,19 @@ struct KeyboardBridge: @unchecked Sendable {
     static let commandNotification = "app.opendictate.ios.keyboard.command"
     static let snapshotNotification = "app.opendictate.ios.keyboard.snapshot"
     static let insertedNotification = "app.opendictate.ios.keyboard.inserted"
+    static let settingsNotification = "app.opendictate.ios.keyboard.settings"
 
     private enum Key {
         static let command = "keyboard.command"
         static let snapshot = "keyboard.snapshot"
         static let insertedResultID = "keyboard.insertedResultID"
         static let warmDuration = "keyboard.warmDuration"
+        static let personalVocabulary = "keyboard.personalVocabulary"
+        static let oneHandedMode = "keyboard.oneHandedMode"
+        static let doubleSpacePeriod = "keyboard.doubleSpacePeriod"
+        static let swipeTyping = "keyboard.swipeTyping"
+        static let suppressedPairs = "typing.suppressedPairs"
+        static let dictationReplacements = "typing.dictationReplacements"
     }
 
     // `UserDefaults` is thread-safe; the type is not marked Sendable.
@@ -225,6 +277,44 @@ struct KeyboardBridge: @unchecked Sendable {
     var warmDuration: WarmDuration {
         get { defaults?.string(forKey: Key.warmDuration).flatMap(WarmDuration.init(rawValue:)) ?? .standard }
         nonmutating set { defaults?.set(newValue.rawValue, forKey: Key.warmDuration) }
+    }
+
+    var personalVocabulary: String {
+        get { defaults?.string(forKey: Key.personalVocabulary) ?? "" }
+        nonmutating set {
+            defaults?.set(newValue, forKey: Key.personalVocabulary)
+            Self.post(Self.settingsNotification)
+        }
+    }
+
+    var oneHandedMode: OneHandedMode {
+        get { defaults?.string(forKey: Key.oneHandedMode).flatMap(OneHandedMode.init(rawValue:)) ?? .off }
+        nonmutating set { defaults?.set(newValue.rawValue, forKey: Key.oneHandedMode) }
+    }
+
+    var doubleSpacePeriod: Bool {
+        get { defaults?.object(forKey: Key.doubleSpacePeriod) as? Bool ?? true }
+        nonmutating set { defaults?.set(newValue, forKey: Key.doubleSpacePeriod) }
+    }
+
+    var swipeTypingEnabled: Bool {
+        get { defaults?.object(forKey: Key.swipeTyping) as? Bool ?? true }
+        nonmutating set { defaults?.set(newValue, forKey: Key.swipeTyping) }
+    }
+
+    var suppressedPairsTSV: String {
+        get { defaults?.string(forKey: Key.suppressedPairs) ?? "" }
+        nonmutating set { defaults?.set(newValue, forKey: Key.suppressedPairs) }
+    }
+
+    var dictationReplacementsTSV: String {
+        get { defaults?.string(forKey: Key.dictationReplacements) ?? "" }
+        nonmutating set { defaults?.set(newValue, forKey: Key.dictationReplacements) }
+    }
+
+    func clearLearnedCorrectionsData() {
+        defaults?.removeObject(forKey: Key.suppressedPairs)
+        defaults?.removeObject(forKey: Key.dictationReplacements)
     }
 
     static func post(_ name: String) {

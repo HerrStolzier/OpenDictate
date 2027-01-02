@@ -13,10 +13,16 @@ struct SettingsView: View {
     @AppStorage(AppSettings.serverAddressKey) private var serverAddress = ""
     @AppStorage(AppSettings.transcriptionModelKey) private var transcriptionModel = ""
     @AppStorage(AppSettings.translationModelKey) private var translationModel = ""
+    @AppStorage(AppSettings.vocabularyPromptKey) private var vocabularyPrompt = KeyboardBridge().personalVocabulary
     @State private var warmDuration = KeyboardBridge().warmDuration
+    @State private var oneHandedMode = KeyboardBridge().oneHandedMode
+    @State private var swipeTyping = KeyboardBridge().swipeTypingEnabled
+    @State private var doubleSpacePeriod = KeyboardBridge().doubleSpacePeriod
     @State private var learnsTyping = KeyboardBridge().learnsTyping
     @State private var backsUpTyping = KeyboardBridge().backsUpTyping
     @State private var learnedTaps = KeyboardBridge().typingModel.tapCount
+    @State private var hasLearnedCorrections =
+        !KeyboardBridge().suppressedPairsTSV.isEmpty || !KeyboardBridge().dictationReplacementsTSV.isEmpty
     @State private var onlineGifSearch = KeyboardBridge().onlineGifSearchEnabled
     @State private var customStickerCount = KeyboardBridge().listCustomStickerFiles().count
     @State private var pickedStickerItem: PhotosPickerItem?
@@ -36,6 +42,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 recognitionSection
+                vocabularySection
                 keyboardSection
                 keySection
                 translationSection
@@ -370,6 +377,41 @@ struct SettingsView: View {
         }
     }
 
+    private var vocabularySection: some View {
+        Section {
+            TextField(
+                L10n.pick("Words and shortcuts", "Wörter und Kürzel"),
+                text: $vocabularyPrompt,
+                prompt: Text(verbatim: "OpenDictate, Zürich, sigi -> Siggi"),
+                axis: .vertical
+            )
+            .lineLimit(3...6)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .accessibilityIdentifier("personalVocabulary")
+            .onAppear {
+                let bridged = KeyboardBridge().personalVocabulary
+                if vocabularyPrompt.isEmpty, !bridged.isEmpty {
+                    vocabularyPrompt = bridged
+                } else if bridged != vocabularyPrompt {
+                    KeyboardBridge().personalVocabulary = vocabularyPrompt
+                }
+            }
+            .onChange(of: vocabularyPrompt) { _, updated in
+                KeyboardBridge().personalVocabulary = updated
+            }
+        } header: {
+            Text(L10n.pick("Personal vocabulary", "Eigenes Vokabular"))
+        } footer: {
+            Text(
+                L10n.pick(
+                    "Names, technical terms, and rules like old -> New, separated by commas or new lines. "
+                        + "Used right away for dictation and the keyboard.",
+                    "Namen, Fachbegriffe und Regeln wie alt -> Neu, getrennt durch Komma oder neue Zeile. "
+                        + "Gelten sofort beim Diktieren und auf der Tastatur."))
+        }
+    }
+
     private var keyboardSection: some View {
         Section {
             Picker(L10n.pick("Keep microphone warm", "Mikro warm halten"), selection: $warmDuration) {
@@ -380,19 +422,33 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("warmDuration")
             .onChange(of: warmDuration) { _, duration in KeyboardBridge().warmDuration = duration }
+            Picker(L10n.pick("One-handed keyboard", "Einhand-Modus"), selection: $oneHandedMode) {
+                Text(L10n.pick("Off", "Aus")).tag(OneHandedMode.off)
+                Text(L10n.pick("Left", "Links")).tag(OneHandedMode.left)
+                Text(L10n.pick("Right", "Rechts")).tag(OneHandedMode.right)
+            }
+            .accessibilityIdentifier("oneHandedMode")
+            .onChange(of: oneHandedMode) { _, mode in KeyboardBridge().oneHandedMode = mode }
+            Toggle(L10n.pick("Glide typing (swipe)", "Wischen zum Tippen"), isOn: $swipeTyping)
+                .accessibilityIdentifier("swipeTyping")
+                .onChange(of: swipeTyping) { _, on in KeyboardBridge().swipeTypingEnabled = on }
+            Toggle(L10n.pick("Double-space for period", "Doppel-Leerzeichen für Punkt"), isOn: $doubleSpacePeriod)
+                .accessibilityIdentifier("doubleSpacePeriod")
+                .onChange(of: doubleSpacePeriod) { _, on in KeyboardBridge().doubleSpacePeriod = on }
             Toggle(L10n.pick("Learn how I type", "Tippen lernen"), isOn: $learnsTyping)
                 .accessibilityIdentifier("learnsTyping")
                 .onChange(of: learnsTyping) { _, on in KeyboardBridge().learnsTyping = on }
             // Also while learning is off: what was learned may still be there.
-            if learnsTyping || learnedTaps > 0 {
+            if learnsTyping || learnedTaps > 0 || hasLearnedCorrections {
                 Toggle(L10n.pick("Include in backups", "Gelerntes im Backup sichern"), isOn: $backsUpTyping)
                     .accessibilityIdentifier("backsUpTyping")
                     .onChange(of: backsUpTyping) { _, on in KeyboardBridge().backsUpTyping = on }
             }
-            if learnedTaps > 0 {
+            if learnedTaps > 0 || hasLearnedCorrections {
                 Button(L10n.pick("Delete what was learned", "Gelerntes löschen"), role: .destructive) {
                     KeyboardBridge().forgetTyping()
                     learnedTaps = 0
+                    hasLearnedCorrections = false
                 }
             }
             Toggle(

@@ -531,7 +531,8 @@ final class DictationRunner {
         guard !text.isEmpty else { throw DictationFailure.nothingRecognized }
         text = SpokenNumbers.written(text)
         text = await DictationPostCheckEngine.shared.check(
-            text, vocabularyPrompt: AppSettings.string(AppSettings.vocabularyPromptKey))
+            text, vocabularyPrompt: AppSettings.effectiveVocabularyPrompt)
+        text = AppSettings.applyVocabularyAndLearnedReplacements(text)
         if let target = configuration.translationTarget {
             switch configuration.translationEngine {
             // TinyASR and Parakeet do not translate; `AppSettings.translationEngine` never picks them.

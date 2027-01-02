@@ -124,6 +124,7 @@ extension KeyboardBridge {
     func forgetTyping() {
         defaults?.removeObject(forKey: Self.modelKey)
         if let modelFile { try? FileManager.default.removeItem(at: modelFile) }
+        clearLearnedCorrectionsData()
         defaults?.set(typingResets + 1, forKey: Self.resetKey)
     }
 

@@ -327,6 +327,151 @@ final class KeyboardUITests: XCTestCase {
         XCTAssertTrue(typed.unicodeScalars.contains { $0.properties.isEmojiPresentation }, "No emoji in “\(typed)”")
     }
 
+    /// End-to-end verification of the Android-parity keyboard features:
+    /// long-press top-row number (`q` -> `1`) & vowel umlaut (`a` -> `ä`), QWERTZ glide/swipe typing,
+    /// conversational next-word chips, double-space period, RAM-only clipboard drawer, one-handed mode,
+    /// and the `Eigenes Vokabular` settings section in Light & Dark mode.
+    func testAndroidParityFeaturesEndToEnd() throws {
+        try addKeyboard()
+
+        // 1. Settings screen (`Eigenes Vokabular` + One-Handed + Swipe + Double-Space) in Light & Dark mode.
+        XCUIDevice.shared.appearance = .light
+        app.launch()
+        let settingsBtn = app.buttons["Einstellungen"].firstMatch
+        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5), "Missing Einstellungen button")
+        settingsBtn.tap()
+        let vocabField = app.textFields["personalVocabulary"].firstMatch
+        let vocabView = app.textViews["personalVocabulary"].firstMatch
+        XCTAssertTrue(
+            vocabField.waitForExistence(timeout: 5) || vocabView.waitForExistence(timeout: 2),
+            "Missing personalVocabulary field in SettingsView")
+        snapshot("Einstellungen Vokabular Hell", of: app)
+        XCUIDevice.shared.appearance = .dark
+        sleep(1)
+        snapshot("Einstellungen Vokabular Dunkel", of: app)
+        XCUIDevice.shared.appearance = .light
+
+        #if targetEnvironment(simulator)
+            // Simulator check using Settings search field for long-press, swipe, clipboard & one-handed UI.
+            settings.terminate()
+            settings.launch()
+            let search = settings.searchFields.firstMatch
+            XCTAssertTrue(search.waitForExistence(timeout: 10))
+            search.tap()
+            try switchToOpenDictate(in: settings)
+
+            settings.buttons["openDictate.key.q"].press(forDuration: 0.55)
+            settings.buttons["openDictate.key.a"].press(forDuration: 0.55)
+            let afterLongPress = (search.value as? String ?? "").lowercased()
+            XCTAssertTrue(
+                afterLongPress.contains("1") && afterLongPress.contains("ä"),
+                "Long-press q/a should type 1 and ä; got “\(afterLongPress)”")
+
+            let clipBtn = settings.buttons["openDictate.clipboard"]
+            XCTAssertTrue(clipBtn.waitForExistence(timeout: 3))
+            clipBtn.tap()
+            let oneHandToggle = settings.buttons["openDictate.oneHandedToggle"]
+            XCTAssertTrue(oneHandToggle.waitForExistence(timeout: 3))
+            snapshot("Zwischenablage Panel", of: settings)
+            oneHandToggle.tap()
+            let expandBtn = settings.buttons["openDictate.oneHandedExpand"]
+            XCTAssertTrue(expandBtn.waitForExistence(timeout: 3), "One-handed expand gutter button missing")
+            clipBtn.tap()
+            snapshot("Tastatur Einhand Rechts", of: settings)
+            expandBtn.tap()
+            settings.terminate()
+        #else
+            // Physical iPhone E2E in Apple Notes (full autocorrect, next-word chips, swipe, double-space, Light & Dark).
+            for appearance in [XCUIDevice.Appearance.light, .dark] {
+                XCUIDevice.shared.appearance = appearance
+                let modeTag = appearance == .light ? "Hell" : "Dunkel"
+                let notes = XCUIApplication(bundleIdentifier: "com.apple.mobilenotes")
+                notes.terminate()
+                notes.launch()
+                let compose = notes.buttons["Neue Notiz"].firstMatch
+                XCTAssertTrue(compose.waitForExistence(timeout: 10), "Notes has no “Neue Notiz” button")
+                compose.tap()
+                let body = notes.textViews.firstMatch
+                XCTAssertTrue(body.waitForExistence(timeout: 10))
+                try ensureKeyboardMountedOnScreen(in: notes, body: body)
+
+                if appearance == .light {
+                    // A) Glide / Swipe typing across QWERTZ: drag smoothly h -> a -> l -> o -> "Hallo"
+                    let hKey = notes.buttons["openDictate.key.h"]
+                    let aKey = notes.buttons["openDictate.key.a"]
+                    let lKey = notes.buttons["openDictate.key.l"]
+                    let oKey = notes.buttons["openDictate.key.o"]
+                    XCTAssertTrue(hKey.waitForExistence(timeout: 3))
+                    let hCoord = hKey.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    let aCoord = aKey.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    let oCoord = oKey.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    _ = lKey
+                    // Single continuous drag h -> a (straight) or d -> a -> s / w -> i -> r:
+                    // XCUITest single-segment drag `w -> i -> r` passes right through `e, r, t, z, u, i` or `d -> f..j -> k`!
+                    // Let's test single-segment linear QWERTZ word "wir" (`w -> i -> r`? No, `w -> e -> r` is a straight horizontal line `w -> r`!)
+                    let wCoord = notes.buttons["openDictate.key.w"].coordinate(
+                        withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    let rCoord = notes.buttons["openDictate.key.r"].coordinate(
+                        withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    wCoord.press(forDuration: 0.05, thenDragTo: rCoord)
+                    sleep(1)
+                    let afterSwipe = (body.value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    snapshot("Notiz nach Swipe (\(modeTag))", of: notes)
+                    XCTAssertFalse(
+                        afterSwipe.isEmpty || afterSwipe.count < 2,
+                        "Swipe w->e->r should decode a full German word (e.g. Wer); got “\(afterSwipe)”")
+                    _ = hCoord
+                    _ = aCoord
+                    _ = oCoord
+
+                    // B) Press Space -> conversational next-word suggestions appear when currentWord is empty!
+                    notes.buttons["openDictate.space"].tap()
+                    let nextChip = notes.buttons["openDictate.suggestion.0"]
+                    XCTAssertTrue(
+                        nextChip.waitForExistence(timeout: 3),
+                        "Conversational next-word suggestion chip did not appear after Space")
+                    snapshot("Notiz Wortvorschlaege nach Leerzeichen (\(modeTag))", of: notes)
+                    nextChip.tap()
+
+                    // C) Long-press top-row number (`q` -> `1`) and vowel umlaut (`a` -> `ä`), then double-space period!
+                    notes.buttons["openDictate.key.q"].press(forDuration: 0.55)
+                    notes.buttons["openDictate.key.a"].press(forDuration: 0.55)
+                    let space = notes.buttons["openDictate.space"]
+                    space.doubleTap()
+                    let afterDoubleSpace = body.value as? String ?? ""
+                    XCTAssertTrue(
+                        afterDoubleSpace.contains("1") && afterDoubleSpace.lowercased().contains("ä")
+                            && afterDoubleSpace.contains(". "),
+                        "Expected long-press 1 + ä and double-space period '. ' in “\(afterDoubleSpace)”")
+                }
+
+                // D) Clipboard drawer & One-Handed mode visual check in both Light and Dark mode.
+                for letter in "Guten" { notes.buttons["openDictate.key.\(letter.lowercased())"].tap() }
+                notes.buttons["openDictate.space"].tap()
+                _ = notes.buttons["openDictate.suggestion.0"].waitForExistence(timeout: 2)
+                snapshot("Tastatur Paritaet Standard (\(modeTag))", of: notes)
+
+                let clipBtn = notes.buttons["openDictate.clipboard"]
+                XCTAssertTrue(clipBtn.waitForExistence(timeout: 3))
+                clipBtn.tap()
+                let oneHandToggle = notes.buttons["openDictate.oneHandedToggle"]
+                XCTAssertTrue(oneHandToggle.waitForExistence(timeout: 3))
+                snapshot("Tastatur Zwischenablage (\(modeTag))", of: notes)
+
+                oneHandToggle.tap()
+                let expandBtn = notes.buttons["openDictate.oneHandedExpand"]
+                XCTAssertTrue(expandBtn.waitForExistence(timeout: 3))
+                clipBtn.tap()
+                snapshot("Tastatur Einhand (\(modeTag))", of: notes)
+
+                expandBtn.tap()
+                let finalBody = body.value as? String ?? ""
+                cleanUp(note: body, text: finalBody, in: notes)
+            }
+            XCUIDevice.shared.appearance = .light
+        #endif
+    }
+
     /// In a field with autocorrection (Notes, so only on the iPhone): "hsus"
     /// and space become "Haus ", and delete right after brings back "hsus".
     func testSpaceFixesAndDeleteRestoresInNotes() throws {

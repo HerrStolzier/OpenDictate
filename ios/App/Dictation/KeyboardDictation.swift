@@ -527,7 +527,8 @@ final class KeyboardDictation {
         guard !text.isEmpty else { throw DictationFailure.nothingRecognized }
         text = SpokenNumbers.written(text)
         text = await DictationPostCheckEngine.shared.check(
-            text, vocabularyPrompt: AppSettings.string(AppSettings.vocabularyPromptKey))
+            text, vocabularyPrompt: AppSettings.effectiveVocabularyPrompt)
+        text = AppSettings.applyVocabularyAndLearnedReplacements(text)
         let target = AppSettings.string(AppSettings.translationTargetKey)
         if !target.isEmpty, AppSettings.translationEngine == .onDevice {
             text = try await OnDeviceTranslator.translate(text, into: target)

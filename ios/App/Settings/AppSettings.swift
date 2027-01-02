@@ -45,11 +45,46 @@ enum AppSettings {
     /// A server on this iPhone takes no key either.
     static var needsAPIKey: Bool { !sendsNothing && !(endpoint?.isLoopback ?? false) }
 
+    static var effectiveVocabularyPrompt: String {
+        let local = string(vocabularyPromptKey)
+        if !local.isEmpty { return local }
+        return KeyboardBridge().personalVocabulary.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static var vocabularyWords: [String] {
-        string(vocabularyPromptKey)
-            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        KeyboardPersonalVocabulary.parse(effectiveVocabularyPrompt).biasingWords
+    }
+
+    /// Applies explicit `alt -> Neu` rules from `Eigenes Vokabular` plus 4-gate learned dictation
+    /// replacements stored in the App Group, preserving whole-word boundaries.
+    static func applyVocabularyAndLearnedReplacements(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let bridge = KeyboardBridge()
+        let parsed = KeyboardPersonalVocabulary.parse(effectiveVocabularyPrompt)
+        let store = LearnedCorrectionsStore()
+        if bridge.learnsTyping {
+            store.loadDictationReplacements(bridge.dictationReplacementsTSV)
+        }
+        var rules = store.learnedReplacementsSnapshot()
+        for (k, v) in parsed.shortcuts {
+            rules[k.lowercased()] = v
+        }
+        guard !rules.isEmpty else { return text }
+
+        var result = text
+        // Sort longest source phrase first so 2-word rules ("open dictate" -> "OpenDictate") run before 1-word rules.
+        let ordered = rules.sorted { $0.key.count > $1.key.count }
+        for (srcLower, replacement) in ordered where !srcLower.isEmpty {
+            let escaped = NSRegularExpression.escapedPattern(for: srcLower)
+            guard let regex = try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: [.caseInsensitive]) else {
+                continue
+            }
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(
+                in: result, options: [], range: range,
+                withTemplate: NSRegularExpression.escapedTemplate(for: replacement))
+        }
+        return result
     }
 
     /// On first launch with the bundled 31-MB TinyASR-DACH v2 model (unless a custom server is set),

@@ -24,3 +24,4 @@ third_party/tinyasr-jni/target/
 CLAUDE.local.md
 __pycache__/
 .e2e-android-artifacts/
+*.oddict

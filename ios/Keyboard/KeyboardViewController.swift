@@ -4,10 +4,10 @@ import UIKit
     import os
 #endif
 
-/// The OpenDictate keyboard: a plain QWERTZ layout for typing, which works
-/// without Full Access, and a dictation key. Dictation needs Full Access,
-/// because only then may the keyboard reach the app through the App Group.
-/// The app records and writes the text; the keyboard only inserts it.
+/// The OpenDictate iOS keyboard: German-first QWERTZ layout with 210k memory-mapped DACH lexicon,
+/// conversational next-word chips, QWERTZ swipe/glide typing, long-press number & umlaut popups,
+/// retroactive `t-1` word repair, double-space period, one-handed mode, RAM-only clipboard drawer,
+/// emoji/sticker/GIF media panel, and instant `TinyASR-DACH v2` live-streaming dictation.
 @MainActor
 final class KeyboardViewController: UIInputViewController {
     private enum Layout {
@@ -15,6 +15,7 @@ final class KeyboardViewController: UIInputViewController {
         case symbols
         case emoji
         case emojiSearch
+        case clipboard
     }
 
     private var activeMediaMode: EmojiPanel.Mode = .emoji
@@ -22,61 +23,71 @@ final class KeyboardViewController: UIInputViewController {
 
     private let bridge = KeyboardBridge()
     private let rows = KeyArea()
+    private let oneHandedExpandButton = UIButton(type: .system)
+    private var rowsLeadingConstraint: NSLayoutConstraint?
+    private var rowsTrailingConstraint: NSLayoutConstraint?
+    private var expandLeadingConstraint: NSLayoutConstraint?
+    private var expandTrailingConstraint: NSLayoutConstraint?
+
     private let statusLabel = UILabel()
+    private let clipboardButton = UIButton(type: .system)
     private let dictateButton = UIButton(configuration: .filled())
-    /// Suggestions for the word being typed, in place of the status while typing.
+    /// Suggestions / next-word chips for the word being typed, in place of the status while typing.
     private let strip = UIStackView()
-    /// A finished dictation for another field (or one iOS no longer names the
-    /// same): offered with one tap instead of put in by itself.
+    /// A finished dictation for another field: offered with one tap instead of auto-inserting.
     private let offerButton = UIButton(configuration: .gray())
     private var offer: (text: String, resultID: String?)?
     private let assistant = TypingAssistant()
     private var letterButtons: [(UIButton, String)] = []
+    private var hintLabels: [(UILabel, String)] = []
     private var layout = Layout.letters
     private var isShifted = true
+    private var oneHandedMode: OneHandedMode = .off
     private var poll: Timer?
-    /// The dictation this keyboard started, until its text is in.
     private var jobID: String?
-    /// The field the dictation was started in.
     private var startDocument: UUID?
-    /// iOS may still deliver notifications to a hidden keyboard.
     private var isShown = false
-    /// Between a tap and the app's answer the key shows what was asked for.
     private var pendingState: KeyboardSessionState?
     private var pendingSince: TimeInterval = 0
     private var stoppedAt: TimeInterval?
     private var note: (text: String, until: TimeInterval)?
     #if DEBUG
-        /// For the device test: stop-to-text time and memory, never the text.
         private var lastLatency: Int?
     #endif
 
-    /// The extension has no localizations of its own, so it follows the iPhone's language.
     private static let isGerman = Locale.preferredLanguages.first?.lowercased().hasPrefix("de") ?? true
-    private static func pick(_ english: String, _ german: String) -> String { isGerman ? german : english }
+    fileprivate static func pick(_ english: String, _ german: String) -> String { isGerman ? german : english }
+
+    fileprivate static let topRowNumberHints: [String: String] = [
+        "q": "1", "w": "2", "e": "3", "r": "4", "t": "5",
+        "z": "6", "u": "7", "i": "8", "o": "9", "p": "0"
+    ]
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        assistant.onFrequencyLoaded = { [weak self] in
+            guard let self, self.isShown else { return }
+            self.suggestedFor = nil
+            self.updateSuggestions()
+        }
         build()
         requestLexicon()
         Self.current = self
         if !Self.observing {
             Self.observing = true
             KeyboardBridge.observe(KeyboardBridge.snapshotNotification) { KeyboardViewController.current?.refresh() }
+            KeyboardBridge.observe(KeyboardBridge.settingsNotification) {
+                KeyboardViewController.current?.reloadSharedSettings()
+            }
         }
     }
 
-    /// iOS calls the completion handler off the main queue, but the SDK
-    /// declares it main-actor, so a Swift closure traps on the isolation check
-    /// (seen in the simulator). The block is handed over through Objective-C
-    /// and moves to the main queue itself.
     private func requestLexicon() {
         let selector = NSSelectorFromString("requestSupplementaryLexiconWithCompletion:")
         guard responds(to: selector) else { return }
         perform(selector, with: Self.lexiconHandler())
     }
 
-    /// Made outside the main actor, so the block carries no isolation check.
     private nonisolated static func lexiconHandler() -> @convention(block) @Sendable (UILexicon) -> Void {
         { lexicon in
             DispatchQueue.main.async {
@@ -85,22 +96,34 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// One observer per process; iOS may create a new controller for every showing.
     private static weak var current: KeyboardViewController?
     private static var observing = false
+
+    private func reloadSharedSettings() {
+        guard isViewLoaded else { return }
+        assistant.loadModel(hasFullAccess: hasFullAccess)
+        rows.model = assistant.model
+        rows.swipeEnabled = layout == .letters && (!hasFullAccess || bridge.swipeTypingEnabled)
+        applyOneHandedMode(hasFullAccess ? bridge.oneHandedMode : oneHandedMode)
+    }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         assistant.loadModel(hasFullAccess: hasFullAccess)
         rows.model = assistant.model
+        rows.swipeEnabled = layout == .letters && (!hasFullAccess || bridge.swipeTypingEnabled)
         rows.bubbleText = { [weak self] value in self?.shifted(value) ?? value }
+        if hasFullAccess {
+            oneHandedMode = bridge.oneHandedMode
+        }
+        applyOneHandedMode(oneHandedMode)
         updateShiftForContext()
+        suggestedFor = nil
+        updateSuggestions()
         refresh()
         startPolling()
     }
 
-    /// Reads the app's state four times a second, but only while something
-    /// runs or waits; the app's notifications wake it again.
     private func startPolling() {
         guard poll == nil else { return }
         poll = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -119,7 +142,7 @@ final class KeyboardViewController: UIInputViewController {
         assistant.saveModel()
         deleteRepeat?.invalidate()
         deleteRepeat = nil
-        rows.hideBubble()
+        rows.cancelActiveTouches()
         poll?.invalidate()
         poll = nil
         super.viewWillDisappear(animated)
@@ -128,6 +151,7 @@ final class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         updateShiftForContext()
+        suggestedFor = nil
         updateSuggestions()
     }
 
@@ -143,21 +167,46 @@ final class KeyboardViewController: UIInputViewController {
         rows.distribution = .fill
         rows.spacing = 8
         rows.translatesAutoresizingMaskIntoConstraints = false
-        // The key area reaches the keyboard's edges, so a tap in the margin
-        // still finds the key next to it; the keys keep their inset.
-        // iOS hands a keyboard no touches where its pixels are fully clear;
-        // a barely visible tint makes the gaps and margins touchable.
         rows.backgroundColor = UIColor.black.withAlphaComponent(0.002)
         rows.isLayoutMarginsRelativeArrangement = true
         rows.layoutMargins = UIEdgeInsets(top: 6, left: 3, bottom: 4, right: 3)
         view.addSubview(rows)
+
+        let leading = rows.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let trailing = rows.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        rowsLeadingConstraint = leading
+        rowsTrailingConstraint = trailing
         NSLayoutConstraint.activate([
-            rows.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            rows.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            leading,
+            trailing,
             rows.topAnchor.constraint(equalTo: view.topAnchor),
             rows.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
+
+        // Side-gutter expand button shown when One-Handed Mode is active (`left` or `right`).
+        oneHandedExpandButton.translatesAutoresizingMaskIntoConstraints = false
+        oneHandedExpandButton.accessibilityIdentifier = "openDictate.oneHandedExpand"
+        oneHandedExpandButton.accessibilityLabel = Self.pick("Full-width keyboard", "Volle Tastaturbreite")
+        oneHandedExpandButton.tintColor = .label
+        oneHandedExpandButton.backgroundColor = UIColor.systemGray4.withAlphaComponent(0.55)
+        oneHandedExpandButton.layer.cornerRadius = 10
+        oneHandedExpandButton.isHidden = true
+        oneHandedExpandButton.addAction(
+            UIAction { [weak self] _ in self?.setOneHandedMode(.off) }, for: .touchUpInside)
+        view.addSubview(oneHandedExpandButton)
+        let expLead = oneHandedExpandButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4)
+        let expTrail = oneHandedExpandButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4)
+        expandLeadingConstraint = expLead
+        expandTrailingConstraint = expTrail
+        NSLayoutConstraint.activate([
+            oneHandedExpandButton.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 14),
+            oneHandedExpandButton.widthAnchor.constraint(equalToConstant: 42),
+            oneHandedExpandButton.heightAnchor.constraint(equalToConstant: 88)
+        ])
+
         rows.onCharacter = { [weak self] value, tap in self?.typeCharacter(value, tap: tap) }
+        rows.onVariant = { [weak self] variant in self?.typeVariant(variant) }
+        rows.onSwipe = { [weak self] tracePoints in self?.handleSwipe(tracePoints) }
 
         statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = .secondaryLabel
@@ -166,22 +215,36 @@ final class KeyboardViewController: UIInputViewController {
         statusLabel.minimumScaleFactor = 0.7
         statusLabel.accessibilityIdentifier = "openDictate.status"
 
+        let clipSymbol = UIImage(
+            systemName: "doc.on.clipboard",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        clipboardButton.setImage(clipSymbol, for: .normal)
+        clipboardButton.tintColor = .label
+        clipboardButton.backgroundColor = .systemGray4
+        clipboardButton.layer.cornerRadius = 8
+        clipboardButton.accessibilityIdentifier = "openDictate.clipboard"
+        clipboardButton.accessibilityLabel = Self.pick("Clipboard", "Zwischenablage")
+        clipboardButton.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        clipboardButton.addAction(
+            UIAction { [weak self] _ in self?.toggleClipboardPanel() }, for: .touchUpInside)
+
         var configuration = UIButton.Configuration.filled()
         configuration.cornerStyle = .medium
         configuration.imagePadding = 4
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6)
         configuration.titleLineBreakMode = .byClipping
         configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var outgoing = incoming
-            outgoing.font = .systemFont(ofSize: 15, weight: .semibold)
+            outgoing.font = .systemFont(ofSize: 14, weight: .semibold)
             return outgoing
         }
         dictateButton.configuration = configuration
         dictateButton.accessibilityIdentifier = "openDictate.dictate"
         dictateButton.addAction(UIAction { [weak self] _ in self?.dictateTapped() }, for: .touchUpInside)
-        dictateButton.widthAnchor.constraint(equalToConstant: 128).isActive = true
+        dictateButton.widthAnchor.constraint(equalToConstant: 108).isActive = true
 
         strip.distribution = .fillEqually
-        strip.spacing = 1
+        strip.spacing = 2
         strip.isHidden = true
         strip.accessibilityIdentifier = "openDictate.suggestions"
         offerButton.isHidden = true
@@ -190,36 +253,102 @@ final class KeyboardViewController: UIInputViewController {
         offerButton.configuration?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
             incoming in
             var outgoing = incoming
-            outgoing.font = .systemFont(ofSize: 15, weight: .medium)
+            outgoing.font = .systemFont(ofSize: 14, weight: .medium)
             return outgoing
         }
         offerButton.addAction(UIAction { [weak self] _ in self?.insertOffer() }, for: .touchUpInside)
-        let top = UIStackView(arrangedSubviews: [statusLabel, strip, offerButton, dictateButton])
-        top.spacing = 8
+        let top = UIStackView(arrangedSubviews: [statusLabel, strip, offerButton, clipboardButton, dictateButton])
+        top.spacing = 6
         top.isLayoutMarginsRelativeArrangement = true
-        top.layoutMargins = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 3)
+        top.layoutMargins = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 3)
         rows.addArrangedSubview(top)
         topRow = top
         rows.topRow = top
         rebuildKeys()
     }
 
+    private func setOneHandedMode(_ mode: OneHandedMode) {
+        oneHandedMode = mode
+        if hasFullAccess {
+            bridge.oneHandedMode = mode
+        }
+        applyOneHandedMode(mode)
+    }
+
+    private func cycleOneHandedMode() {
+        let next: OneHandedMode =
+            switch oneHandedMode {
+            case .off: .right
+            case .right: .left
+            case .left: .off
+            }
+        setOneHandedMode(next)
+    }
+
+    private func applyOneHandedMode(_ mode: OneHandedMode) {
+        let gutter: CGFloat = 50
+        expandLeadingConstraint?.isActive = false
+        expandTrailingConstraint?.isActive = false
+        switch mode {
+        case .off:
+            rowsLeadingConstraint?.constant = 0
+            rowsTrailingConstraint?.constant = 0
+            oneHandedExpandButton.isHidden = true
+        case .left:
+            rowsLeadingConstraint?.constant = 0
+            rowsTrailingConstraint?.constant = -gutter
+            expandTrailingConstraint?.isActive = true
+            oneHandedExpandButton.setImage(
+                UIImage(
+                    systemName: "arrow.right.to.line",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)),
+                for: .normal)
+            oneHandedExpandButton.isHidden = false
+        case .right:
+            rowsLeadingConstraint?.constant = gutter
+            rowsTrailingConstraint?.constant = 0
+            expandLeadingConstraint?.isActive = true
+            oneHandedExpandButton.setImage(
+                UIImage(
+                    systemName: "arrow.left.to.line",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)),
+                for: .normal)
+            oneHandedExpandButton.isHidden = false
+        }
+    }
+
+    private func toggleClipboardPanel() {
+        layout = (layout == .clipboard) ? .letters : .clipboard
+        rebuildKeys()
+    }
+
     private weak var topRow: UIView?
 
     private func rebuildKeys() {
+        rows.cancelActiveTouches()
         while rows.arrangedSubviews.count > 1 {
             let row = rows.arrangedSubviews[1]
             rows.removeArrangedSubview(row)
             row.removeFromSuperview()
         }
         letterButtons = []
+        hintLabels = []
         rows.characterKeys = [:]
+        rows.letterRowViews = []
         rows.allKeys = []
+        rows.swipeEnabled = layout == .letters && (!hasFullAccess || bridge.swipeTypingEnabled)
+        clipboardButton.backgroundColor = layout == .clipboard ? .systemGreen : .systemGray4
+        clipboardButton.tintColor = layout == .clipboard ? .white : .label
+
         switch layout {
         case .letters:
-            addRow(row("qwertzuiopü"))
-            addRow(row("asdfghjklöä"))
-            addRow(row("yxcvbnmß", leading: shiftKey(), delete: true))
+            let r0 = row("qwertzuiopü", showNumberHints: true)
+            let r1 = row("asdfghjklöä")
+            let r2 = row("yxcvbnmß", leading: shiftKey(), delete: true)
+            rows.letterRowViews = [r0, r1, r2]
+            addRow(r0)
+            addRow(r1)
+            addRow(r2)
         case .symbols:
             addRow(row("1234567890"))
             addRow(row("-/:;()€&@\""))
@@ -240,19 +369,63 @@ final class KeyboardViewController: UIInputViewController {
                 self.layout = .emojiSearch
                 self.rebuildKeys()
             }
-            // As tall as the three key rows it replaces.
             addRow(panel, rows: 3)
         case .emojiSearch:
             addRow(buildMediaSearchHeaderRow())
-            addRow(row("qwertzuiopü"))
-            addRow(row("asdfghjklöä"))
-            addRow(row("yxcvbnmß", delete: true))
+            let r0 = row("qwertzuiopü")
+            let r1 = row("asdfghjklöä")
+            let r2 = row("yxcvbnmß", delete: true)
+            addRow(r0)
+            addRow(r1)
+            addRow(r2)
+        case .clipboard:
+            let panel = ClipboardPanel(
+                hasFullAccess: hasFullAccess,
+                oneHandedMode: oneHandedMode
+            )
+            panel.onInsertClip = { [weak self] clip in
+                guard let self else { return }
+                self.assistant.typedOther()
+                self.textDocumentProxy.insertText(clip)
+                self.afterInput()
+            }
+            panel.onPasteFromSystem = { [weak self] in
+                self?.pasteFromSystemClipboard()
+            }
+            panel.onCycleOneHanded = { [weak self] in
+                guard let self else { return .off }
+                self.cycleOneHandedMode()
+                return self.oneHandedMode
+            }
+            panel.onStatusNote = { [weak self] msg in self?.show(msg) }
+            addRow(panel, rows: 3)
         }
         addRow(bottomRow())
         updateLetterTitles()
     }
 
-    /// Every key row as tall as the top row, so the layout keeps its height.
+    private func pasteFromSystemClipboard() {
+        guard hasFullAccess else {
+            show(Self.pick("System paste needs Full Access", "System-Zwischenablage braucht „Vollen Zugriff“"))
+            return
+        }
+        guard let text = UIPasteboard.general.string,
+            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            show(Self.pick("Clipboard is empty", "Zwischenablage ist leer"))
+            return
+        }
+        if !TypingAssistant.isSensitive(textDocumentProxy) {
+            LocalClipboardStore.shared.record(text)
+        }
+        assistant.typedOther()
+        textDocumentProxy.insertText(text)
+        afterInput()
+        if layout == .clipboard {
+            rebuildKeys()
+        }
+    }
+
     private func addRow(_ row: UIView, rows count: CGFloat = 1) {
         rows.addArrangedSubview(row)
         guard let topRow else { return }
@@ -262,15 +435,34 @@ final class KeyboardViewController: UIInputViewController {
         .isActive = true
     }
 
-    private func row(_ characters: String, leading: UIButton? = nil, delete: Bool = false) -> UIStackView {
+    private func row(
+        _ characters: String,
+        leading: UIButton? = nil,
+        delete: Bool = false,
+        showNumberHints: Bool = false
+    ) -> UIStackView {
         let letters = UIStackView()
         letters.spacing = 5
         letters.distribution = .fillEqually
         for character in characters {
             let value = String(character)
-            // Touches go to the key area (rollover, bubble); this action is VoiceOver's.
             let button = key(value, identifier: "openDictate.key.\(value)") { [weak self] in
                 self?.typeCharacter(value, tap: nil)
+            }
+            if showNumberHints, let hint = Self.topRowNumberHints[value] {
+                let lbl = UILabel()
+                lbl.text = hint
+                lbl.font = .systemFont(ofSize: 9.5, weight: .semibold)
+                lbl.textColor = .secondaryLabel
+                lbl.translatesAutoresizingMaskIntoConstraints = false
+                lbl.isUserInteractionEnabled = false
+                lbl.isAccessibilityElement = false
+                button.addSubview(lbl)
+                NSLayoutConstraint.activate([
+                    lbl.topAnchor.constraint(equalTo: button.topAnchor, constant: 2.5),
+                    lbl.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -3.5)
+                ])
+                hintLabels.append((lbl, hint))
             }
             rows.characterKeys[value] = button
             letterButtons.append((button, value))
@@ -295,7 +487,6 @@ final class KeyboardViewController: UIInputViewController {
         }
         delete.accessibilityLabel = Self.pick("Delete", "Löschen")
         delete.widthAnchor.constraint(equalToConstant: 42).isActive = true
-        // Held: deletes on, a character every tenth of a second, as on Apple's keyboard.
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
         hold.minimumPressDuration = 0.4
         delete.addGestureRecognizer(hold)
@@ -333,6 +524,7 @@ final class KeyboardViewController: UIInputViewController {
         lastShiftTap = 0
         assistant.deleteBackward(textDocumentProxy)
         updateShiftForContext()
+        suggestedFor = nil
         updateSuggestions()
     }
 
@@ -345,21 +537,17 @@ final class KeyboardViewController: UIInputViewController {
         return shift
     }
 
-    /// Caps lock: shift twice in quick succession, as on Apple's keyboard.
     private var capsLocked = false
     private weak var shiftButton: UIButton?
     private var lastShiftTap: TimeInterval = 0
     private static let capsLockInterval: TimeInterval = 0.35
 
-    /// A single tap acts at once; only a second quick one locks.
     private func shiftTapped() {
         let time = now
         if capsLocked {
             capsLocked = false
             isShifted = false
         } else if time - lastShiftTap < Self.capsLockInterval {
-            // The second of two quick taps locks, whatever the first did: at a
-            // sentence start the first one turned the automatic capital off.
             capsLocked = true
             isShifted = true
         } else {
@@ -397,7 +585,6 @@ final class KeyboardViewController: UIInputViewController {
             emojiKey.widthAnchor.constraint(equalToConstant: 40).isActive = true
             bottom.addArrangedSubview(emojiKey)
         }
-        // The Home-button-less iPhones show their own globe below the keyboard.
         if needsInputModeSwitchKey {
             let globe = key("🌐", identifier: "openDictate.nextKeyboard", system: true) {}
             globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
@@ -406,7 +593,9 @@ final class KeyboardViewController: UIInputViewController {
             bottom.addArrangedSubview(globe)
         }
         if layout == .letters { bottom.addArrangedSubview(periodKey()) }
-        let space = key(Self.pick("space", "Leerzeichen"), identifier: "openDictate.space") { [weak self] in
+        let space = key(
+            Self.pick("space", "Leerzeichen"), identifier: "openDictate.space", fontSize: 16
+        ) { [weak self] in
             guard let self else { return }
             if layout == .emojiSearch {
                 mediaSearchQuery.append(" ")
@@ -417,12 +606,11 @@ final class KeyboardViewController: UIInputViewController {
             afterInput()
         }
         space.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        // Hold and slide: the cursor moves a character per step, as on Apple's keyboard.
         let slide = UILongPressGestureRecognizer(target: self, action: #selector(spaceSlid(_:)))
         slide.minimumPressDuration = 0.3
         space.addGestureRecognizer(slide)
         bottom.addArrangedSubview(space)
-        if layout == .emoji { bottom.addArrangedSubview(deleteKey()) }
+        if layout == .emoji || layout == .clipboard { bottom.addArrangedSubview(deleteKey()) }
         let enterTitle = (layout == .emojiSearch) ? "🔍" : "↵"
         let enter = key(enterTitle, identifier: "openDictate.return", system: true) { [weak self] in
             guard let self else { return }
@@ -434,12 +622,11 @@ final class KeyboardViewController: UIInputViewController {
             insert("\n")
         }
         enter.accessibilityLabel = Self.pick("Return", "Zeilenumbruch")
-        enter.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        enter.widthAnchor.constraint(equalToConstant: 80).isActive = true
         bottom.addArrangedSubview(enter)
         return bottom
     }
 
-    /// Left of the space bar; a tap types a period, holding it a comma.
     private func periodKey() -> UIButton {
         let period = key(".", identifier: "openDictate.key.period") {}
         period.accessibilityHint = Self.pick("Hold for a comma", "Halten für ein Komma")
@@ -449,24 +636,20 @@ final class KeyboardViewController: UIInputViewController {
         hold.delaysTouchesEnded = false
         let tap = UITapGestureRecognizer(target: self, action: #selector(periodTapped))
         tap.delaysTouchesEnded = false
-        // A hold types only the comma, never the period as well.
         tap.require(toFail: hold)
         period.addGestureRecognizer(hold)
         period.addGestureRecognizer(tap)
-        // The bubble shows the period while the key is down and the comma once it is held.
         period.addTarget(self, action: #selector(periodDown(_:)), for: .touchDown)
         period.addTarget(self, action: #selector(periodUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
         periodHold = hold
         return period
     }
 
-    /// The period key's hold, so cancelling its touch for the hold keeps the comma bubble.
     private weak var periodHold: UILongPressGestureRecognizer?
 
     @objc private func periodDown(_ period: UIButton) { rows.showBubble(".", over: period) }
 
     @objc private func periodUp() {
-        // A recognised hold cancels the button's touch; the comma bubble stays until the hold ends.
         if let periodHold, [.began, .changed].contains(periodHold.state) { return }
         rows.hideBubble()
     }
@@ -476,9 +659,7 @@ final class KeyboardViewController: UIInputViewController {
         type(".")
     }
 
-    /// Where the last cursor step was taken, along the space bar.
     private var slideAnchor: CGFloat?
-    /// Whether this hold moved the cursor; a hold that did not is a space.
     private var slid = false
     private static let slideStep: CGFloat = 9
 
@@ -502,7 +683,6 @@ final class KeyboardViewController: UIInputViewController {
             }
             slideAnchor = anchor
         case .ended where !slid:
-            // Held without sliding: still a space, as a slow tap is.
             slideAnchor = nil
             assistant.space(textDocumentProxy)
             afterInput()
@@ -525,30 +705,34 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func key(_ title: String, identifier: String, system: Bool = false, action: @escaping () -> Void)
-        -> UIButton
-    {
+    private func key(
+        _ title: String,
+        identifier: String,
+        system: Bool = false,
+        fontSize: CGFloat? = nil,
+        action: @escaping () -> Void
+    ) -> UIButton {
         var configuration = UIButton.Configuration.filled()
         configuration.title = title
         configuration.cornerStyle = .medium
         configuration.baseBackgroundColor = system ? .systemGray3 : Self.letterKeyColor
         configuration.baseForegroundColor = .label
         configuration.contentInsets = .zero
+        configuration.titleLineBreakMode = .byTruncatingTail
+        let size = fontSize ?? (system ? 16 : 22)
         configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var outgoing = incoming
-            outgoing.font = .systemFont(ofSize: system ? 16 : 22)
+            outgoing.font = .systemFont(ofSize: size)
             return outgoing
         }
         let button = UIButton(configuration: configuration)
         button.accessibilityIdentifier = identifier
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-        // Rollover with system keys too: a letter still held is typed before the space.
         button.addAction(UIAction { [weak self] _ in self?.rows.commitHeld() }, for: .touchDown)
         rows.allKeys.append(button)
         return button
     }
 
-    /// A character key's tap; `tap` is where it landed, for Tippen lernen.
     private func typeCharacter(_ value: String, tap: (x: Double, y: Double)?) {
         if layout == .letters, let tap {
             assistant.tapped(key: value, x: tap.x, y: tap.y)
@@ -556,8 +740,30 @@ final class KeyboardViewController: UIInputViewController {
         type(value)
     }
 
-    /// White on light, light gray on dark, like the system keyboard.
-    private static let letterKeyColor = UIColor { traits in
+    private func typeVariant(_ variant: String) {
+        assistant.typedOther()
+        if variant.count == 1, let ch = variant.first, ch.isLetter {
+            type(variant)
+        } else {
+            insert(variant)
+        }
+    }
+
+    private func handleSwipe(_ points: [SwipeDecoder.TracePoint]) {
+        guard layout == .letters else { return }
+        if assistant.commitSwipe(points: points, isShifted: isShifted, in: textDocumentProxy) {
+            if isShifted, !capsLocked {
+                isShifted = false
+                updateLetterTitles()
+            }
+            lastShiftTap = 0
+            updateShiftForContext()
+            suggestedFor = nil
+            renderCurrentSuggestions(assistant.current)
+        }
+    }
+
+    fileprivate static let letterKeyColor = UIColor { traits in
         traits.userInterfaceStyle == .dark ? UIColor(white: 0.42, alpha: 1) : .white
     }
 
@@ -571,8 +777,6 @@ final class KeyboardViewController: UIInputViewController {
         if isShifted, !capsLocked, layout == .letters {
             isShifted = false
             updateLetterTitles()
-            // A mark after a suggestion brought its space ("Haus. "): the text
-            // decides, so a sentence starts; "d." without one stays small.
             if textDocumentProxy.documentContextBeforeInput?.hasSuffix(" ") == true { updateShiftForContext() }
         }
     }
@@ -580,6 +784,15 @@ final class KeyboardViewController: UIInputViewController {
     private func insert(_ text: String) {
         if !assistant.attach(text, in: textDocumentProxy) { textDocumentProxy.insertText(text) }
         afterInput()
+    }
+
+    private func insertDictatedText(_ text: String) {
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        if !TypingAssistant.isSensitive(textDocumentProxy) {
+            LocalClipboardStore.shared.record(text)
+        }
+        insert(text)
+        assistant.recordDictatedInsertion(prefixBefore: before, dictatedText: text, in: textDocumentProxy)
     }
 
     private func buildMediaSearchHeaderRow() -> UIView {
@@ -613,7 +826,8 @@ final class KeyboardViewController: UIInputViewController {
         let sticky = EmojiStickyVariants.load()
         let hits =
             mediaSearchQuery.isEmpty
-            ? (EmojiRecents.load().isEmpty ? ["😀", "😂", "❤️", "👍", "🔥", "🙏", "🍻", "☕️", "🙄", "🥳"] : EmojiRecents.load())
+            ? (EmojiRecents.load().isEmpty
+                ? ["😀", "😂", "❤️", "👍", "🔥", "🙏", "🍻", "☕️", "🙄", "🥳"] : EmojiRecents.load())
             : EmojiCatalog.search(mediaSearchQuery, limit: 20).map { sticky[$0] ?? $0 }
         for emoji in hits.prefix(18) {
             let b = UIButton(type: .system)
@@ -640,20 +854,16 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func afterInput() {
-        // Two taps on shift lock capitals only when nothing came between them.
         lastShiftTap = 0
         updateShiftForContext()
         scheduleSuggestions()
     }
 
-    // MARK: Suggestions
+    // MARK: Suggestions, Next-Word Chips & Post-Dictation Learn Chip
 
     private var suggestionsScheduled = false
-    /// The text the strip was last built for; unchanged text keeps the strip.
     private var suggestedFor: String?
 
-    /// The letter shows first; the strip follows once the key's work is done,
-    /// once for several quick keys.
     private func scheduleSuggestions() {
         guard !suggestionsScheduled else { return }
         suggestionsScheduled = true
@@ -669,36 +879,82 @@ final class KeyboardViewController: UIInputViewController {
         guard context != suggestedFor else { return }
         suggestedFor = context
         let suggestions = assistant.refresh(textDocumentProxy)
-        for view in strip.arrangedSubviews {
-            strip.removeArrangedSubview(view)
-            view.removeFromSuperview()
+        renderCurrentSuggestions(suggestions)
+    }
+
+    private func renderCurrentSuggestions(_ suggestions: Suggestions) {
+        for sub in strip.arrangedSubviews {
+            strip.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
         }
+
+        // Priority 1: 4-Gate post-dictation confirmation chip ("Merken: <Wort>?").
+        if let learnChip = assistant.pendingDictationLearnChip {
+            var cfg = UIButton.Configuration.filled()
+            cfg.title = Self.pick("Remember: \(learnChip.userRight)?", "Merken: \(learnChip.userRight)?")
+            cfg.baseBackgroundColor = .systemGreen.withAlphaComponent(0.22)
+            cfg.baseForegroundColor = .label
+            cfg.cornerStyle = .medium
+            cfg.titleLineBreakMode = .byTruncatingTail
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var outgoing = incoming
+                outgoing.font = .systemFont(ofSize: 13.5, weight: .semibold)
+                return outgoing
+            }
+            let btn = UIButton(configuration: cfg)
+            btn.accessibilityIdentifier = "openDictate.learnChip"
+            btn.addAction(
+                UIAction { [weak self] _ in
+                    guard let self else { return }
+                    self.assistant.confirmPendingDictationLearn()
+                    self.show(Self.pick("Saved \(learnChip.userRight)", "„\(learnChip.userRight)“ gemerkt"))
+                    self.suggestedFor = nil
+                    self.updateSuggestions()
+                }, for: .touchUpInside)
+            strip.addArrangedSubview(btn)
+            renderTop()
+            return
+        }
+
         guard !suggestions.typed.isEmpty else {
             renderTop()
             return
         }
-        // As on Apple's keyboard, quotes mark the typed word only when space would replace it.
-        let typedTitle = suggestions.replacesOnSpace ? "„\(suggestions.typed)“" : suggestions.typed
-        var slots: [(String, String, Bool)] = [(typedTitle, suggestions.typed, false)]
-        if let best = suggestions.best { slots.append((best, best, suggestions.replacesOnSpace)) }
-        if let second = suggestions.second { slots.append((second, second, false)) }
+
+        let slots: [(title: String, word: String, highlighted: Bool)]
+        if suggestions.isNextWordPrediction {
+            var nextSlots: [(String, String, Bool)] = [(suggestions.typed, suggestions.typed, false)]
+            if let best = suggestions.best { nextSlots.append((best, best, false)) }
+            if let second = suggestions.second { nextSlots.append((second, second, false)) }
+            slots = nextSlots
+        } else {
+            let typedTitle = suggestions.replacesOnSpace ? "„\(suggestions.typed)“" : suggestions.typed
+            var wordSlots: [(String, String, Bool)] = [(typedTitle, suggestions.typed, false)]
+            if let best = suggestions.best { wordSlots.append((best, best, suggestions.replacesOnSpace)) }
+            if let second = suggestions.second { wordSlots.append((second, second, false)) }
+            slots = wordSlots
+        }
+
         for (index, slot) in slots.enumerated() {
             var configuration = UIButton.Configuration.plain()
-            configuration.title = slot.0
+            configuration.title = slot.title
             configuration.baseForegroundColor = .label
             configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 2, bottom: 0, trailing: 2)
             configuration.titleLineBreakMode = .byTruncatingTail
-            configuration.background.backgroundColor = slot.2 ? Self.letterKeyColor : .clear
+            configuration.background.backgroundColor =
+                slot.highlighted
+                ? Self.letterKeyColor
+                : (suggestions.isNextWordPrediction ? UIColor.systemGray5.withAlphaComponent(0.55) : .clear)
             configuration.background.cornerRadius = 6
-            let bold = slot.2
+            let bold = slot.highlighted
             configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                 var outgoing = incoming
-                outgoing.font = .systemFont(ofSize: 16, weight: bold ? .semibold : .regular)
+                outgoing.font = .systemFont(ofSize: 15, weight: bold ? .semibold : .regular)
                 return outgoing
             }
             let button = UIButton(configuration: configuration)
             button.accessibilityIdentifier = "openDictate.suggestion.\(index)"
-            let word = slot.1
+            let word = slot.word
             button.addAction(
                 UIAction { [weak self] _ in
                     guard let self else { return }
@@ -710,15 +966,13 @@ final class KeyboardViewController: UIInputViewController {
         renderTop()
     }
 
-    /// While a word is typed the strip shows instead of the status, unless the
-    /// status has something to say about a dictation.
     private func renderTop() {
         let dictating = shownState == .recording || shownState == .writing
         let showsOffer = offer != nil && !dictating
-        let showsStrip = !showsOffer && !assistant.current.typed.isEmpty && note == nil && !dictating
+        let hasStripItems = !assistant.current.typed.isEmpty || assistant.pendingDictationLearnChip != nil
+        let showsStrip = !showsOffer && hasStripItems && note == nil && !dictating
         if let offer, offerButton.accessibilityValue != offer.text {
-            // One line: what tapping does, then the start of the text.
-            let start = offer.text.count > 36 ? offer.text.prefix(36) + "…" : offer.text
+            let start = offer.text.count > 32 ? offer.text.prefix(32) + "…" : offer.text
             offerButton.configuration?.title = "⤵︎ " + start
             offerButton.accessibilityLabel = Self.pick("Insert dictation", "Diktat einsetzen")
             offerButton.accessibilityValue = offer.text
@@ -731,7 +985,7 @@ final class KeyboardViewController: UIInputViewController {
     private func insertOffer() {
         guard let offer else { return }
         self.offer = nil
-        insert(offer.text)
+        insertDictatedText(offer.text)
         bridge.insertedResultID = offer.resultID
         jobID = nil
         renderTop()
@@ -740,7 +994,6 @@ final class KeyboardViewController: UIInputViewController {
     private func updateShiftForContext() {
         let before = textDocumentProxy.documentContextBeforeInput ?? ""
         let trimmed = before.trimmingCharacters(in: .whitespaces)
-        // A new line starts a sentence too.
         let shift =
             trimmed.isEmpty || trimmed.hasSuffix("\n") || trimmed.hasSuffix(".") || trimmed.hasSuffix("?")
             || trimmed.hasSuffix("!")
@@ -758,7 +1011,6 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// "ß" has no single capital on a German keyboard.
     private func shifted(_ value: String) -> String {
         isShifted && layout == .letters && value != "ß" ? value.uppercased() : value
     }
@@ -767,8 +1019,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private var now: TimeInterval { Date().timeIntervalSince1970 }
 
-    /// The field's identifier. The SDK declares it non-optional, but a hidden
-    /// keyboard's proxy returns nil, and bridging that crashed the keyboard.
     private var documentID: UUID? {
         let proxy = textDocumentProxy as AnyObject
         let getter = NSSelectorFromString("documentIdentifier")
@@ -783,7 +1033,6 @@ final class KeyboardViewController: UIInputViewController {
         }
         switch displayedState() {
         case .off:
-            // Starts the warm session in the app; back with a swipe.
             if !ContainingAppOpener.open(KeyboardLink.startSession, from: self) {
                 show(Self.pick("Open OpenDictate to start", "Öffne OpenDictate zum Starten"))
             }
@@ -796,8 +1045,6 @@ final class KeyboardViewController: UIInputViewController {
             expect(.recording)
         case .recording:
             guard let jobID else { return }
-            // An external recording (Back Tap / App) had no bound field yet;
-            // tapping "Fertig" right on this keyboard inserts into this field.
             if startDocument == nil { startDocument = documentID }
             stoppedAt = now
             bridge.send(KeyboardCommand(kind: .stop, jobID: jobID))
@@ -822,7 +1069,6 @@ final class KeyboardViewController: UIInputViewController {
         guard hasFullAccess else { return .off }
         let actual = bridge.snapshot().effectiveState(at: now)
         if let pendingState {
-            // The app answers within a heartbeat; after that its state counts.
             if actual == pendingState || now - pendingSince > 1.5 {
                 self.pendingState = nil
             } else {
@@ -835,24 +1081,19 @@ final class KeyboardViewController: UIInputViewController {
     private func refresh() {
         let snapshot = hasFullAccess ? bridge.snapshot() : .off
         let time = now
-        // A keyboard shown anew (iOS may create one per showing), or one still
-        // holding an earlier job, takes over a running dictation, so its key
-        // can stop it and its text arrives.
         if let running = snapshot.jobID, running != jobID,
             [.recording, .writing].contains(snapshot.effectiveState(at: time))
         {
             jobID = running
             startDocument = snapshot.document.flatMap(UUID.init(uuidString:))
         }
-        // Only into the field it was started in; anywhere else, or where iOS
-        // names the field anew, it waits for a tap, and the recording stays kept.
         let insertedID = bridge.insertedResultID
         let sameField = KeyboardSnapshot.isSameField(started: startDocument, current: documentID)
         let text = snapshot.deliverableText(forJob: jobID, insertedResultID: insertedID, at: time)
         if let text {
             if isShown, sameField {
                 self.offer = nil
-                insert(text)
+                insertDictatedText(text)
                 bridge.insertedResultID = snapshot.resultID
                 jobID = nil
                 #if DEBUG
@@ -886,10 +1127,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// The dictation state last shown, so typing never hides "Listening".
     private var shownState = KeyboardSessionState.off
-
-    /// What the key and status showed last; the same again draws nothing.
     private var rendered: (state: KeyboardSessionState, status: String?)?
 
     private func render(_ state: KeyboardSessionState, snapshot: KeyboardSnapshot) {
@@ -925,7 +1163,9 @@ final class KeyboardViewController: UIInputViewController {
             configuration.baseForegroundColor = .label
         }
         configuration.title = title
-        configuration.image = UIImage(systemName: symbol)
+        configuration.image = UIImage(
+            systemName: symbol,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
         dictateButton.configuration = configuration
         dictateButton.isEnabled = state != .writing
 
@@ -939,13 +1179,13 @@ final class KeyboardViewController: UIInputViewController {
             return Self.pick("Dictation needs Full Access", "Diktat braucht „Vollen Zugriff“")
         }
         switch state {
-        case .off: return Self.pick("Microphone off · tap to start", "Mikro aus · tippen zum Starten")
+        case .off: return Self.pick("Mic off · tap to start", "Mikro aus · tippen zum Starten")
         case .ready:
             let minutes = max(1, Int(((snapshot.warmUntil - now) / 60).rounded(.up)))
-            return Self.pick("Microphone warm · \(minutes) min", "Mikro warm · noch \(minutes) min")
+            return Self.pick("Mic warm · \(minutes) min", "Mikro warm · noch \(minutes) min")
         case .recording:
             if let preview = snapshot.previewText, !preview.isEmpty, snapshot.jobID == jobID {
-                let clipped = preview.count > 44 ? "…" + String(preview.suffix(43)) : preview
+                let clipped = preview.count > 40 ? "…" + String(preview.suffix(39)) : preview
                 return "🎙 \(clipped)"
             }
             return Self.pick("Listening …", "Hört zu …")
@@ -971,52 +1211,99 @@ final class KeyboardViewController: UIInputViewController {
     #endif
 }
 
-/// The keys' stack. It takes the touches on character keys itself, so two
-/// thumbs type in the order they went down (rollover: a key going down types
-/// the one still held), a held key follows the finger, and a bubble shows the
-/// key under it. Every point below the top row reaches a key: gaps and the
-/// keyboard's margins go to the nearest one. With Tippen lernen on, a key's
-/// area moves a little towards where the person really taps it
-/// (`TypingModel`). System keys keep their own buttons and gestures, and every
-/// key stays a button for VoiceOver.
+// MARK: - KeyArea (Multi-touch Rollover, Long-Press Popups & Live Swipe Trail)
+
 final class KeyArea: UIStackView {
     var model: TypingModel?
-    /// Keys that type a character, by that character.
+    var swipeEnabled = true
     var characterKeys: [String: UIButton] = [:]
-    /// Every key below the top row, character or not.
+    var letterRowViews: [UIView] = []
     var allKeys: [UIButton] = []
-    /// The status, suggestions and dictation key: never reached from a gap.
     weak var topRow: UIView?
     var onCharacter: ((String, (x: Double, y: Double)?) -> Void)?
+    var onVariant: ((String) -> Void)?
+    var onSwipe: (([SwipeDecoder.TracePoint]) -> Void)?
     var bubbleText: ((String) -> String)?
 
+    fileprivate static let longPressVariants: [String: [String]] = [
+        "q": ["1"],
+        "w": ["2"],
+        "e": ["3", "€", "é", "è", "ê"],
+        "r": ["4"],
+        "t": ["5"],
+        "z": ["6"],
+        "u": ["7", "ü", "ú", "ù", "û"],
+        "i": ["8", "í", "ì", "î"],
+        "o": ["9", "ö", "ó", "ò", "ô"],
+        "p": ["0"],
+        "a": ["ä", "á", "à", "â", "æ"],
+        "s": ["ß", "ś", "š"],
+        "d": ["ð"],
+        "l": ["ł"],
+        "n": ["ñ"],
+        "c": ["ç", "ć", "č"],
+        "y": ["ÿ"]
+    ]
+
     private struct Held {
+        var initialKey: String
         var key: String
+        var startPoint: CGPoint
         var point: CGPoint
+        var maxDisplacement: CGFloat = 0
+    }
+
+    private struct ActiveSwipe {
+        var touchID: ObjectIdentifier
+        var viewPoints: [CGPoint]
+        var gridPoints: [SwipeDecoder.TracePoint]
     }
 
     private var held: [ObjectIdentifier: Held] = [:]
-    /// Touches in the order they went down, for rollover and the bubble.
     private var order: [ObjectIdentifier] = []
+    private var longPressTimer: Timer?
+    private var activeVariantTouch: ObjectIdentifier?
+    private var activeSwipe: ActiveSwipe?
+
     private let bubble = KeyBubble()
+    private let variantPopup = KeyVariantPopup()
+    private let swipeTrailLayer = CAShapeLayer()
+
+    private static let swipeStartThreshold: CGFloat = 26
+    private static let longPressDelay: TimeInterval = 0.36
+    private static let longPressMoveSlop: CGFloat = 16
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
+        swipeTrailLayer.fillColor = nil
+        swipeTrailLayer.lineWidth = 4.5
+        swipeTrailLayer.lineCap = .round
+        swipeTrailLayer.lineJoin = .round
+        layer.addSublayer(swipeTrailLayer)
+
         bubble.isHidden = true
         addSubview(bubble)
+        variantPopup.isHidden = true
+        addSubview(variantPopup)
     }
 
     required init(coder: NSCoder) { fatalError("not used") }
+
+    private func updateTrailStrokeColor() {
+        let color =
+            traitCollection.userInterfaceStyle == .dark
+            ? UIColor(red: 0.62, green: 0.94, blue: 0.14, alpha: 0.88)
+            : UIColor(red: 0.18, green: 0.42, blue: 0.05, alpha: 0.85)
+        swipeTrailLayer.strokeColor = color.cgColor
+    }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard self.point(inside: point, with: event) else { return nil }
         let hit = super.hitTest(point, with: event)
         if let topRow, point.y < topRow.frame.maxY { return hit }
         let underPoint = allKeys.first { $0 === hit }
-        // Only keys, gaps and margins: the emoji grid and the like keep their touches.
         guard underPoint != nil || hit === self || hit is UIStackView else { return hit }
-        // A gap nearer to a row without keys (the emoji panel) belongs to that row.
         if underPoint == nil, let row = nearestRow(to: point),
             !allKeys.contains(where: { $0.isDescendant(of: row) })
         {
@@ -1027,9 +1314,6 @@ final class KeyArea: UIStackView {
         return nearestKey(to: point) ?? hit
     }
 
-    /// The character key a point belongs to, or nil when the point is on, or
-    /// nearer to, a system key. Among character keys the nearest wins, or with
-    /// Tippen lernen the one whose learned centre is nearest.
     private func character(at point: CGPoint, under underPoint: UIButton?) -> String? {
         if let underPoint, !isCharacterKey(underPoint) { return nil }
         if underPoint == nil, let nearest = nearestKey(to: point), !isCharacterKey(nearest) { return nil }
@@ -1064,19 +1348,33 @@ final class KeyArea: UIStackView {
         allKeys.min { distance(from: point, to: frame(of: $0)) < distance(from: point, to: frame(of: $1)) }
     }
 
-    // MARK: Touches on character keys
+    // MARK: Touches (Rollover, Long-Press Variant Bar & Swipe Gesture)
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let point = touch.location(in: self)
-            // The status row's label passes its touches on; they type nothing.
             if let topRow, point.y < topRow.frame.maxY { continue }
             guard let key = character(at: point, under: nil) else { continue }
-            // Rollover: a key going down types every key still held first.
+
+            // Second finger coming down cancels any pending long-press or swipe and does fast rollover.
+            cancelLongPressTimer()
+            if activeVariantTouch != nil {
+                variantPopup.hide()
+                activeVariantTouch = nil
+            }
+            if activeSwipe != nil {
+                clearSwipeTrail()
+                activeSwipe = nil
+            }
+
             for id in order { commit(id) }
             let id = ObjectIdentifier(touch)
-            held[id] = Held(key: key, point: point)
+            held[id] = Held(initialKey: key, key: key, startPoint: point, point: point)
             order.append(id)
+
+            if order.count == 1, Self.longPressVariants[key] != nil {
+                scheduleLongPress(for: id)
+            }
         }
         showBubble()
     }
@@ -1084,31 +1382,142 @@ final class KeyArea: UIStackView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let id = ObjectIdentifier(touch)
-            guard held[id] != nil else { continue }
             let point = touch.location(in: self)
-            // The key follows the finger, as on Apple's keyboard.
-            if let key = character(at: point, under: nil) { held[id]?.key = key }
-            held[id]?.point = point
+
+            // 1. Active long-press variant selection: horizontal drag chooses among variants.
+            if activeVariantTouch == id {
+                variantPopup.updateSelection(forTouchX: point.x)
+                continue
+            }
+
+            // 2. Active swipe gesture: append view + grid points and draw smooth trail.
+            if var swipe = activeSwipe, swipe.touchID == id {
+                if let lastPt = swipe.viewPoints.last, hypot(point.x - lastPt.x, point.y - lastPt.y) >= 3.5 {
+                    swipe.viewPoints.append(point)
+                    if let gp = gridPoint(at: point) {
+                        swipe.gridPoints.append(gp)
+                    }
+                    activeSwipe = swipe
+                    drawSwipeTrail(swipe.viewPoints)
+                }
+                continue
+            }
+
+            guard var info = held[id] else { continue }
+            let disp = hypot(point.x - info.startPoint.x, point.y - info.startPoint.y)
+            info.maxDisplacement = max(info.maxDisplacement, disp)
+            info.point = point
+            if let key = character(at: point, under: nil) {
+                info.key = key
+            }
+
+            if info.maxDisplacement > Self.longPressMoveSlop {
+                cancelLongPressTimer()
+            }
+
+            // Transition single-finger drag across letter rows into Glide/Swipe Typing.
+            if swipeEnabled,
+                order.count == 1,
+                !letterRowViews.isEmpty,
+                disp >= Self.swipeStartThreshold,
+                info.key != info.initialKey,
+                let g0 = gridPoint(at: info.startPoint),
+                let g1 = gridPoint(at: point)
+            {
+                cancelLongPressTimer()
+                held.removeValue(forKey: id)
+                order.removeAll { $0 == id }
+                bubble.hide()
+                let mid = CGPoint(x: (info.startPoint.x + point.x) * 0.5, y: (info.startPoint.y + point.y) * 0.5)
+                var gps = [g0]
+                if let gm = gridPoint(at: mid) { gps.append(gm) }
+                gps.append(g1)
+                let swipe = ActiveSwipe(
+                    touchID: id,
+                    viewPoints: [info.startPoint, mid, point],
+                    gridPoints: gps)
+                activeSwipe = swipe
+                drawSwipeTrail(swipe.viewPoints)
+                continue
+            }
+
+            held[id] = info
+        }
+        if activeSwipe == nil && activeVariantTouch == nil {
+            showBubble()
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            cancelLongPressTimer()
+
+            if activeVariantTouch == id {
+                activeVariantTouch = nil
+                held.removeValue(forKey: id)
+                order.removeAll { $0 == id }
+                let picked = variantPopup.selectedVariant
+                variantPopup.hide()
+                if let picked {
+                    onVariant?(picked)
+                }
+                continue
+            }
+
+            if var swipe = activeSwipe, swipe.touchID == id {
+                let endPt = touch.location(in: self)
+                if let gp = gridPoint(at: endPt) {
+                    swipe.gridPoints.append(gp)
+                }
+                activeSwipe = nil
+                fadeOutSwipeTrail()
+                if SwipeDecoder.polylineLength(swipe.gridPoints) >= 0.75 {
+                    onSwipe?(swipe.gridPoints)
+                }
+                continue
+            }
+
+            commit(id)
         }
         showBubble()
     }
 
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches { commit(ObjectIdentifier(touch)) }
-        showBubble()
-    }
-
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelLongPressTimer()
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            if activeVariantTouch == id {
+                activeVariantTouch = nil
+                variantPopup.hide()
+            }
+            if activeSwipe?.touchID == id {
+                activeSwipe = nil
+                clearSwipeTrail()
+            }
             held[id] = nil
             order.removeAll { $0 == id }
         }
         showBubble()
     }
 
-    /// Types every character still held, for a system key going down.
+    func cancelActiveTouches() {
+        cancelLongPressTimer()
+        activeVariantTouch = nil
+        activeSwipe = nil
+        held.removeAll()
+        order.removeAll()
+        variantPopup.hide()
+        bubble.hide()
+        clearSwipeTrail()
+    }
+
     func commitHeld() {
+        cancelLongPressTimer()
+        if activeVariantTouch != nil {
+            activeVariantTouch = nil
+            variantPopup.hide()
+        }
         for id in order { commit(id) }
         showBubble()
     }
@@ -1120,10 +1529,107 @@ final class KeyArea: UIStackView {
         onCharacter?(touch.key, tap)
     }
 
-    /// A key with its own gestures that shows a bubble while down, such as the period key.
+    // MARK: Long-Press Timer & Popup
+
+    private func scheduleLongPress(for id: ObjectIdentifier) {
+        cancelLongPressTimer()
+        longPressTimer = Timer.scheduledTimer(withTimeInterval: Self.longPressDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.activateLongPress(for: id) }
+        }
+    }
+
+    private func cancelLongPressTimer() {
+        longPressTimer?.invalidate()
+        longPressTimer = nil
+    }
+
+    private func activateLongPress(for id: ObjectIdentifier) {
+        longPressTimer = nil
+        guard activeSwipe == nil,
+            let info = held[id],
+            info.maxDisplacement <= Self.longPressMoveSlop,
+            let rawVariants = Self.longPressVariants[info.initialKey],
+            let button = characterKeys[info.initialKey]
+        else { return }
+
+        let shiftedBase = bubbleText?(info.initialKey) ?? info.initialKey
+        let isUppercase = shiftedBase != info.initialKey && shiftedBase == info.initialKey.uppercased()
+        let variants = rawVariants.map { v -> String in
+            guard isUppercase, v.count == 1, v != "ß", let c = v.first, c.isLetter else { return v }
+            return v.uppercased()
+        }
+        activeVariantTouch = id
+        bubble.hide()
+        variantPopup.show(variants: variants, over: frame(of: button), in: bounds)
+        bringSubviewToFront(variantPopup)
+    }
+
+    // MARK: Swipe Grid Projection & Trail Rendering
+
+    private func gridPoint(at point: CGPoint) -> SwipeDecoder.TracePoint? {
+        guard letterRowViews.count == 3,
+            let qBtn = characterKeys["q"],
+            let ueBtn = characterKeys["ü"]
+        else { return nil }
+        let qFrame = frame(of: qBtn)
+        let ueFrame = frame(of: ueBtn)
+        let spanX = max(1, ueFrame.midX - qFrame.midX)
+        let col = Double((point.x - qFrame.midX) / (spanX / 10.0))
+
+        let r0Y = frame(of: letterRowViews[0]).midY
+        let r2Y = frame(of: letterRowViews[2]).midY
+        let spanY = max(1, r2Y - r0Y)
+        let row = Double((point.y - r0Y) / (spanY / 2.0))
+        return SwipeDecoder.TracePoint(
+            col: min(11.0, max(-0.5, col)),
+            row: min(2.6, max(-0.5, row)))
+    }
+
+    private func drawSwipeTrail(_ points: [CGPoint]) {
+        guard points.count >= 2 else { return }
+        updateTrailStrokeColor()
+        swipeTrailLayer.removeAllAnimations()
+        swipeTrailLayer.opacity = 1
+        let path = UIBezierPath()
+        path.move(to: points[0])
+        if points.count == 2 {
+            path.addLine(to: points[1])
+        } else {
+            for i in 1..<(points.count - 1) {
+                let mid = CGPoint(
+                    x: (points[i].x + points[i + 1].x) * 0.5,
+                    y: (points[i].y + points[i + 1].y) * 0.5)
+                path.addQuadCurve(to: mid, controlPoint: points[i])
+            }
+            if let last = points.last {
+                path.addLine(to: last)
+            }
+        }
+        swipeTrailLayer.path = path.cgPath
+    }
+
+    private func fadeOutSwipeTrail() {
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = 1.0
+        anim.toValue = 0.0
+        anim.duration = 0.16
+        swipeTrailLayer.opacity = 0
+        swipeTrailLayer.add(anim, forKey: "fade")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            guard let self, self.activeSwipe == nil else { return }
+            self.swipeTrailLayer.path = nil
+        }
+    }
+
+    private func clearSwipeTrail() {
+        swipeTrailLayer.removeAllAnimations()
+        swipeTrailLayer.path = nil
+    }
+
+    // MARK: Key Bubble
+
     private var ownBubble: (text: String, key: UIButton)?
 
-    /// Shows `text` over `button` until `hideBubble()`; a held character key's bubble comes first.
     func showBubble(_ text: String, over button: UIButton) {
         ownBubble = (text, button)
         showBubble()
@@ -1135,10 +1641,14 @@ final class KeyArea: UIStackView {
     }
 
     private func showBubble() {
+        guard activeVariantTouch == nil, activeSwipe == nil else {
+            bubble.hide()
+            return
+        }
         if let id = order.last, let touch = held[id], let button = characterKeys[touch.key] {
-            bubble.show(bubbleText?(touch.key) ?? touch.key, over: frame(of: button))
+            bubble.show(bubbleText?(touch.key) ?? touch.key, over: frame(of: button), in: bounds)
         } else if let ownBubble, ownBubble.key.window != nil {
-            bubble.show(ownBubble.text, over: frame(of: ownBubble.key))
+            bubble.show(ownBubble.text, over: frame(of: ownBubble.key), in: bounds)
         } else {
             bubble.hide()
             return
@@ -1161,7 +1671,8 @@ final class KeyArea: UIStackView {
     }
 }
 
-/// The enlarged character over a held key, as on Apple's iPhone keyboard.
+// MARK: - Single-Key Tap Bubble & Long-Press Multi-Variant Popup
+
 private final class KeyBubble: UIView {
     private let label = UILabel()
 
@@ -1175,7 +1686,7 @@ private final class KeyBubble: UIView {
         layer.shadowOffset = CGSize(width: 0, height: 1)
         backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.42, alpha: 1) : .white }
         label.accessibilityIdentifier = "openDictate.keyBubble"
-        label.font = .systemFont(ofSize: 34)
+        label.font = .systemFont(ofSize: 32, weight: .medium)
         label.textAlignment = .center
         label.textColor = .label
         addSubview(label)
@@ -1188,12 +1699,294 @@ private final class KeyBubble: UIView {
         isHidden = true
     }
 
-    func show(_ text: String, over key: CGRect) {
+    func show(_ text: String, over key: CGRect, in containerBounds: CGRect) {
         label.text = text
-        let width = key.width * 1.5
-        let height = key.height * 1.3
-        frame = CGRect(x: key.midX - width / 2, y: key.minY - height - 4, width: width, height: height)
+        let width = max(36, key.width * 1.45)
+        let height = max(44, key.height * 1.25)
+        let clampedX = min(
+            max(containerBounds.minX + 3, key.midX - width / 2),
+            max(containerBounds.minX + 3, containerBounds.maxX - width - 3))
+        let clampedY = max(2, key.minY - height - 4)
+        frame = CGRect(x: clampedX, y: clampedY, width: width, height: height)
         label.frame = bounds
         isHidden = false
+    }
+}
+
+private final class KeyVariantPopup: UIView {
+    private let stack = UIStackView()
+    private var labels: [UILabel] = []
+    private var variants: [String] = []
+    private var selectedIndex = 0
+
+    var selectedVariant: String? {
+        guard selectedIndex >= 0, selectedIndex < variants.count else { return nil }
+        return variants[selectedIndex]
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        accessibilityIdentifier = "openDictate.variantPopup"
+        layer.cornerRadius = 10
+        layer.shadowOpacity = 0.30
+        layer.shadowRadius = 5
+        layer.shadowOffset = CGSize(width: 0, height: 2)
+        backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.28, alpha: 1) : .white }
+
+        stack.axis = .horizontal
+        stack.distribution = .fillEqually
+        stack.spacing = 3
+        addSubview(stack)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func show(variants: [String], over key: CGRect, in containerBounds: CGRect) {
+        self.variants = variants
+        self.selectedIndex = 0
+        for sub in stack.arrangedSubviews {
+            stack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+        labels = []
+        for variant in variants {
+            let lbl = UILabel()
+            lbl.text = variant
+            lbl.font = .systemFont(ofSize: 22, weight: .semibold)
+            lbl.textAlignment = .center
+            lbl.layer.cornerRadius = 7
+            lbl.layer.masksToBounds = true
+            stack.addArrangedSubview(lbl)
+            labels.append(lbl)
+        }
+
+        let cellWidth: CGFloat = 36
+        let pad: CGFloat = 5
+        let totalWidth = CGFloat(variants.count) * cellWidth + CGFloat(max(0, variants.count - 1)) * 3 + pad * 2
+        let height: CGFloat = 46
+        let clampedX = min(
+            max(containerBounds.minX + 4, key.midX - totalWidth / 2),
+            max(containerBounds.minX + 4, containerBounds.maxX - totalWidth - 4))
+        let clampedY = max(2, key.minY - height - 4)
+        frame = CGRect(x: clampedX, y: clampedY, width: totalWidth, height: height)
+        stack.frame = bounds.insetBy(dx: pad, dy: 4)
+        applyHighlight()
+        isHidden = false
+    }
+
+    func updateSelection(forTouchX touchX: CGFloat) {
+        guard !variants.isEmpty else { return }
+        let relX = touchX - stack.frame.minX - frame.minX
+        let slotW = max(1, stack.frame.width / CGFloat(variants.count))
+        let idx = min(variants.count - 1, max(0, Int(relX / slotW)))
+        if idx != selectedIndex {
+            selectedIndex = idx
+            applyHighlight()
+        }
+    }
+
+    private func applyHighlight() {
+        for (idx, lbl) in labels.enumerated() {
+            if idx == selectedIndex {
+                lbl.backgroundColor = .systemGreen
+                lbl.textColor = .white
+            } else {
+                lbl.backgroundColor = .clear
+                lbl.textColor = .label
+            }
+        }
+    }
+
+    func hide() {
+        isHidden = true
+        variants = []
+        labels = []
+    }
+}
+
+// MARK: - 100% RAM-Only Clipboard & Quick-Tools Panel
+
+private final class ClipboardPanel: UIView {
+    var onInsertClip: ((String) -> Void)?
+    var onPasteFromSystem: (() -> Void)?
+    var onCycleOneHanded: (() -> OneHandedMode)?
+    var onStatusNote: ((String) -> Void)?
+
+    private let hasFullAccess: Bool
+    private var currentOneHanded: OneHandedMode
+    private let listStack = UIStackView()
+    private let oneHandedButton = UIButton(type: .system)
+    private let clearButton = UIButton(type: .system)
+
+    init(hasFullAccess: Bool, oneHandedMode: OneHandedMode) {
+        self.hasFullAccess = hasFullAccess
+        self.currentOneHanded = oneHandedMode
+        super.init(frame: .zero)
+        accessibilityIdentifier = "openDictate.clipboardPanel"
+        buildUI()
+        reloadClips()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func buildUI() {
+        let root = UIStackView()
+        root.axis = .vertical
+        root.spacing = 6
+        root.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            root.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            root.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            root.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+        ])
+
+        // Top toolbar: Title + One-Handed Quick Toggle + Clear
+        let header = UIStackView()
+        header.axis = .horizontal
+        header.spacing = 6
+        header.alignment = .center
+
+        let titleLabel = UILabel()
+        titleLabel.text = KeyboardViewController.pick(
+            "Clipboard (RAM only · 60 min)", "Zwischenablage (nur RAM · 60 Min)")
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .secondaryLabel
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.75
+        header.addArrangedSubview(titleLabel)
+
+        oneHandedButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        oneHandedButton.backgroundColor = .systemGray5
+        oneHandedButton.tintColor = .label
+        oneHandedButton.layer.cornerRadius = 7
+        oneHandedButton.contentEdgeInsets = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        oneHandedButton.setContentHuggingPriority(.required, for: .horizontal)
+        oneHandedButton.accessibilityIdentifier = "openDictate.oneHandedToggle"
+        updateOneHandedTitle()
+        oneHandedButton.addAction(
+            UIAction { [weak self] _ in
+                guard let self, let updated = self.onCycleOneHanded?() else { return }
+                self.currentOneHanded = updated
+                self.updateOneHandedTitle()
+            }, for: .touchUpInside)
+        header.addArrangedSubview(oneHandedButton)
+
+        clearButton.setTitle(KeyboardViewController.pick("Clear", "Leeren"), for: .normal)
+        clearButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        clearButton.setTitleColor(.systemRed, for: .normal)
+        clearButton.backgroundColor = .systemGray5
+        clearButton.layer.cornerRadius = 7
+        clearButton.contentEdgeInsets = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        clearButton.setContentHuggingPriority(.required, for: .horizontal)
+        clearButton.accessibilityIdentifier = "openDictate.clipboardClear"
+        clearButton.addAction(
+            UIAction { [weak self] _ in
+                LocalClipboardStore.shared.clear()
+                self?.reloadClips()
+            }, for: .touchUpInside)
+        header.addArrangedSubview(clearButton)
+        root.addArrangedSubview(header)
+
+        // Explicit 1-tap system pasteboard action (never reads UIPasteboard automatically on appear).
+        let pasteSystemBtn = UIButton(type: .system)
+        pasteSystemBtn.setTitle(
+            KeyboardViewController.pick(
+                "Paste from iPhone clipboard", "Aus iPhone-Zwischenablage einfügen"),
+            for: .normal)
+        pasteSystemBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        pasteSystemBtn.tintColor = .label
+        pasteSystemBtn.backgroundColor = KeyboardViewController.letterKeyColor
+        pasteSystemBtn.layer.cornerRadius = 8
+        pasteSystemBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        pasteSystemBtn.accessibilityIdentifier = "openDictate.clipboardPasteSystem"
+        pasteSystemBtn.addAction(
+            UIAction { [weak self] _ in self?.onPasteFromSystem?() }, for: .touchUpInside)
+        root.addArrangedSubview(pasteSystemBtn)
+
+        let scroll = UIScrollView()
+        scroll.showsVerticalScrollIndicator = true
+        listStack.axis = .vertical
+        listStack.spacing = 5
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(listStack)
+        NSLayoutConstraint.activate([
+            listStack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            listStack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            listStack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            listStack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            listStack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
+        ])
+        root.addArrangedSubview(scroll)
+    }
+
+    private func updateOneHandedTitle() {
+        let label: String =
+            switch currentOneHanded {
+            case .off: KeyboardViewController.pick("One-hand: Off", "Einhand: Aus")
+            case .left: KeyboardViewController.pick("One-hand: Left", "Einhand: Links")
+            case .right: KeyboardViewController.pick("One-hand: Right", "Einhand: Rechts")
+            }
+        oneHandedButton.setTitle(label, for: .normal)
+    }
+
+    func reloadClips() {
+        for sub in listStack.arrangedSubviews {
+            listStack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+        let clips = LocalClipboardStore.shared.listValid()
+        clearButton.isHidden = clips.isEmpty
+        if clips.isEmpty {
+            let empty = UILabel()
+            empty.text = KeyboardViewController.pick(
+                "Recent dictations and pasted texts stay here in RAM only (never saved to disk).",
+                "Letzte Diktate und eingefügte Texte bleiben hier nur im RAM (nie auf dem Speicher).")
+            empty.font = .systemFont(ofSize: 12)
+            empty.textColor = .secondaryLabel
+            empty.numberOfLines = 2
+            empty.textAlignment = .center
+            listStack.addArrangedSubview(empty)
+            return
+        }
+
+        for (idx, entry) in clips.enumerated() {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 5
+
+            let clipBtn = UIButton(type: .system)
+            let preview = entry.text.replacingOccurrences(of: "\n", with: " ⏎ ")
+            clipBtn.setTitle(preview, for: .normal)
+            clipBtn.setTitleColor(.label, for: .normal)
+            clipBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+            clipBtn.titleLabel?.lineBreakMode = .byTruncatingTail
+            clipBtn.contentHorizontalAlignment = .leading
+            clipBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+            clipBtn.backgroundColor = KeyboardViewController.letterKeyColor
+            clipBtn.layer.cornerRadius = 8
+            clipBtn.accessibilityIdentifier = "openDictate.clip.\(idx)"
+            let fullText = entry.text
+            clipBtn.addAction(
+                UIAction { [weak self] _ in self?.onInsertClip?(fullText) }, for: .touchUpInside)
+            row.addArrangedSubview(clipBtn)
+
+            let delBtn = UIButton(type: .system)
+            delBtn.setTitle("✕", for: .normal)
+            delBtn.setTitleColor(.secondaryLabel, for: .normal)
+            delBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+            delBtn.backgroundColor = .systemGray5
+            delBtn.layer.cornerRadius = 8
+            delBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            delBtn.addAction(
+                UIAction { [weak self] _ in
+                    LocalClipboardStore.shared.remove(fullText)
+                    self?.reloadClips()
+                }, for: .touchUpInside)
+            row.addArrangedSubview(delBtn)
+            listStack.addArrangedSubview(row)
+        }
     }
 }
